@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "gpu_backend.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
@@ -5,6 +7,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+static double monotonic_sec(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)freq.QuadPart;
+}
+#else
+#  include <time.h>
+static double monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 /* ============================================================================
  * Kangaroo Native GPU Client CLI (Wave 38 — Puzzle #140 Class B)
@@ -70,6 +91,7 @@ typedef struct {
     bool                    offline_bench;
     uint32_t                bench_seconds;
     bool                    selftest;
+    bool                    gpu_verify;
     bool                    list_devices;
 } cli_opts_t;
 
@@ -95,6 +117,7 @@ static void print_usage(const char *prog) {
         "  --dry-run             Offline mode (zero network requests, local walk only)\n"
         "  --offline-bench [sec] Run timed offline GPU benchmark (default: 15s)\n"
         "  --selftest            Run quick host crypto/address/watchdog self-test & exit\n"
+        "  --gpu-verify          Verify GPU walk vs independent host secp256k1 & DP oracle\n"
         "  -h, --help            Show this help message\n",
         prog, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
     );
@@ -159,6 +182,9 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             }
         } else if (strcmp(arg, "--selftest") == 0) {
             o->selftest = true;
+        } else if (strcmp(arg, "--gpu-verify") == 0) {
+            o->gpu_verify = true;
+            o->dry_run = true;
         } else if (strcmp(arg, "--list-devices") == 0) {
             o->list_devices = true;
         } else {
@@ -208,6 +234,424 @@ static int run_quick_selftest(void) {
     }
     kng_watchdog_shutdown(&wd);
     printf("[selftest] ALL CHECKS PASSED.\n");
+    return 0;
+}
+
+/* ==================== Independent Host GPU-vs-CPU Exactness Oracle ==================== */
+
+typedef struct {
+    kng_fe256_t wx, wy;
+    kng_s192_t  s0;
+    kng_u128_t  dl;
+    uint32_t    flags;
+    uint32_t    r0, r1, r2, r3, r4, r5, r6, r7, r8;
+} verify_walker_t;
+
+static void verify_load_walker(
+    verify_walker_t *w,
+    const uint32_t *pts,
+    const uint32_t *meta,
+    uint32_t stride,
+    uint32_t idx
+) {
+    for (int i = 0; i < 4; ++i) {
+        w->wx.d[i]     = pts[((size_t)(KNG_PTS_WX + 0u) * stride + idx) * 4u + (size_t)i];
+        w->wx.d[i + 4] = pts[((size_t)(KNG_PTS_WX + 1u) * stride + idx) * 4u + (size_t)i];
+        w->wy.d[i]     = pts[((size_t)(KNG_PTS_WY + 0u) * stride + idx) * 4u + (size_t)i];
+        w->wy.d[i + 4] = pts[((size_t)(KNG_PTS_WY + 1u) * stride + idx) * 4u + (size_t)i];
+    }
+    for (int i = 0; i < 6; ++i) w->s0.w[i] = meta[(size_t)(KNG_META_S0_0 + (uint32_t)i) * stride + idx];
+    for (int i = 0; i < 4; ++i) w->dl.w[i] = meta[(size_t)(KNG_META_DL0 + (uint32_t)i) * stride + idx];
+    w->flags = meta[(size_t)KNG_META_FLAGS  * stride + idx];
+    w->r0    = meta[(size_t)KNG_META_RARE_0 * stride + idx];
+    w->r1    = meta[(size_t)KNG_META_RARE_1 * stride + idx];
+    w->r2    = meta[(size_t)KNG_META_RARE_2 * stride + idx];
+    w->r3    = meta[(size_t)KNG_META_RARE_3 * stride + idx];
+    w->r4    = meta[(size_t)KNG_META_RARE_4 * stride + idx];
+    w->r5    = meta[(size_t)KNG_META_RARE_5 * stride + idx];
+    w->r6    = meta[(size_t)KNG_META_RARE_6 * stride + idx];
+    w->r7    = meta[(size_t)KNG_META_RARE_7 * stride + idx];
+    w->r8    = meta[(size_t)KNG_META_RARE_8 * stride + idx];
+}
+
+static bool verify_cpu_step_one(verify_walker_t *w, const uint32_t *lut, uint64_t batch_idx) {
+    uint32_t mode = kng_flag_mode(w->flags);
+    if (mode == KNG_MODE_DEAD) return true;
+
+    const bool do_rare = ((batch_idx & 15ULL) == 0ULL);
+    uint32_t esc2    = kng_flag_esc2(w->flags);
+    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
+    int32_t  a0      = kng_flag_a0(w->flags);
+    uint32_t p1_old  = kng_flag_p1(w->flags);
+    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
+
+    kng_affine_t jp;
+    jp.inf = 0u;
+    kng_u128_t jmult;
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        uint32_t reentry = (w->r4 >> 16u) & 31u;
+        uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + reentry) & 31u;
+        memcpy(jp.x.d,  lut + 11520u + (size_t)j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 11776u + (size_t)j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 12032u + (size_t)j_idx * 4u, 16);
+    } else if (esc2 != 0u) {
+        uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
+        memcpy(jp.x.d,  lut + 10240u + (size_t)j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 10752u + (size_t)j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 11264u + (size_t)j_idx * 4u, 16);
+    } else {
+        uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
+        memcpy(jp.x.d,  lut + 0u     + (size_t)j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 4096u  + (size_t)j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 8192u  + (size_t)j_idx * 4u, 16);
+    }
+
+    kng_affine_t cur = { w->wx, w->wy, 0u }, nxt;
+    kng_affine_add(&nxt, &cur, &jp);
+    if (nxt.inf) {
+        w->flags = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+        return true;
+    }
+
+    kng_u128_add(&w->dl, &w->dl, &jmult);
+    if ((nxt.y.d[0] & 1u) != 0u) {
+        kng_fe_neg(&nxt.y, &nxt.y);
+        eps_neg ^= 1u;
+        kng_u128_neg(&w->dl, &w->dl);
+    }
+    w->wx = nxt.x;
+    w->wy = nxt.y;
+
+    uint32_t cur_x0 = w->wx.d[0], cur_x1 = w->wx.d[1];
+    uint64_t cur64  = ((uint64_t)cur_x1 << 32) | (uint64_t)cur_x0;
+    uint32_t cur_lo = cur_x0 & 0xfffffu;
+
+    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
+    if (mode != KNG_MODE_CANON_ESC && esc2 == 0u) {
+        uint32_t old_lo = old_x0 & 0xfffffu;
+        bool cur_lt_old = (cur_x1 < old_x1) || (cur_x1 == old_x1 && cur_x0 < old_x0);
+        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
+        next_esc2 = trig_2 ? 1u : 0u;
+        next_p1   = old_lo;
+    }
+
+    uint32_t next_mode = mode;
+    if (mode != KNG_MODE_NORM || do_rare) {
+        if (mode == KNG_MODE_CANON_ESC) {
+            if (do_rare) {
+                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
+                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
+            }
+            uint32_t reentry = (w->r4 >> 16u) & 31u;
+            w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
+            w->r4 = (reentry << 16u) | (1u << 27u);
+            next_mode = KNG_MODE_NORM;
+        } else if (mode == KNG_MODE_CANON_FIND) {
+            uint32_t cy_steps = (w->r4 & 0xffffu) + 1u;
+            uint32_t reentry  = (w->r4 >> 16u) & 31u;
+            uint64_t tort_s = ((uint64_t)w->r1 << 32) | (uint64_t)w->r0;
+            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
+            bool reset_norm = false;
+            if (next_esc2 == 0u) {
+                if (cur64 < tort_f) { tort_f = cur64; w->r2 = cur_x0; w->r3 = cur_x1; }
+                if (cur64 == tort_s) {
+                    uint64_t prev_cmin = ((uint64_t)w->r8 << 32) | (uint64_t)w->r7;
+                    if (tort_f == prev_cmin) reentry = (reentry + 1u) & 31u;
+                    else { reentry = 0u; w->r7 = (uint32_t)tort_f; w->r8 = (uint32_t)(tort_f >> 32); }
+                    if (cur64 == tort_f) next_mode = KNG_MODE_CANON_ESC;
+                    else { next_mode = KNG_MODE_CANON_SEEK; cy_steps = 0u; }
+                    w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+                } else if (cy_steps >= 512u) { reset_norm = true; }
+                else { w->r4 = (cy_steps & 0xffffu) | (reentry << 16u); }
+            } else if (cy_steps >= 512u) { reset_norm = true; }
+            else { w->r4 = (cy_steps & 0xffffu) | (reentry << 16u); }
+            if (reset_norm) {
+                next_mode = KNG_MODE_NORM;
+                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
+                w->r4 = (reentry << 16u) | (1u << 27u);
+            }
+            if (do_rare) {
+                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
+                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
+            }
+        } else if (mode == KNG_MODE_CANON_SEEK) {
+            uint32_t cy_steps = (w->r4 & 0xffffu) + 1u;
+            uint32_t reentry  = (w->r4 >> 16u) & 31u;
+            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
+            if (next_esc2 == 0u && cur64 == tort_f) {
+                next_mode = KNG_MODE_CANON_ESC;
+                w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+            } else if (cy_steps >= 512u) {
+                next_mode = KNG_MODE_NORM;
+                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
+                w->r4 = (reentry << 16u) | (1u << 27u);
+            } else {
+                w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+            }
+            if (do_rare) {
+                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
+                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
+            }
+        } else {
+            uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
+            w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
+            uint64_t tort_s = ((uint64_t)w->r1 << 32) | (uint64_t)w->r0;
+            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
+            uint32_t blam     = (w->r4 & 0xffffu) + 1u;
+            uint32_t reentry  = (w->r4 >> 16u) & 31u;
+            uint32_t bpow_exp = (w->r4 >> 27u) & 31u;
+            if (next_esc2 == 0u && (cur64 == tort_f || cur64 == tort_s)) {
+                next_mode = KNG_MODE_CANON_FIND;
+                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
+                w->r4 = (reentry << 16u);
+            } else {
+                if ((trl & 7ULL) == 0ULL && next_esc2 == 0u) { w->r2 = cur_x0; w->r3 = cur_x1; }
+                if (blam >= (1u << bpow_exp)) {
+                    if (next_esc2 == 0u) { w->r0 = cur_x0; w->r1 = cur_x1; }
+                    bpow_exp = (bpow_exp >= 12u) ? 1u : (bpow_exp + 1u);
+                    blam = 0u;
+                }
+                w->r4 = (blam & 0xffffu) | (reentry << 16u) | ((bpow_exp & 31u) << 27u);
+            }
+        }
+    }
+
+    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
+    return true;
+}
+
+static int run_gpu_verify(const cli_opts_t *opts, const kng_gpu_vtable_t *vt) {
+    printf("[gpu-verify] Starting independent GPU-vs-Host exactness & DP oracle...\n");
+    kng_puzzle_config_t puzzle;
+    kng_puzzle_default_140(&puzzle);
+
+    kng_tables_t tables;
+    if (!kng_build_tables_from_file(&tables, &puzzle, opts->schedule_path)) {
+        fprintf(stderr, "[gpu-verify] FAIL: table build failed.\n");
+        return 1;
+    }
+
+    kng_gpu_init_opts_t gopts;
+    memset(&gopts, 0, sizeof(gopts));
+    gopts.device_index       = opts->device_index;
+    gopts.device_name_substr = opts->device_name[0] ? opts->device_name : NULL;
+    gopts.num_walkers        = opts->num_walkers;
+    gopts.rng_seed           = 0x1337beefcafebabeULL;
+    gopts.enable_micro_dp    = true;
+
+    kng_gpu_device_info_t dev_info;
+    memset(&dev_info, 0, sizeof(dev_info));
+    void *ctx = vt->create(&gopts, &puzzle, &tables, &dev_info);
+    if (!ctx) {
+        fprintf(stderr, "[gpu-verify] FAIL: GPU context creation failed.\n");
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    uint32_t nw = 0;
+    size_t pts_words = 0, meta_words = 0;
+    vt->get_layout(ctx, &nw, &pts_words, &meta_words);
+    printf("[gpu-verify] GPU [%d] %s | nw=%u\n", dev_info.device_index, dev_info.name, nw);
+
+    double spawn_ms = 0.0;
+    if (!vt->spawn_step(ctx, 0u, &spawn_ms)) {
+        fprintf(stderr, "[gpu-verify] FAIL: spawn_step failed.\n");
+        vt->destroy(ctx);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    uint32_t *pts0  = (uint32_t *)malloc(pts_words * sizeof(uint32_t));
+    uint32_t *meta0 = (uint32_t *)malloc(meta_words * sizeof(uint32_t));
+    uint32_t *pts1  = (uint32_t *)malloc(pts_words * sizeof(uint32_t));
+    uint32_t *meta1 = (uint32_t *)malloc(meta_words * sizeof(uint32_t));
+    uint64_t bb0 = 0, bb1 = 0;
+    if (!pts0 || !meta0 || !pts1 || !meta1 ||
+        !vt->download_state(ctx, pts0, pts_words, meta0, meta_words, &bb0)) {
+        fprintf(stderr, "[gpu-verify] FAIL: initial state download failed.\n");
+        free(pts0); free(meta0); free(pts1); free(meta1);
+        vt->destroy(ctx);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    /* Run 3 non-power-of-2 slices (17 + 15 + 32 = 64 steps) to catch odd-step & cross-slice bugs */
+    static const uint32_t SLICE_PLAN[3] = { 17u, 15u, 32u };
+    kng_dp_record_t slice_dps[KNG_MAX_DPS_PER_DISPATCH];
+    kng_dp_record_t slice_micro[KNG_MAX_DPS_PER_DISPATCH];
+    for (int s = 0; s < 3; ++s) {
+        kng_dispatch_stats_t st;
+        memset(&st, 0, sizeof(st));
+        if (!vt->walk_slice(ctx, SLICE_PLAN[s], 0u, slice_dps, KNG_MAX_DPS_PER_DISPATCH,
+                            slice_micro, KNG_MAX_DPS_PER_DISPATCH, &st)) {
+            fprintf(stderr, "[gpu-verify] FAIL: walk_slice %d failed.\n", s);
+            free(pts0); free(meta0); free(pts1); free(meta1);
+            vt->destroy(ctx);
+            kng_free_tables(&tables);
+            return 1;
+        }
+        uint64_t got_steps = st.ord_steps + st.esc_steps + st.brent_steps;
+        if (got_steps == 0ULL) {
+            fprintf(stderr, "[gpu-verify] FAIL: walk_slice %d reported 0 steps.\n", s);
+            free(pts0); free(meta0); free(pts1); free(meta1);
+            vt->destroy(ctx);
+            kng_free_tables(&tables);
+            return 1;
+        }
+    }
+
+    if (!vt->download_state(ctx, pts1, pts_words, meta1, meta_words, &bb1) || bb1 != 64ULL) {
+        fprintf(stderr, "[gpu-verify] FAIL: final download failed or batch_base=%llu != 64.\n",
+                (unsigned long long)bb1);
+        free(pts0); free(meta0); free(pts1); free(meta1);
+        vt->destroy(ctx);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    /* Canonical secp256k1 prime p */
+    kng_fe256_t p_fe;
+    kng_fe_from_hex(&p_fe, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f");
+
+    /* Check A: 256 sampled walkers across all blocks & batch indices satisfy curve invariant */
+    int inv_checked = 0, inv_failed = 0;
+    for (uint32_t k = 0; k < 256u; ++k) {
+        uint32_t idx = (k == 0u) ? 0u
+                     : (k == 255u) ? (nw - 1u)
+                     : (uint32_t)(((uint64_t)k * 2654435761ULL) % (uint64_t)nw);
+        verify_walker_t w1;
+        verify_load_walker(&w1, pts1, meta1, nw, idx);
+        if (kng_flag_mode(w1.flags) == KNG_MODE_DEAD) continue;
+        inv_checked++;
+
+        bool ok = (kng_fe_cmp(&w1.wx, &p_fe) < 0)
+               && (kng_fe_cmp(&w1.wy, &p_fe) < 0)
+               && ((w1.wy.d[0] & 1u) == 0u);
+        if (ok) {
+            kng_s192_t s_cur;
+            uint32_t eps_neg = kng_flag_eps_neg(w1.flags);
+            int32_t  a0      = kng_flag_a0(w1.flags);
+            int32_t  a_cur   = eps_neg ? -a0 : a0;
+            kng_s192_reconstruct(&s_cur, &w1.s0, eps_neg, &w1.dl, tables.meta.L);
+            ok = kng_verify_dp_invariant(tables.species_pts, &w1.wx, &s_cur, a_cur);
+        }
+        if (!ok) {
+            fprintf(stderr, "[gpu-verify] FAIL: curve invariant violated at walker idx=%u\n", idx);
+            inv_failed++;
+            if (inv_failed >= 5) break;
+        }
+    }
+
+    /* Check B: 32 walkers bit-exact step-by-step parity vs independent host CPU reference */
+    int parity_checked = 0, parity_failed = 0;
+    for (uint32_t k = 0; k < 32u; ++k) {
+        uint32_t idx = (k == 0u) ? 0u
+                     : (k == 31u) ? (nw - 1u)
+                     : (uint32_t)(((uint64_t)k * 1000003ULL + 17ULL) % (uint64_t)nw);
+        verify_walker_t w0, w1;
+        verify_load_walker(&w0, pts0, meta0, nw, idx);
+        verify_load_walker(&w1, pts1, meta1, nw, idx);
+        if (kng_flag_mode(w0.flags) == KNG_MODE_DEAD || kng_flag_mode(w1.flags) == KNG_MODE_DEAD) continue;
+
+        /* Skip rare walker if it hit a DP during 64 steps (re-spawned) */
+        bool hit_dp = false;
+        for (uint64_t step = 0; step < 64ULL; ++step) {
+            verify_cpu_step_one(&w0, tables.lut_words, bb0 + step);
+            if (kng_is_thresh_hit(&w0.wx, puzzle.dp_thresh_hi, puzzle.dp_thresh_lo)) {
+                hit_dp = true;
+                break;
+            }
+        }
+        if (hit_dp) continue;
+        parity_checked++;
+
+        bool match = kng_fe_eq(&w0.wx, &w1.wx)
+                  && kng_fe_eq(&w0.wy, &w1.wy)
+                  && (memcmp(w0.dl.w, w1.dl.w, 16) == 0)
+                  && (w0.flags == w1.flags);
+        if (!match) {
+            char gx[65], cx[65];
+            kng_fe_to_hex(gx, &w1.wx);
+            kng_fe_to_hex(cx, &w0.wx);
+            fprintf(stderr,
+                    "[gpu-verify] FAIL: bit-parity mismatch at idx=%u\n"
+                    "  GPU wx=%s flags=0x%08x dl=%08x:%08x:%08x:%08x\n"
+                    "  CPU wx=%s flags=0x%08x dl=%08x:%08x:%08x:%08x\n",
+                    idx,
+                    gx, w1.flags, w1.dl.w[3], w1.dl.w[2], w1.dl.w[1], w1.dl.w[0],
+                    cx, w0.flags, w0.dl.w[3], w0.dl.w[2], w0.dl.w[1], w0.dl.w[0]);
+            parity_failed++;
+            if (parity_failed >= 5) break;
+        }
+    }
+
+    free(pts0); free(meta0); free(pts1); free(meta1);
+    vt->destroy(ctx);
+
+    if (inv_failed > 0 || parity_failed > 0 || inv_checked < 200 || parity_checked < 24) {
+        fprintf(stderr, "[gpu-verify] FAIL: inv=%d/%d bad, parity=%d/%d bad\n",
+                inv_failed, inv_checked, parity_failed, parity_checked);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    /* Check C: High-density GPU DP + Micro-DP + Respawn Exactness Test */
+    kng_puzzle_config_t dp_puz = puzzle;
+    dp_puz.dp_thresh_hi = 0x00800000u; /* ~1/512 DP density -> ~96 Full DPs in 3*16384 steps */
+    dp_puz.dp_thresh_lo = 0u;
+    dp_puz.micro_dp_hi  = 0x02000000u; /* ~1/128 Micro-DP density -> ~288 Micro-DPs */
+    dp_puz.micro_dp_lo  = 0u;
+
+    kng_gpu_init_opts_t dp_opts = gopts;
+    dp_opts.num_walkers = 16384u;
+    dp_opts.rng_seed    = 0xdeadbeef01234567ULL;
+
+    void *dp_ctx = vt->create(&dp_opts, &dp_puz, &tables, NULL);
+    if (!dp_ctx || !vt->spawn_step(dp_ctx, 0u, &spawn_ms)) {
+        fprintf(stderr, "[gpu-verify] FAIL: DP-test context/spawn failed.\n");
+        if (dp_ctx) vt->destroy(dp_ctx);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    size_t total_full_dp = 0, total_micro_dp = 0, dp_bad = 0;
+    for (int r = 0; r < 2; ++r) {
+        kng_dispatch_stats_t st;
+        memset(&st, 0, sizeof(st));
+        if (!vt->walk_slice(dp_ctx, 3u, 0u, slice_dps, KNG_MAX_DPS_PER_DISPATCH,
+                            slice_micro, KNG_MAX_DPS_PER_DISPATCH, &st)) {
+            fprintf(stderr, "[gpu-verify] FAIL: DP-test walk_slice failed.\n");
+            vt->destroy(dp_ctx);
+            kng_free_tables(&tables);
+            return 1;
+        }
+        for (size_t i = 0; i < st.dp_count; ++i) {
+            total_full_dp++;
+            if (!kng_is_thresh_hit(&slice_dps[i].x, dp_puz.dp_thresh_hi, dp_puz.dp_thresh_lo) ||
+                !kng_verify_dp_invariant(tables.species_pts, &slice_dps[i].x, &slice_dps[i].s, slice_dps[i].a_cur)) {
+                dp_bad++;
+            }
+        }
+        for (size_t i = 0; i < st.micro_dp_count; ++i) {
+            total_micro_dp++;
+            if (!kng_is_thresh_hit(&slice_micro[i].x, dp_puz.micro_dp_hi, dp_puz.micro_dp_lo) ||
+                !kng_verify_dp_invariant(tables.species_pts, &slice_micro[i].x, &slice_micro[i].s, slice_micro[i].a_cur)) {
+                dp_bad++;
+            }
+        }
+    }
+    vt->destroy(dp_ctx);
+    kng_free_tables(&tables);
+
+    if (dp_bad > 0 || total_full_dp < 16 || total_micro_dp < 16) {
+        fprintf(stderr, "[gpu-verify] FAIL: DP check bad=%zu full=%zu micro=%zu\n",
+                dp_bad, total_full_dp, total_micro_dp);
+        return 1;
+    }
+
+    printf("[gpu-verify] PASS: %d/%d curve invariants | %d/%d bit-exact 64-step parity | %zu Full DPs + %zu Micro-DPs 100%% exact!\n",
+           inv_checked, inv_checked, parity_checked, parity_checked, total_full_dp, total_micro_dp);
     return 0;
 }
 
@@ -267,6 +711,10 @@ int main(int argc, char **argv) {
                    devs[i].pci_bus_id, devs[i].recommended_walkers);
         }
         return 0;
+    }
+
+    if (opts.gpu_verify) {
+        return run_gpu_verify(&opts, vt);
     }
 
     /* Validate & normalize Bitcoin payout address BEFORE touching GPU or pool! */
@@ -390,6 +838,17 @@ int main(int argc, char **argv) {
 
     uint32_t steps_per_dispatch = 16u;
     uint64_t start_ms           = kng_monotonic_ms();
+    double   start_sec          = monotonic_sec();
+    double   steady_start_sec   = 0.0;
+    bool     in_steady          = false;
+    uint64_t steady_steps       = 0ULL;
+    double   steady_active_sec  = 0.0;
+    double   steady_kern_ms     = 0.0;
+    double   steady_max_slice   = 0.0;
+    uint32_t steady_slices      = 0u;
+    int32_t  steady_max_temp    = 0;
+    double   steady_power_sum   = 0.0;
+    uint32_t steady_power_n     = 0u;
     uint64_t last_ckpt_save_ms  = start_ms;
     uint64_t last_pool_sync_ms  = start_ms;
     uint64_t last_status_ms     = start_ms;
@@ -423,12 +882,14 @@ int main(int argc, char **argv) {
         kng_dispatch_stats_t st;
         memset(&st, 0, sizeof(st));
 
+        double t_slice0 = monotonic_sec();
         if (!vt->walk_slice(gpu_ctx, steps_per_dispatch, stage,
                             slice_dps, KNG_MAX_DPS_PER_DISPATCH,
                             slice_micro, KNG_MAX_DPS_PER_DISPATCH, &st)) {
             fprintf(stderr, "[gpu] walk_slice failed — stopping cleanly.\n");
             break;
         }
+        double t_slice1 = monotonic_sec();
 
         uint64_t slice_steps = st.ord_steps + st.esc_steps + st.brent_steps;
         ckpt_meta.total_steps     += slice_steps;
@@ -436,6 +897,24 @@ int main(int argc, char **argv) {
         ckpt_meta.total_micro_dps += st.micro_dp_count;
         steps_since_sync          += slice_steps;
         steps_since_log           += slice_steps;
+
+        /* Warm-up 3.0s for GPU boost clocks & TDR slice tuner convergence, then accumulate steady metrics */
+        if (opts.offline_bench && (t_slice0 - start_sec) >= 3.0) {
+            if (!in_steady) {
+                in_steady = true;
+                steady_start_sec = t_slice0;
+            }
+            steady_steps      += slice_steps;
+            steady_active_sec += (t_slice1 - t_slice0);
+            steady_kern_ms    += st.slice_ms;
+            if (st.slice_ms > steady_max_slice) steady_max_slice = st.slice_ms;
+            steady_slices++;
+            if (wd.last_telemetry.temp_c > steady_max_temp) steady_max_temp = wd.last_telemetry.temp_c;
+            if (wd.last_telemetry.power_supported) {
+                steady_power_sum += (double)wd.last_telemetry.power_mw / 1000.0;
+                steady_power_n++;
+            }
+        }
 
         queue_push(&staged_dps, slice_dps, st.dp_count);
         queue_push(&staged_micro, slice_micro, st.micro_dp_count);
@@ -542,6 +1021,20 @@ int main(int argc, char **argv) {
                (double)ckpt_meta.total_steps / (elapsed_s * 1e9),
                (unsigned long long)ckpt_meta.total_dps,
                (unsigned long long)ckpt_meta.total_micro_dps);
+    }
+    if (opts.offline_bench && in_steady && steady_slices > 0u && steady_active_sec > 0.0) {
+        double steady_wall_sec = monotonic_sec() - steady_start_sec;
+        double active_gops     = (double)steady_steps / (steady_active_sec * 1e9);
+        double kern_gops       = (steady_kern_ms > 0.0) ? ((double)steady_steps / (steady_kern_ms * 1e6)) : 0.0;
+        double balanced_gops   = (steady_wall_sec > 0.0) ? ((double)steady_steps / (steady_wall_sec * 1e9)) : 0.0;
+        double avg_slice_ms    = steady_kern_ms / (double)steady_slices;
+        double avg_power_w     = (steady_power_n > 0u) ? (steady_power_sum / (double)steady_power_n) : 0.0;
+        printf("[bench] active_gops_s=%.4f kern_gops_s=%.4f balanced_gops_s=%.4f "
+               "avg_slice_ms=%.2f max_slice_ms=%.2f steps_per_disp=%u slices=%u "
+               "max_temp_c=%d avg_power_w=%.2f walkers=%u\n",
+               active_gops, kern_gops, balanced_gops,
+               avg_slice_ms, steady_max_slice, steps_per_dispatch, steady_slices,
+               steady_max_temp, avg_power_w, num_walkers);
     }
 
     free(ckpt_pts_buf);
