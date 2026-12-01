@@ -1,0 +1,9 @@
+verify_parity
+kangaroo-native-host
+kangaroo-native
+build_*.o
+*.o
+checkpoint.bin
+checkpoint.bin.tmp
+receipts.jsonl
+.DS_Store

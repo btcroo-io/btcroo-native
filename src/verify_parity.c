@@ -1,0 +1,803 @@
+#include "protocol.h"
+#include "safety_watchdog.h"
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * Bit-Exact Cross-Engine Parity & Safety Verification Harness
+ *   1. Puzzle #140 Jump LUT (512/64/32) + Species + K13B Schedule parity
+ *   2. Exact 19 BIP-173 / BIP-350 / Base58Check Bitcoin address test vectors
+ *   3. Exact CPU Reference Canonical Min-X Walk (100% curve invariant + merge)
+ *   4. Atomic checkpoint.bin save/reload + CRC32C bit-flip + epoch mismatch
+ *   5. Safety Watchdog PI Thermal Governor + 0-RPM Fan + Fail-Safe + TDR tuner
+ * ============================================================================ */
+
+static void sha256_hex(char out65[65], const uint8_t *data, size_t len) {
+    static const char HEX[] = "0123456789abcdef";
+    uint8_t digest[32];
+    kng_sha256(digest, data, len);
+    for (int i = 0; i < 32; ++i) {
+        out65[i * 2]     = HEX[digest[i] >> 4];
+        out65[i * 2 + 1] = HEX[digest[i] & 0xF];
+    }
+    out65[64] = '\0';
+}
+
+static void u128_words_to_hex(char out33[33], const uint32_t w[4]) {
+    snprintf(out33, 33, "%08x%08x%08x%08x", w[3], w[2], w[1], w[0]);
+}
+
+/* ==================== Test 1: Puzzle #140 LUT & K13B Parity ==================== */
+
+static int test_lut_and_k13b(const char *k13_path, bool dump_json) {
+    kng_puzzle_config_t puzzle;
+    kng_puzzle_default_140(&puzzle);
+
+    kng_tables_t tables;
+    if (!kng_build_tables_from_file(&tables, &puzzle, k13_path)) {
+        fprintf(stderr, "[FAIL] kng_build_tables_from_file failed\n");
+        return 1;
+    }
+
+    char lut_sha[65], sched_sha[65];
+    sha256_hex(lut_sha, (const uint8_t *)tables.lut_words, tables.lut_word_count * sizeof(uint32_t));
+    sha256_hex(sched_sha, (const uint8_t *)tables.sched_words, tables.sched_word_count * sizeof(uint32_t));
+
+    kng_fe256_t j0_x, j511_x, e0_x, e63_x, b0_x, b31_x;
+    memcpy(j0_x.d,   tables.lut_words + 0u,             32);
+    memcpy(j511_x.d, tables.lut_words + 511u * 8u,      32);
+    memcpy(e0_x.d,   tables.lut_words + 10240u,         32);
+    memcpy(e63_x.d,  tables.lut_words + 10240u + 63u*8u, 32);
+    memcpy(b0_x.d,   tables.lut_words + 11520u,         32);
+    memcpy(b31_x.d,  tables.lut_words + 11520u + 31u*8u, 32);
+
+    char j0_h[65], j511_h[65], e0_h[65], e63_h[65], b0_h[65], b31_h[65];
+    char q0_h[65], q3_h[65], q9_h[65];
+    char j0_m[33], j511_m[33], e0_m[33], b31_m[33];
+    kng_fe_to_hex(j0_h, &j0_x);
+    kng_fe_to_hex(j511_h, &j511_x);
+    kng_fe_to_hex(e0_h, &e0_x);
+    kng_fe_to_hex(e63_h, &e63_x);
+    kng_fe_to_hex(b0_h, &b0_x);
+    kng_fe_to_hex(b31_h, &b31_x);
+    kng_fe_to_hex(q0_h, &tables.species_pts[1].x);
+    kng_fe_to_hex(q3_h, &tables.species_pts[2].x);
+    kng_fe_to_hex(q9_h, &tables.species_pts[3].x);
+    u128_words_to_hex(j0_m,   tables.lut_words + 8192u);
+    u128_words_to_hex(j511_m, tables.lut_words + 8192u + 511u * 4u);
+    u128_words_to_hex(e0_m,   tables.lut_words + 11264u);
+    u128_words_to_hex(b31_m,  tables.lut_words + 12032u + 31u * 4u);
+
+    if (dump_json) {
+        printf(
+            "{\"lutWords\":%zu,\"schedWords\":%zu,\"fromK13b\":%s,"
+            "\"lutSha256\":\"%s\",\"schedSha256\":\"%s\","
+            "\"j0X\":\"%s\",\"j511X\":\"%s\",\"e0X\":\"%s\",\"e63X\":\"%s\","
+            "\"b0X\":\"%s\",\"b31X\":\"%s\",\"q0X\":\"%s\",\"q3X\":\"%s\",\"q9X\":\"%s\","
+            "\"j0Mult\":\"%s\",\"j511Mult\":\"%s\",\"e0Mult\":\"%s\",\"b31Mult\":\"%s\"}\n",
+            tables.lut_word_count, tables.sched_word_count,
+            tables.meta.from_k13b ? "true" : "false",
+            lut_sha, sched_sha,
+            j0_h, j511_h, e0_h, e63_h, b0_h, b31_h, q0_h, q3_h, q9_h,
+            j0_m, j511_m, e0_m, b31_m
+        );
+    } else {
+        printf("[PASS] Test 1: Puzzle #140 LUT (%zu words) & Schedule (%zu words, k13b=%d)\n",
+               tables.lut_word_count, tables.sched_word_count, tables.meta.from_k13b ? 1 : 0);
+        printf("       LUT   SHA-256: %s\n", lut_sha);
+        printf("       Sched SHA-256: %s\n", sched_sha);
+        printf("       J[0].x       : %s (mult=0x%s)\n", j0_h, j0_m);
+        printf("       J[511].x     : %s (mult=0x%s)\n", j511_h, j511_m);
+        printf("       Q0.x         : %s\n", q0_h);
+    }
+
+    kng_free_tables(&tables);
+    return 0;
+}
+
+/* ==================== Test 2: 19 BIP-173 / BIP-350 / Base58Check Vectors ==================== */
+
+typedef struct {
+    const char *addr;
+    bool        expected;
+    const char *desc;
+} btc_vec_t;
+
+static int test_btc_vectors(void) {
+    static const btc_vec_t VECS[19] = {
+        /* Valid Bech32 (BIP-173) */
+        { "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", true, "BIP-173 valid P2WPKH" },
+        { "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", true, "BIP-173 valid uppercase P2WPKH" },
+        { "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3", true, "BIP-173 valid P2WSH" },
+        { "bc1q5l2ur80xdry7774esfmp5vwswx7z2qsaulnhpu", true, "Pool demo P2WPKH" },
+        { "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", true, "Valid P2WPKH example" },
+        /* Valid Bech32m (BIP-350) */
+        { "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", true, "BIP-350 valid P2TR v1" },
+        { "BC1P0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQZK5JJ0", true, "BIP-350 valid uppercase P2TR" },
+        { "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs", true, "BIP-350 valid witness v2 Bech32m" },
+        /* Valid Base58Check */
+        { "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo", true, "Valid P2PKH Puzzle #140" },
+        { "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", true, "Valid P2PKH Genesis" },
+        { "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", true, "Valid P2SH" },
+        /* Invalid Bech32 / Bech32m / Base58Check (1-char typos, wrong const, mixed case, testnet) */
+        { "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5", false, "BIP-173 1-char checksum typo" },
+        { "Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", false, "BIP-173 mixed case rejected" },
+        { "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx", false, "BIP-350 v1 with old Bech32 const rejected" },
+        { "bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj", false, "BIP-350 v2 with old Bech32 const rejected" },
+        { "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", false, "Testnet HRP rejected on mainnet" },
+        { "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xp", false, "Base58Check 1-char checksum typo" },
+        { "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42X0", false, "Base58 invalid char '0'" },
+        { "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc", false, "Testnet P2SH prefix '2' rejected" }
+    };
+
+    int fails = 0;
+    for (int i = 0; i < 19; ++i) {
+        bool got = kng_btc_address_valid(VECS[i].addr);
+        if (got != VECS[i].expected) {
+            fprintf(stderr, "[FAIL] BTC vec #%d (%s): got=%d expected=%d addr=%s\n",
+                    i, VECS[i].desc, got ? 1 : 0, VECS[i].expected ? 1 : 0, VECS[i].addr);
+            fails++;
+        }
+    }
+    /* Verify normalization lowercases uppercase Bech32 and preserves Base58Check */
+    char norm[128];
+    if (!kng_btc_address_normalize(norm, sizeof(norm), "  BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4  ")
+        || strcmp(norm, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4") != 0) {
+        fprintf(stderr, "[FAIL] BTC Bech32 normalization failed\n");
+        fails++;
+    }
+    if (!kng_btc_address_normalize(norm, sizeof(norm), "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo")
+        || strcmp(norm, "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo") != 0) {
+        fprintf(stderr, "[FAIL] BTC Base58 normalization failed\n");
+        fails++;
+    }
+    if (fails == 0) {
+        printf("[PASS] Test 2: 19/19 BIP-173 / BIP-350 / Base58Check vectors + normalization exact\n");
+    }
+    return fails;
+}
+
+/* ==================== Test 3: CPU Reference Canonical Min-X Walk & Curve Invariant ==================== */
+
+typedef struct {
+    kng_fe256_t wx, wy;
+    kng_s192_t  s0;
+    kng_u128_t  delta_l;
+    uint32_t    flags;
+    uint64_t    tort_s, tort_f;
+    uint32_t    blam, bpow_exp, cy_steps, reentry;
+    uint64_t    trl, prev_cmin, batch;
+} cpu_walker_t;
+
+static uint64_t ref_splitmix64(uint64_t *s) {
+    *s += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = *s;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static void cpu_walker_init_at(
+    cpu_walker_t *w,
+    const kng_affine_t species_pts[4],
+    int32_t a0,
+    int64_t s0_val,
+    uint64_t batch_phase,
+    uint64_t *rng
+) {
+    memset(w, 0, sizeof(*w));
+    kng_s192_zero(&w->s0);
+    if (s0_val >= 0) {
+        w->s0.w[0] = (uint32_t)((uint64_t)s0_val & 0xFFFFFFFFULL);
+        w->s0.w[1] = (uint32_t)((uint64_t)s0_val >> 32);
+    } else {
+        uint64_t mag = (uint64_t)(-s0_val);
+        kng_s192_t m; kng_s192_zero(&m);
+        m.w[0] = (uint32_t)(mag & 0xFFFFFFFFULL);
+        m.w[1] = (uint32_t)(mag >> 32);
+        kng_s192_neg(&w->s0, &m);
+    }
+
+    kng_affine_t g, sp, pt;
+    kng_secp_gen_g(&g);
+    kng_scalar_mul_s192(&sp, &w->s0, &g);
+    if (a0 == 0) {
+        pt = sp;
+    } else {
+        int idx = (a0 == 1 || a0 == -1) ? 1 : ((a0 == 3 || a0 == -3) ? 2 : 3);
+        kng_affine_t a_pt = species_pts[idx];
+        if (a0 < 0) kng_fe_neg(&a_pt.y, &a_pt.y);
+        kng_affine_add(&pt, &a_pt, &sp);
+    }
+
+    uint32_t eps_neg = pt.y.d[0] & 1u;
+    if (eps_neg) kng_fe_neg(&pt.y, &pt.y);
+
+    w->wx = pt.x;
+    w->wy = pt.y;
+    uint32_t rand_p1 = (uint32_t)(ref_splitmix64(rng) & 0xfffffu);
+    w->flags     = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, rand_p1, 0u);
+    w->tort_s    = ((uint64_t)w->wx.d[1] << 32) | w->wx.d[0];
+    w->tort_f    = w->tort_s;
+    w->blam      = (uint32_t)(ref_splitmix64(rng) & 15u);
+    w->bpow_exp  = 1u + (uint32_t)(ref_splitmix64(rng) % 11u);
+    w->prev_cmin = ref_splitmix64(rng);
+    w->reentry   = (uint32_t)(ref_splitmix64(rng) & 31u);
+    w->trl       = ref_splitmix64(rng) & 0xffffULL;
+    w->batch     = batch_phase;
+}
+
+static bool cpu_walker_step(
+    cpu_walker_t *w,
+    const uint32_t *lut,
+    uint32_t L,
+    const kng_affine_t species_pts[4],
+    bool verify_every_step
+) {
+    bool do_rare = ((w->batch & 15ULL) == 0ULL);
+    w->batch++;
+
+    uint32_t mode    = kng_flag_mode(w->flags);
+    uint32_t esc2    = kng_flag_esc2(w->flags);
+    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
+    int32_t  a0      = kng_flag_a0(w->flags);
+    uint32_t p1_old  = kng_flag_p1(w->flags);
+    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
+
+    kng_affine_t jp;
+    jp.inf = 0u;
+    kng_u128_t jmult;
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + w->reentry) & 31u;
+        memcpy(jp.x.d,  lut + 11520u + j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 11776u + j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 12032u + j_idx * 4u, 16);
+    } else if (esc2 != 0u) {
+        uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
+        memcpy(jp.x.d,  lut + 10240u + j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 10752u + j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 11264u + j_idx * 4u, 16);
+    } else {
+        uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
+        memcpy(jp.x.d,  lut + 0u    + j_idx * 8u, 32);
+        memcpy(jp.y.d,  lut + 4096u + j_idx * 8u, 32);
+        memcpy(jmult.w, lut + 8192u + j_idx * 4u, 16);
+    }
+
+    kng_affine_t cur = { w->wx, w->wy, 0u }, nxt;
+    kng_affine_add(&nxt, &cur, &jp);
+    if (nxt.inf) return false;
+
+    kng_u128_add(&w->delta_l, &w->delta_l, &jmult);
+    if ((nxt.y.d[0] & 1u) != 0u) {
+        kng_fe_neg(&nxt.y, &nxt.y);
+        eps_neg ^= 1u;
+        kng_u128_neg(&w->delta_l, &w->delta_l);
+    }
+    w->wx = nxt.x;
+    w->wy = nxt.y;
+
+    if (verify_every_step) {
+        kng_s192_t s_cur;
+        kng_s192_reconstruct(&s_cur, &w->s0, eps_neg, &w->delta_l, L);
+        int32_t a_cur = eps_neg ? -a0 : a0;
+        if (!kng_verify_dp_invariant(species_pts, &w->wx, &s_cur, a_cur)) {
+            return false;
+        }
+        if ((w->wy.d[0] & 1u) != 0u) return false;
+    }
+
+    uint64_t cur64  = ((uint64_t)w->wx.d[1] << 32) | w->wx.d[0];
+    uint32_t cur_lo = w->wx.d[0] & 0xfffffu;
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        w->flags    = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, cur_lo, 0u);
+        w->tort_s   = cur64;
+        w->tort_f   = cur64;
+        w->blam     = 0u;
+        w->bpow_exp = 1u;
+        if (do_rare) w->trl++;
+        return true;
+    }
+
+    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
+    if (esc2 != 0u) {
+        next_esc2 = 0u;
+        next_p1   = cur_lo;
+    } else {
+        uint32_t old_lo = old_x0 & 0xfffffu;
+        bool cur_lt_old = (w->wx.d[1] < old_x1) || (w->wx.d[1] == old_x1 && w->wx.d[0] < old_x0);
+        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
+        next_esc2 = trig_2 ? 1u : 0u;
+        next_p1   = old_lo;
+    }
+
+    uint32_t next_mode = mode;
+    if (mode == KNG_MODE_CANON_FIND) {
+        w->cy_steps++;
+        if (next_esc2 == 0u) {
+            if (cur64 < w->tort_f) w->tort_f = cur64;
+            if (cur64 == w->tort_s) {
+                if (w->tort_f == w->prev_cmin) w->reentry = (w->reentry + 1u) & 31u;
+                else { w->reentry = 0u; w->prev_cmin = w->tort_f; }
+                if (cur64 == w->tort_f) next_mode = KNG_MODE_CANON_ESC;
+                else { next_mode = KNG_MODE_CANON_SEEK; w->cy_steps = 0u; }
+            } else if (w->cy_steps >= 512u) {
+                next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+                w->blam = 0u; w->bpow_exp = 1u;
+            }
+        } else if (w->cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+            w->blam = 0u; w->bpow_exp = 1u;
+        }
+        if (do_rare) w->trl++;
+    } else if (mode == KNG_MODE_CANON_SEEK) {
+        w->cy_steps++;
+        if (next_esc2 == 0u && cur64 == w->tort_f) {
+            next_mode = KNG_MODE_CANON_ESC;
+        } else if (w->cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+            w->blam = 0u; w->bpow_exp = 1u;
+        }
+        if (do_rare) w->trl++;
+    } else {
+        if (do_rare) {
+            w->trl++;
+            w->blam++;
+            if (next_esc2 == 0u && (cur64 == w->tort_f || cur64 == w->tort_s)) {
+                next_mode = KNG_MODE_CANON_FIND;
+                w->tort_s = cur64; w->tort_f = cur64; w->cy_steps = 0u;
+            } else {
+                if ((w->trl & 7ULL) == 0ULL && next_esc2 == 0u) w->tort_f = cur64;
+                if (w->blam >= (1u << w->bpow_exp)) {
+                    if (next_esc2 == 0u) w->tort_s = cur64;
+                    w->bpow_exp = (w->bpow_exp >= 12u) ? 1u : (w->bpow_exp + 1u);
+                    w->blam = 0u;
+                }
+            }
+        }
+    }
+
+    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
+    return true;
+}
+
+static int test_canonical_minx_and_curve_invariant(void) {
+    /* Synthetic 48-bit key Q = k_syn * G (zero live puzzle literals!) */
+    kng_puzzle_config_t syn;
+    kng_puzzle_default_140(&syn);
+    syn.bit_width = 48u;
+    syn.dp_shift  = 12.0;
+    syn.has_universal_jump = false;
+
+    kng_affine_t g, q_syn;
+    kng_secp_gen_g(&g);
+    kng_fe256_t k_syn;
+    kng_fe_zero(&k_syn);
+    k_syn.d[0] = 0xCAFEBABEu;
+    k_syn.d[1] = 0x0000B3A7u; /* 2^47 <= k_syn < 2^48 */
+    kng_scalar_mul_u256(&q_syn, &k_syn, &g);
+
+    char qx_hex[65];
+    kng_fe_to_hex(qx_hex, &q_syn.x);
+    snprintf(syn.pubkey_hex, sizeof(syn.pubkey_hex), "%s%s",
+             (q_syn.y.d[0] & 1u) ? "03" : "02", qx_hex);
+
+    kng_tables_t tables;
+    if (!kng_build_tables(&tables, &syn, NULL, 0)) {
+        fprintf(stderr, "[FAIL] Synthetic tables build failed\n");
+        return 1;
+    }
+
+    uint64_t rng = 0x13579bdf2468ace0ULL;
+    const int32_t species_list[7] = { -9, -3, -1, 0, 1, 3, 9 };
+
+    /* 1) Exact curve invariant check across all 7 species x 128 steps */
+    for (int sp_i = 0; sp_i < 7; ++sp_i) {
+        cpu_walker_t w;
+        int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0x7FFFFFFFULL) - 0x3FFFFFFFLL;
+        cpu_walker_init_at(&w, tables.species_pts, species_list[sp_i], s0, (uint64_t)sp_i, &rng);
+        for (int step = 0; step < 128; ++step) {
+            if (!cpu_walker_step(&w, tables.lut_words, syn.modulus_L, tables.species_pts, true)) {
+                fprintf(stderr, "[FAIL] Curve invariant violated for species=%d at step=%d\n",
+                        species_list[sp_i], step);
+                kng_free_tables(&tables);
+                return 1;
+            }
+        }
+    }
+
+    /* 2) Exact Canonical Min-X merge capture across 16 pairs with randomized prior state/phase */
+    int merged = 0;
+    for (int trial = 0; trial < 16; ++trial) {
+        int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0xFFFFFFFFULL);
+        int32_t sp = species_list[trial % 7];
+        cpu_walker_t wa, wb;
+        cpu_walker_init_at(&wa, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
+        cpu_walker_init_at(&wb, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
+
+        kng_fe256_t dpa, dpb;
+        bool hit_a = false, hit_b = false;
+        /* Synthetic DP predicate: (x.d[5] & 0xFF) == 0 (L_DP = 256) */
+        for (int s = 0; s < 4096 && !hit_a; ++s) {
+            if (!cpu_walker_step(&wa, tables.lut_words, syn.modulus_L, tables.species_pts, false)) break;
+            if ((wa.wx.d[5] & 0xFFu) == 0u) { dpa = wa.wx; hit_a = true; }
+        }
+        for (int s = 0; s < 4096 && !hit_b; ++s) {
+            if (!cpu_walker_step(&wb, tables.lut_words, syn.modulus_L, tables.species_pts, false)) break;
+            if ((wb.wx.d[5] & 0xFFu) == 0u) { dpb = wb.wx; hit_b = true; }
+        }
+        if (hit_a && hit_b && kng_fe_eq(&dpa, &dpb)) {
+            /* Also check exact curve invariant on both merged DP records! */
+            kng_s192_t sa, sb;
+            uint32_t ea = kng_flag_eps_neg(wa.flags), eb = kng_flag_eps_neg(wb.flags);
+            kng_s192_reconstruct(&sa, &wa.s0, ea, &wa.delta_l, syn.modulus_L);
+            kng_s192_reconstruct(&sb, &wb.s0, eb, &wb.delta_l, syn.modulus_L);
+            if (!kng_verify_dp_invariant(tables.species_pts, &dpa, &sa, ea ? -sp : sp) ||
+                !kng_verify_dp_invariant(tables.species_pts, &dpb, &sb, eb ? -sp : sp)) {
+                fprintf(stderr, "[FAIL] Merged DP failed secp256k1 invariant on trial %d\n", trial);
+                kng_free_tables(&tables);
+                return 1;
+            }
+            merged++;
+        }
+    }
+
+    kng_free_tables(&tables);
+    if (merged != 16) {
+        fprintf(stderr, "[FAIL] Canonical Min-X merge capture: %d/16 (expected 16/16)\n", merged);
+        return 1;
+    }
+    printf("[PASS] Test 3: 7-species x 128-step curve invariant (896/896 exact) + 16/16 (100%%) Canonical Min-X merge capture\n");
+    return 0;
+}
+
+/* ==================== Test 4: Checkpoint Save/Reload + CRC32C Corruption ==================== */
+
+static int test_checkpoint(void) {
+    const char *path = "/tmp/kng_verify_parity_ckpt.bin";
+    const uint32_t nw = 64u;
+    size_t pts_n  = (size_t)nw * KNG_WALKER_PTS_WORDS_PER_WALKER;
+    size_t meta_n = (size_t)nw * KNG_WALKER_META_WORDS;
+    uint32_t *pts  = (uint32_t *)malloc(pts_n * sizeof(uint32_t));
+    uint32_t *meta = (uint32_t *)malloc(meta_n * sizeof(uint32_t));
+    if (!pts || !meta) { free(pts); free(meta); return 1; }
+
+    for (size_t i = 0; i < pts_n; ++i)  pts[i]  = (uint32_t)(i * 2654435761u + 17u);
+    for (size_t i = 0; i < meta_n; ++i) meta[i] = (uint32_t)(i * 2246822519u + 31u);
+
+    kng_checkpoint_meta_t m_in;
+    memset(&m_in, 0, sizeof(m_in));
+    snprintf(m_in.puzzle_id, sizeof(m_in.puzzle_id), "%s", KNG_PUZZLE_ID);
+    snprintf(m_in.epoch, sizeof(m_in.epoch), "%s", KNG_EPOCH);
+    m_in.num_walkers     = nw;
+    m_in.batch_base      = 123456789ULL;
+    m_in.total_steps     = 9876543210ULL;
+    m_in.total_dps       = 42ULL;
+    m_in.total_micro_dps = 314ULL;
+
+    int rc = 0;
+    if (!kng_checkpoint_save(path, &m_in, pts, pts_n, meta, meta_n)) {
+        fprintf(stderr, "[FAIL] checkpoint save failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+
+    kng_checkpoint_meta_t m_out;
+    uint32_t *r_pts = NULL, *r_meta = NULL;
+    size_t r_pts_n = 0, r_meta_n = 0;
+    if (!kng_checkpoint_load(path, KNG_PUZZLE_ID, KNG_EPOCH, &m_out,
+                             &r_pts, &r_pts_n, &r_meta, &r_meta_n)) {
+        fprintf(stderr, "[FAIL] checkpoint reload failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+    if (r_pts_n != pts_n || r_meta_n != meta_n ||
+        memcmp(pts, r_pts, pts_n * sizeof(uint32_t)) != 0 ||
+        memcmp(meta, r_meta, meta_n * sizeof(uint32_t)) != 0 ||
+        m_out.batch_base != m_in.batch_base ||
+        m_out.total_steps != m_in.total_steps ||
+        m_out.total_dps != m_in.total_dps) {
+        fprintf(stderr, "[FAIL] checkpoint round-trip mismatch\n");
+        free(r_pts); free(r_meta);
+        rc = 1;
+        goto cleanup;
+    }
+    free(r_pts); free(r_meta);
+
+    /* Epoch mismatch must be rejected */
+    if (kng_checkpoint_load(path, KNG_PUZZLE_ID, "wrong-epoch-v0", &m_out,
+                            &r_pts, &r_pts_n, &r_meta, &r_meta_n)) {
+        fprintf(stderr, "[FAIL] checkpoint accepted wrong epoch!\n");
+        free(r_pts); free(r_meta);
+        rc = 1;
+        goto cleanup;
+    }
+
+    /* Flip 1 bit in payload -> CRC32C MUST reject! */
+    FILE *fp = fopen(path, "r+b");
+    if (fp) {
+        if (fseek(fp, 256L, SEEK_SET) == 0) {
+            int ch = fgetc(fp);
+            if (ch != EOF && fseek(fp, 256L, SEEK_SET) == 0) {
+                fputc(ch ^ 0x01, fp);
+            }
+        }
+        fclose(fp);
+    }
+    if (kng_checkpoint_load(path, KNG_PUZZLE_ID, KNG_EPOCH, &m_out,
+                            &r_pts, &r_pts_n, &r_meta, &r_meta_n)) {
+        fprintf(stderr, "[FAIL] checkpoint failed to detect 1-bit CRC32C corruption!\n");
+        free(r_pts); free(r_meta);
+        rc = 1;
+        goto cleanup;
+    }
+
+    printf("[PASS] Test 4: Atomic checkpoint.bin save/reload + epoch guard + CRC32C 1-bit corruption rejection\n");
+
+cleanup:
+    remove(path);
+    free(pts);
+    free(meta);
+    return rc;
+}
+
+/* ==================== Test 5: Safety Watchdog PI Thermal Governor Simulation ==================== */
+
+static int test_safety_watchdog(void) {
+    kng_watchdog_t wd;
+
+    /* 1. Rig profile MUST be rejected without explicit opt-in */
+    if (kng_watchdog_init(&wd, KNG_PROFILE_RIG, false, 0, false, NULL, 0)) {
+        fprintf(stderr, "[FAIL] rig profile accepted without --i-accept-rig-mode\n");
+        return 1;
+    }
+
+    /* 2. Balanced profile: 65% max duty, target 72C, hard pause 80C, resume <= 69C */
+    if (!kng_watchdog_init(&wd, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) {
+        fprintf(stderr, "[FAIL] balanced watchdog init failed\n");
+        return 1;
+    }
+
+    /* 2a. Fail-safe check when NVML is unavailable -> <= 45% duty */
+    kng_telemetry_t no_nvml = { false, false, false, false, false, 0, 0, 0, 0, false };
+    kng_watchdog_action_t act = kng_watchdog_step(&wd, &no_nvml, 1000ULL);
+    if (act != KNG_WD_RUN || wd.current_duty > KNG_FAILSAFE_DUTY_CAP + 1e-9) {
+        fprintf(stderr, "[FAIL] NVML-unavailable fail-safe duty=%.3f (>0.45)\n", wd.current_duty);
+        kng_watchdog_shutdown(&wd);
+        return 1;
+    }
+
+    /* 2b. Thermal trajectory: 65C (cool) -> 75C (throttling) -> 83C (30s pause) -> 68C (resume) */
+    kng_telemetry_t t65 = { true, true, true, true, true, 65, 45, 140000, 65, false };
+    for (uint64_t t = 2000ULL; t <= 12000ULL; t += 1000ULL) {
+        act = kng_watchdog_step(&wd, &t65, t);
+        if (act != KNG_WD_RUN) { fprintf(stderr, "[FAIL] paused unexpectedly at 65C\n"); return 1; }
+    }
+    double duty_at_65 = wd.current_duty;
+    if (fabs(duty_at_65 - 0.65) > 0.01) {
+        fprintf(stderr, "[FAIL] expected duty ~0.65 at 65C, got %.3f\n", duty_at_65);
+        return 1;
+    }
+
+    kng_telemetry_t t75 = { true, true, true, true, true, 75, 65, 165000, 70, false };
+    for (uint64_t t = 13000ULL; t <= 18000ULL; t += 1000ULL) {
+        act = kng_watchdog_step(&wd, &t75, t);
+        if (act != KNG_WD_RUN) { fprintf(stderr, "[FAIL] hard paused prematurely at 75C\n"); return 1; }
+    }
+    double duty_at_75 = wd.current_duty;
+    if (duty_at_75 >= duty_at_65 - 0.10) {
+        fprintf(stderr, "[FAIL] PI governor failed to throttle at 75C (duty %.3f -> %.3f)\n",
+                duty_at_65, duty_at_75);
+        return 1;
+    }
+
+    /* Hit 83C -> MUST enter 30s thermal pause */
+    kng_telemetry_t t83 = { true, true, true, true, true, 83, 85, 180000, 95, false };
+    act = kng_watchdog_step(&wd, &t83, 19000ULL);
+    if (act != KNG_WD_PAUSE_THERMAL || wd.current_duty != 0.0) {
+        fprintf(stderr, "[FAIL] 83C did not trigger KNG_WD_PAUSE_THERMAL\n");
+        return 1;
+    }
+
+    /* At t=30s (only 11s into 30s pause), even if 68C, MUST stay paused! */
+    kng_telemetry_t t68 = { true, true, true, true, true, 68, 50, 40000, 0, false };
+    act = kng_watchdog_step(&wd, &t68, 30000ULL);
+    if (act != KNG_WD_PAUSE_THERMAL) {
+        fprintf(stderr, "[FAIL] resumed before 30s cooldown expired!\n");
+        return 1;
+    }
+
+    /* At t=50s (31s elapsed) and 68C (<= 69C resume threshold) -> MUST resume gently */
+    act = kng_watchdog_step(&wd, &t68, 50000ULL);
+    if (act != KNG_WD_RUN || wd.current_duty <= 0.0 || wd.current_duty > 0.36) {
+        fprintf(stderr, "[FAIL] failed gentle resume at 68C after 30s (act=%d, duty=%.3f)\n",
+                (int)act, wd.current_duty);
+        return 1;
+    }
+
+    /* 2c. 0-RPM Fan fault at 66C -> MUST trigger KNG_WD_PAUSE_FAN_FAULT */
+    kng_telemetry_t fan0 = { true, true, true, true, true, 66, 0, 120000, 60, false };
+    act = kng_watchdog_step(&wd, &fan0, 51000ULL);
+    if (act != KNG_WD_PAUSE_FAN_FAULT || wd.current_duty != 0.0) {
+        fprintf(stderr, "[FAIL] 0-RPM fan at 66C did not trigger KNG_WD_PAUSE_FAN_FAULT\n");
+        return 1;
+    }
+
+    /* 2d. Battery guard -> MUST trigger KNG_WD_PAUSE_BATTERY */
+    kng_telemetry_t batt = { true, true, true, true, true, 55, 30, 50000, 40, true };
+    act = kng_watchdog_step(&wd, &batt, 90000ULL);
+    if (act != KNG_WD_PAUSE_BATTERY || wd.current_duty != 0.0) {
+        fprintf(stderr, "[FAIL] battery guard did not pause\n");
+        return 1;
+    }
+
+    /* 2e. WDDM TDR slice cap tuner: 55ms slice MUST immediately cut steps */
+    uint32_t s_tuned = kng_watchdog_tune_steps(&wd, 100u, 55.0, 1u, 1024u);
+    if (s_tuned >= 60u) {
+        fprintf(stderr, "[FAIL] slice tuner did not back off fast on 55ms slice (got %u)\n", s_tuned);
+        return 1;
+    }
+
+    kng_watchdog_shutdown(&wd);
+    printf("[PASS] Test 5: Safety Watchdog (rig opt-in, <=45%% fail-safe, PI 65C[%.0f%%]->75C[%.0f%%]->83C[PAUSE]->68C[RESUME], 0-RPM fan fault, battery guard, TDR slice tuner)\n",
+           duty_at_65 * 100.0, duty_at_75 * 100.0);
+    return 0;
+}
+
+/* ==================== Test 6: Exact CUDA 32-bit Limb Mul + Reduce512 Parity ==================== */
+
+static void cuda_ref_fe_norm(kng_fe256_t *r, const kng_fe256_t *a) {
+    uint32_t t[8];
+    uint64_t c = (uint64_t)a->d[0] + 0x3d1ULL; t[0] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)a->d[1] + 1ULL;             t[1] = (uint32_t)c; c >>= 32;
+    for (int i = 2; i < 8; ++i) {
+        c += (uint64_t)a->d[i]; t[i] = (uint32_t)c; c >>= 32;
+    }
+    if (c != 0ULL) {
+        for (int i = 0; i < 8; ++i) r->d[i] = t[i];
+    } else {
+        *r = *a;
+    }
+}
+
+static void cuda_ref_fe_mul(kng_fe256_t *out, const kng_fe256_t *a, const kng_fe256_t *b) {
+    /* Exact 32-bit limb mirror of cuda_backend.cu mul_row_add + fe_reduce_512_dev */
+    uint32_t p[16] = {0};
+    for (int i = 0; i < 8; ++i) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; ++j) {
+            uint64_t prod = (uint64_t)a->d[j] * (uint64_t)b->d[i] + (uint64_t)p[i + j] + carry;
+            p[i + j] = (uint32_t)prod;
+            carry = prod >> 32;
+        }
+        p[i + 8] = (uint32_t)carry;
+    }
+
+    uint32_t t[8];
+    uint64_t c = 0;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = (uint64_t)p[i] + (uint64_t)p[8 + i] * 977ULL + c;
+        t[i] = (uint32_t)v;
+        c = v >> 32;
+    }
+    /* Add (hi << 32) */
+    uint64_t c2 = 0;
+    for (int i = 0; i < 7; ++i) {
+        uint64_t v = (uint64_t)t[i + 1] + (uint64_t)p[8 + i] + c2;
+        t[i + 1] = (uint32_t)v;
+        c2 = v >> 32;
+    }
+    uint64_t carry_top = c + (uint64_t)p[15] + c2;
+    uint64_t c977 = carry_top * 977ULL;
+    uint32_t f0 = (uint32_t)c977;
+    uint32_t f1 = (uint32_t)(c977 >> 32);
+    uint32_t c_lo = (uint32_t)carry_top;
+    uint32_t c_hi = (uint32_t)(carry_top >> 32);
+
+    uint64_t ov = 0;
+    uint64_t s = (uint64_t)t[0] + f0;          t[0] = (uint32_t)s; ov = s >> 32;
+    s = (uint64_t)t[1] + f1 + ov;              t[1] = (uint32_t)s; ov = s >> 32;
+    for (int i = 2; i < 8; ++i) {
+        s = (uint64_t)t[i] + ov;               t[i] = (uint32_t)s; ov = s >> 32;
+    }
+    uint64_t ov2 = 0;
+    s = (uint64_t)t[1] + c_lo;                 t[1] = (uint32_t)s; ov2 = s >> 32;
+    s = (uint64_t)t[2] + c_hi + ov2;           t[2] = (uint32_t)s; ov2 = s >> 32;
+    for (int i = 3; i < 8; ++i) {
+        s = (uint64_t)t[i] + ov2;              t[i] = (uint32_t)s; ov2 = s >> 32;
+    }
+    if ((ov + ov2) != 0ULL) {
+        uint64_t w = (uint64_t)t[0] + 0x3d1ULL; t[0] = (uint32_t)w; w >>= 32;
+        w += (uint64_t)t[1] + 1ULL;             t[1] = (uint32_t)w; w >>= 32;
+        for (int i = 2; i < 8; ++i) {
+            w += (uint64_t)t[i]; t[i] = (uint32_t)w; w >>= 32;
+        }
+    }
+    kng_fe256_t tmp;
+    memcpy(tmp.d, t, sizeof(t));
+    cuda_ref_fe_norm(out, &tmp);
+}
+
+static int test_cuda_fe_reduce_parity(void) {
+    static const char *EDGES[6] = {
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e", /* p - 1 */
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2d", /* p - 2 */
+        "8000000000000000000000000000000000000000000000000000000000000000",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"  /* Gx */
+    };
+    kng_fe256_t edges[6];
+    for (int i = 0; i < 6; ++i) kng_fe_from_hex(&edges[i], EDGES[i]);
+
+    int checked = 0;
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) {
+            kng_fe256_t r_host, r_cuda;
+            kng_fe_mul(&r_host, &edges[i], &edges[j]);
+            cuda_ref_fe_mul(&r_cuda, &edges[i], &edges[j]);
+            if (!kng_fe_eq(&r_host, &r_cuda)) {
+                fprintf(stderr, "[FAIL] CUDA fe_reduce_512 edge mismatch (%d,%d)\n", i, j);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    uint64_t rng = 0xdeadbeefcafebabeULL;
+    for (int i = 0; i < 220; ++i) {
+        kng_fe256_t a, b, r_host, r_cuda;
+        for (int w = 0; w < 8; ++w) {
+            a.d[w] = (uint32_t)ref_splitmix64(&rng);
+            b.d[w] = (uint32_t)ref_splitmix64(&rng);
+        }
+        cuda_ref_fe_norm(&a, &a);
+        cuda_ref_fe_norm(&b, &b);
+        kng_fe_mul(&r_host, &a, &b);
+        cuda_ref_fe_mul(&r_cuda, &a, &b);
+        if (!kng_fe_eq(&r_host, &r_cuda)) {
+            fprintf(stderr, "[FAIL] CUDA fe_reduce_512 random mismatch #%d\n", i);
+            return 1;
+        }
+        checked++;
+    }
+    printf("[PASS] Test 6: %d/%d CUDA 32-bit limb mul+reduce512+norm vectors bit-exact vs 64-bit host\n",
+           checked, checked);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *k13_path = "../stack1-poc/public/sched_xiii_bal_7200_nb128.k13";
+    bool dump_json = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--dump-json") == 0) {
+            dump_json = true;
+        } else if (strcmp(argv[i], "--k13") == 0 && i + 1 < argc) {
+            k13_path = argv[++i];
+        }
+    }
+
+    if (dump_json) {
+        return test_lut_and_k13b(k13_path, true);
+    }
+
+    printf("=== KANGAROO NATIVE CLIENT PARITY & SAFETY VERIFICATION ===\n");
+    int fails = 0;
+    fails += test_lut_and_k13b(k13_path, false);
+    fails += test_btc_vectors();
+    fails += test_canonical_minx_and_curve_invariant();
+    fails += test_checkpoint();
+    fails += test_safety_watchdog();
+    fails += test_cuda_fe_reduce_parity();
+
+    if (fails == 0) {
+        printf("=== ALL 6 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        return 0;
+    }
+    fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);
+    return 1;
+}
