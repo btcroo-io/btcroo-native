@@ -342,14 +342,15 @@ static bool http_request_opts(
             proto_ok = true;
         }
     }
-#  endif
-    if (!proto_ok) {
+#  else
+    {
         long proto_mask = is_https ? (long)CURLPROTO_HTTPS : (long)CURLPROTO_HTTP;
         if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS, proto_mask) == CURLE_OK &&
             curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, proto_mask) == CURLE_OK) {
             proto_ok = true;
         }
     }
+#  endif
     if (!proto_ok) {
         if (resolve_list) curl_slist_free_all(resolve_list);
         curl_slist_free_all(headers);
