@@ -1,8 +1,18 @@
-#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#elif !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 
 #include "gpu_backend.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
+#include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,10 +38,10 @@ static double monotonic_sec(void) {
 #endif
 
 /* ============================================================================
- * Kangaroo Native GPU Client CLI (Wave 38 — Puzzle #140 Class B)
+ * Kangaroo Native GPU Client CLI (Puzzle #140)
  *   - Pluggable GPU backend (`cuda` for NVIDIA sm_75..sm_120, `vulkan` AMD stub)
  *   - Ironclad read-only NVML thermal watchdog + WDDM TDR <= 28ms slice cap
- *   - Atomic local checkpoint.bin every 60s (0 cloud trail bandwidth)
+ *   - Atomic local checkpoint.bin every 600s (0 cloud trail bandwidth)
  *   - Verified pool checkpoints (Full 2^40.5 DPs + Native 2^36 Micro-DPs)
  *   - Graceful SIGINT/SIGTERM: finishes <= 28ms slice, saves checkpoint, flushes DPs
  * ============================================================================ */
@@ -87,7 +97,9 @@ typedef struct {
     int32_t                 max_temp_c;
     bool                    allow_battery;
     uint32_t                num_walkers;
+    uint32_t                ckpt_interval_sec;
     bool                    dry_run;
+    bool                    allow_insecure_http;
     bool                    offline_bench;
     uint32_t                bench_seconds;
     bool                    selftest;
@@ -103,24 +115,85 @@ static void print_usage(const char *prog) {
         "  --address <btc>       Mainnet BTC payout address (Bech32/Bech32m/Base58Check)\n"
         "  --profile <name>      Safety profile: eco | balanced (default) | high | rig\n"
         "  --i-accept-rig-mode   Required explicit acknowledgement for 'rig' (95%% / 84C)\n"
-        "  --max-temp <C>        Lower thermal hard-pause ceiling (55..profile max)\n"
+        "  --max-temp <C>        Lower thermal hard-pause ceiling (55..84, capped by profile)\n"
         "  --allow-battery       Allow running on laptop battery power\n"
         "  --backend <name>      GPU backend: cuda (default) | vulkan\n"
         "  --device <idx>        GPU index (default: 0)\n"
         "  --device-name <str>   Select GPU by substring match (e.g. \"2070\")\n"
         "  --list-devices        List detected GPUs and exit\n"
-        "  --walkers <N>         Override walker count (0 = GPU optimal default)\n"
-        "  --pool <url>          Pool API base URL (default: %s)\n"
+        "  --walkers <N>         Override walker count (0 = GPU optimal default, max %u)\n"
+        "  --pool <url>          Pool HTTPS API base URL (default: %s)\n"
+        "  --allow-insecure-http Allow http:// ONLY for loopback pools (localhost/127.0.0.1/[::1])\n"
         "  --schedule <path>     Path to %s\n"
         "  --checkpoint <path>   Local atomic checkpoint path (default: checkpoint.bin)\n"
+        "  --ckpt-interval <s>   Periodic checkpoint save interval in sec (default: 600, 0=exit only)\n"
         "  --receipts <path>     Local Ed25519 receipt log (default: receipts.jsonl)\n"
         "  --dry-run             Offline mode (zero network requests, local walk only)\n"
         "  --offline-bench [sec] Run timed offline GPU benchmark (default: 15s)\n"
         "  --selftest            Run quick host crypto/address/watchdog self-test & exit\n"
         "  --gpu-verify          Verify GPU walk vs independent host secp256k1 & DP oracle\n"
         "  -h, --help            Show this help message\n",
-        prog, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
+        prog, KNG_MAX_GPU_WALKERS, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
     );
+}
+
+static bool copy_cli_str(char *dst, size_t dst_cap, const char *src, const char *flag_name) {
+    if (!src || !src[0]) {
+        fprintf(stderr, "Option %s requires a non-empty value\n", flag_name);
+        return false;
+    }
+    if (strlen(src) >= dst_cap) {
+        fprintf(stderr, "Option %s value exceeds %zu bytes\n", flag_name, dst_cap - 1u);
+        return false;
+    }
+    snprintf(dst, dst_cap, "%s", src);
+    return true;
+}
+
+static bool parse_strict_i32(
+    const char *s,
+    int32_t min_v,
+    int32_t max_v,
+    const char *flag_name,
+    int32_t *out
+) {
+    if (!s || !s[0] || (!isdigit((unsigned char)s[0]) && s[0] != '-')) {
+        fprintf(stderr, "Invalid integer for %s: \"%s\"\n", flag_name, s ? s : "");
+        return false;
+    }
+    char *endp = NULL;
+    errno = 0;
+    long v = strtol(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v < (long)min_v || v > (long)max_v) {
+        fprintf(stderr, "Out-of-range/invalid integer for %s: \"%s\" (expected %d..%d)\n",
+                flag_name, s, (int)min_v, (int)max_v);
+        return false;
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+static bool parse_strict_u32(
+    const char *s,
+    uint32_t min_v,
+    uint32_t max_v,
+    const char *flag_name,
+    uint32_t *out
+) {
+    if (!s || !s[0] || !isdigit((unsigned char)s[0])) {
+        fprintf(stderr, "Invalid unsigned integer for %s: \"%s\"\n", flag_name, s ? s : "");
+        return false;
+    }
+    char *endp = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v < (unsigned long)min_v || v > (unsigned long)max_v) {
+        fprintf(stderr, "Out-of-range/invalid unsigned integer for %s: \"%s\" (expected %u..%u)\n",
+                flag_name, s, min_v, max_v);
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
 }
 
 static bool parse_args(int argc, char **argv, cli_opts_t *o) {
@@ -131,9 +204,10 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     snprintf(o->checkpoint_path, sizeof(o->checkpoint_path), "checkpoint.bin");
     snprintf(o->receipts_path, sizeof(o->receipts_path), "receipts.jsonl");
     snprintf(o->backend_name, sizeof(o->backend_name), "cuda");
-    o->device_index  = -1;
-    o->profile_id    = KNG_PROFILE_BALANCED;
-    o->bench_seconds = 15u;
+    o->device_index      = -1;
+    o->profile_id        = KNG_PROFILE_BALANCED;
+    o->ckpt_interval_sec = 600u;
+    o->bench_seconds     = 15u;
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -141,21 +215,31 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             print_usage(argv[0]);
             exit(0);
         } else if (strcmp(arg, "--address") == 0 && i + 1 < argc) {
-            snprintf(o->address, sizeof(o->address), "%s", argv[++i]);
+            if (!copy_cli_str(o->address, sizeof(o->address), argv[++i], "--address")) return false;
         } else if (strcmp(arg, "--pool") == 0 && i + 1 < argc) {
-            snprintf(o->pool_url, sizeof(o->pool_url), "%s", argv[++i]);
+            if (!copy_cli_str(o->pool_url, sizeof(o->pool_url), argv[++i], "--pool")) return false;
+        } else if (strcmp(arg, "--allow-insecure-http") == 0) {
+            o->allow_insecure_http = true;
         } else if (strcmp(arg, "--schedule") == 0 && i + 1 < argc) {
-            snprintf(o->schedule_path, sizeof(o->schedule_path), "%s", argv[++i]);
+            if (!copy_cli_str(o->schedule_path, sizeof(o->schedule_path), argv[++i], "--schedule")) return false;
         } else if (strcmp(arg, "--checkpoint") == 0 && i + 1 < argc) {
-            snprintf(o->checkpoint_path, sizeof(o->checkpoint_path), "%s", argv[++i]);
+            if (!copy_cli_str(o->checkpoint_path, sizeof(o->checkpoint_path), argv[++i], "--checkpoint")) return false;
+        } else if (strcmp(arg, "--ckpt-interval") == 0 && i + 1 < argc) {
+            if (!parse_strict_u32(argv[++i], 0u, 86400u * 30u, "--ckpt-interval", &o->ckpt_interval_sec)) {
+                return false;
+            }
         } else if (strcmp(arg, "--receipts") == 0 && i + 1 < argc) {
-            snprintf(o->receipts_path, sizeof(o->receipts_path), "%s", argv[++i]);
+            if (!copy_cli_str(o->receipts_path, sizeof(o->receipts_path), argv[++i], "--receipts")) return false;
         } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
-            snprintf(o->backend_name, sizeof(o->backend_name), "%s", argv[++i]);
+            if (!copy_cli_str(o->backend_name, sizeof(o->backend_name), argv[++i], "--backend")) return false;
+            if (strcmp(o->backend_name, "cuda") != 0 && strcmp(o->backend_name, "vulkan") != 0) {
+                fprintf(stderr, "Unknown --backend \"%s\" (expected cuda|vulkan)\n", o->backend_name);
+                return false;
+            }
         } else if (strcmp(arg, "--device") == 0 && i + 1 < argc) {
-            o->device_index = (int32_t)atoi(argv[++i]);
+            if (!parse_strict_i32(argv[++i], 0, 1024, "--device", &o->device_index)) return false;
         } else if (strcmp(arg, "--device-name") == 0 && i + 1 < argc) {
-            snprintf(o->device_name, sizeof(o->device_name), "%s", argv[++i]);
+            if (!copy_cli_str(o->device_name, sizeof(o->device_name), argv[++i], "--device-name")) return false;
         } else if (strcmp(arg, "--profile") == 0 && i + 1 < argc) {
             kng_safety_profile_t p;
             const char *pname = argv[++i];
@@ -167,18 +251,20 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         } else if (strcmp(arg, "--i-accept-rig-mode") == 0) {
             o->accept_rig_mode = true;
         } else if (strcmp(arg, "--max-temp") == 0 && i + 1 < argc) {
-            o->max_temp_c = (int32_t)atoi(argv[++i]);
+            if (!parse_strict_i32(argv[++i], 55, 84, "--max-temp", &o->max_temp_c)) return false;
         } else if (strcmp(arg, "--allow-battery") == 0) {
             o->allow_battery = true;
         } else if (strcmp(arg, "--walkers") == 0 && i + 1 < argc) {
-            o->num_walkers = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (!parse_strict_u32(argv[++i], 0u, KNG_MAX_GPU_WALKERS, "--walkers", &o->num_walkers)) return false;
         } else if (strcmp(arg, "--dry-run") == 0) {
             o->dry_run = true;
         } else if (strcmp(arg, "--offline-bench") == 0) {
             o->offline_bench = true;
             o->dry_run = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
-                o->bench_seconds = (uint32_t)strtoul(argv[++i], NULL, 10);
+                if (!parse_strict_u32(argv[++i], 1u, 86400u, "--offline-bench", &o->bench_seconds)) {
+                    return false;
+                }
             }
         } else if (strcmp(arg, "--selftest") == 0) {
             o->selftest = true;
@@ -188,7 +274,18 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         } else if (strcmp(arg, "--list-devices") == 0) {
             o->list_devices = true;
         } else {
-            fprintf(stderr, "Unknown argument: %s\n", arg);
+            fprintf(stderr, "Unknown or incomplete argument: %s\n", arg);
+            return false;
+        }
+    }
+
+    {
+        kng_pool_client_t tmp_pool;
+        if (!kng_pool_init_with_opts(&tmp_pool, o->pool_url, o->address, o->backend_name,
+                                     o->receipts_path, o->dry_run, o->allow_insecure_http)) {
+            fprintf(stderr,
+                    "Invalid --pool URL \"%s\": must use https:// (or http:// on loopback only with --allow-insecure-http)\n",
+                    o->pool_url);
             return false;
         }
     }
@@ -669,9 +766,17 @@ typedef struct {
     size_t          count;
 } dp_stage_queue_t;
 
-static void queue_push(dp_stage_queue_t *q, const kng_dp_record_t *recs, size_t n) {
-    for (size_t i = 0; i < n && q->count < 1024u; ++i) {
-        q->items[q->count++] = recs[i];
+static void queue_push(dp_stage_queue_t *q, const kng_dp_record_t *recs, size_t n, const char *label) {
+    size_t dropped = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        if (q->count < 1024u) {
+            q->items[q->count++] = recs[i];
+        } else {
+            dropped++;
+        }
+    }
+    if (dropped > 0u && label) {
+        fprintf(stderr, "[pool] WARNING: %s stage queue full (1024); %zu record(s) dropped.\n", label, dropped);
     }
 }
 
@@ -682,6 +787,23 @@ static void queue_drop_front(dp_stage_queue_t *q, size_t n) {
     }
     memmove(q->items, q->items + n, (q->count - n) * sizeof(kng_dp_record_t));
     q->count -= n;
+}
+
+static void queue_drop_masked(dp_stage_queue_t *q, size_t prefix_len, uint64_t mask) {
+    if (!q || q->count == 0u || prefix_len == 0u || mask == 0ULL) return;
+    if (prefix_len > q->count) prefix_len = q->count;
+    if (prefix_len > 64u) prefix_len = 64u;
+    size_t write_idx = 0u;
+    for (size_t i = 0; i < prefix_len; ++i) {
+        if ((mask & (1ULL << i)) == 0ULL) {
+            q->items[write_idx++] = q->items[i];
+        }
+    }
+    size_t tail = q->count - prefix_len;
+    if (tail > 0u && write_idx < prefix_len) {
+        memmove(&q->items[write_idx], &q->items[prefix_len], tail * sizeof(kng_dp_record_t));
+    }
+    q->count = write_idx + tail;
 }
 
 int main(int argc, char **argv) {
@@ -736,14 +858,25 @@ int main(int argc, char **argv) {
     printf("[init] Kangaroo Native Client (epoch=%s, puzzle=%s)\n", puzzle.epoch, puzzle.puzzle_id);
     printf("[init] Payout address: %s (%s)\n", owner_norm, opts.dry_run ? "DRY-RUN" : opts.pool_url);
 
+    kng_pool_client_t pool;
+    if (!kng_pool_init_with_opts(&pool, opts.pool_url, owner_norm, vt->engine_name,
+                                 opts.receipts_path, opts.dry_run, opts.allow_insecure_http)) {
+        fprintf(stderr, "[pool] Invalid pool configuration — exiting cleanly.\n");
+        return 1;
+    }
+    if (!kng_pool_acquire_lease(&pool, &puzzle)) {
+        fprintf(stderr, "[pool] Initial lease acquisition failed — exiting cleanly.\n");
+        return 1;
+    }
+
     kng_tables_t tables;
-    if (!kng_build_tables_from_file(&tables, &puzzle, opts.schedule_path)) {
+    if (!kng_build_tables_from_file_with_policy(&tables, &puzzle, opts.schedule_path, pool.species_policy)) {
         fprintf(stderr, "[error] Failed to construct Design XIII LUT/schedule.\n");
         return 1;
     }
-    printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (S=%u, NV=%u, barDiv=%.2f)\n",
+    printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (S=%u, NV=%u, barDiv=%.2f, policy=%s)\n",
            tables.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat",
-           tables.meta.S, tables.meta.NV, tables.meta.bar_div);
+           tables.meta.S, tables.meta.NV, tables.meta.bar_div, pool.species_policy);
 
     kng_gpu_init_opts_t gopts;
     memset(&gopts, 0, sizeof(gopts));
@@ -778,16 +911,6 @@ int main(int argc, char **argv) {
     printf("[safety] Profile '%s': max_duty=%.0f%% target<=%dC pause>=%dC slice<=%.0fms (TDR-safe)\n",
            wd.profile.name, wd.profile.max_duty * 100.0,
            wd.profile.target_temp_c, wd.profile.hard_pause_c, wd.profile.target_slice_ms);
-
-    kng_pool_client_t pool;
-    kng_pool_init(&pool, opts.pool_url, owner_norm, vt->engine_name, opts.receipts_path, opts.dry_run);
-    if (!kng_pool_acquire_lease(&pool, &puzzle)) {
-        fprintf(stderr, "[pool] Initial lease acquisition failed — exiting cleanly.\n");
-        kng_watchdog_shutdown(&wd);
-        vt->destroy(gpu_ctx);
-        kng_free_tables(&tables);
-        return 1;
-    }
 
     /* Try resuming atomic local checkpoint.bin */
     kng_checkpoint_meta_t ckpt_meta;
@@ -851,6 +974,7 @@ int main(int argc, char **argv) {
     uint32_t steady_power_n     = 0u;
     uint64_t last_ckpt_save_ms  = start_ms;
     uint64_t last_pool_sync_ms  = start_ms;
+    uint64_t next_pool_retry_ms = 0ULL;
     uint64_t last_status_ms     = start_ms;
     uint64_t last_log_ms        = start_ms;
     uint64_t steps_since_sync   = 0ULL;
@@ -916,11 +1040,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        queue_push(&staged_dps, slice_dps, st.dp_count);
-        queue_push(&staged_micro, slice_micro, st.micro_dp_count);
+        queue_push(&staged_dps, slice_dps, st.dp_count, "Full DP");
+        queue_push(&staged_micro, slice_micro, st.micro_dp_count, NULL);
 
         /* Tune steps_per_dispatch to enforce <= 28ms WDDM TDR slice cap */
         steps_per_dispatch = kng_watchdog_tune_steps(&wd, steps_per_dispatch, st.slice_ms, 1u, 1024u);
+        if (steps_per_dispatch == 1u && wd.consecutive_over_cap >= 10u) {
+            fprintf(stderr,
+                    "[safety] WARNING: 1-step GPU slice exceeded TDR ceiling 10x consecutively — cooling down 5s.\n");
+            interruptible_sleep(5000u);
+            wd.consecutive_over_cap = 0u;
+        }
 
         /* Duty-cycle rest to enforce profile thermal/power cap */
         double rest_ms = kng_watchdog_rest_ms(&wd, st.slice_ms);
@@ -944,25 +1074,40 @@ int main(int argc, char **argv) {
             last_log_ms = now_ms;
         }
 
-        /* Pool checkpoint submission (immediately if Full DP found, or every 30s) */
-        if (!opts.dry_run && (staged_dps.count > 0 || staged_micro.count > 0 || (now_ms - last_pool_sync_ms >= 30000ULL))) {
+        /* Pool checkpoint submission (immediately if Full/Micro DP found, or every 30s; 5s retry backoff) */
+        if (!opts.dry_run && now_ms >= next_pool_retry_ms &&
+            (staged_dps.count > 0 || staged_micro.count > 0 || (now_ms - last_pool_sync_ms >= 30000ULL))) {
             double dt = (double)(now_ms - last_pool_sync_ms) / 1000.0;
             double ops_s = (dt > 0.0) ? ((double)steps_since_sync / dt) : 0.0;
             size_t send_dp = (staged_dps.count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps.count;
             size_t send_mu = (staged_micro.count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro.count;
             size_t acc_dp = 0, acc_mu = 0;
-            if (kng_pool_submit_checkpoint(&pool, &puzzle, steps_since_sync, ops_s, false,
-                                           staged_dps.items, send_dp, staged_micro.items, send_mu,
-                                           &acc_dp, &acc_mu)) {
+            bool ckpt_ok = kng_pool_submit_checkpoint(
+                &pool, &puzzle, steps_since_sync, ops_s, false,
+                staged_dps.items, send_dp, staged_micro.items, send_mu,
+                &acc_dp, &acc_mu);
+            if (pool.last_confirmed_dp_mask != 0ULL) {
+                queue_drop_masked(&staged_dps, send_dp, pool.last_confirmed_dp_mask);
+            }
+            if (ckpt_ok) {
                 if (send_dp > 0 || send_mu > 0) {
-                    printf("[pool] Checkpoint OK: sent=%zu DP / %zu uDP -> Edge-verified=%zu DP / %zu uDP\n",
+                    printf("[pool] Checkpoint OK: sent=%zu DP / %zu uDP -> pool-verified=%zu DP / %zu uDP\n",
                            send_dp, send_mu, acc_dp, acc_mu);
                     fflush(stdout);
                 }
-                queue_drop_front(&staged_dps, send_dp);
                 queue_drop_front(&staged_micro, send_mu);
                 steps_since_sync = 0ULL;
                 last_pool_sync_ms = now_ms;
+                next_pool_retry_ms = 0ULL;
+            } else if (pool.solved_on_chain || pool.epoch_conflict) {
+                printf("[pool] %s — halting cleanly!\n",
+                       pool.epoch_conflict
+                           ? "Target parameters updated (HTTP 409)"
+                           : "Puzzle #140 reported SOLVED/HALTED");
+                break;
+            } else {
+                if (acc_mu > 0u) queue_drop_front(&staged_micro, acc_mu);
+                next_pool_retry_ms = now_ms + 5000ULL;
             }
         }
 
@@ -970,14 +1115,15 @@ int main(int argc, char **argv) {
         if (!opts.dry_run && (now_ms - last_status_ms >= 60000ULL)) {
             bool solved = false;
             if (kng_pool_check_status(&pool, &solved) && solved) {
-                printf("[pool] Puzzle #140 reported SOLVED on-chain/hive — halting cleanly!\n");
+                printf("[pool] Puzzle #140 reported SOLVED by pool/on-chain — halting cleanly!\n");
                 break;
             }
             last_status_ms = now_ms;
         }
 
-        /* Atomic local checkpoint.bin every 60s (0 cloud trail bandwidth) */
-        if (!opts.offline_bench && ckpt_pts_buf && ckpt_meta_buf && (now_ms - last_ckpt_save_ms >= 60000ULL)) {
+        /* Atomic local checkpoint.bin every ckpt_interval_sec (default 600s, 0=exit only; 0 cloud trail BW) */
+        if (!opts.offline_bench && opts.ckpt_interval_sec > 0u && ckpt_pts_buf && ckpt_meta_buf &&
+            (now_ms - last_ckpt_save_ms >= (uint64_t)opts.ckpt_interval_sec * 1000ULL)) {
             if (vt->download_state(gpu_ctx, ckpt_pts_buf, pts_words, ckpt_meta_buf, meta_words, &ckpt_meta.batch_base)) {
                 if (kng_checkpoint_save(opts.checkpoint_path, &ckpt_meta,
                                         ckpt_pts_buf, pts_words, ckpt_meta_buf, meta_words)) {
@@ -997,20 +1143,34 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!opts.dry_run) {
-        while (staged_dps.count > 0 || staged_micro.count > 0 || steps_since_sync > 0) {
+    if (!opts.dry_run && !pool.solved_on_chain && !pool.epoch_conflict) {
+        do {
             size_t send_dp = (staged_dps.count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps.count;
             size_t send_mu = (staged_micro.count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro.count;
+            bool is_final_batch = (staged_dps.count <= send_dp && staged_micro.count <= send_mu);
             size_t acc_dp = 0, acc_mu = 0;
-            if (!kng_pool_submit_checkpoint(&pool, &puzzle, steps_since_sync, 0.0, true,
-                                            staged_dps.items, send_dp, staged_micro.items, send_mu,
-                                            &acc_dp, &acc_mu)) {
+            bool flush_ok = kng_pool_submit_checkpoint(
+                &pool, &puzzle, steps_since_sync, 0.0, is_final_batch,
+                staged_dps.items, send_dp, staged_micro.items, send_mu,
+                &acc_dp, &acc_mu);
+            if (pool.last_confirmed_dp_mask != 0ULL) {
+                queue_drop_masked(&staged_dps, send_dp, pool.last_confirmed_dp_mask);
+            }
+            if (!flush_ok) {
+                if (acc_mu > 0u) queue_drop_front(&staged_micro, acc_mu);
                 break;
             }
-            queue_drop_front(&staged_dps, send_dp);
+            if (send_dp > 0 || send_mu > 0) {
+                printf("[exit] Final flush OK: sent=%zu DP / %zu uDP -> pool-verified=%zu DP / %zu uDP\n",
+                       send_dp, send_mu, acc_dp, acc_mu);
+            }
             queue_drop_front(&staged_micro, send_mu);
             steps_since_sync = 0ULL;
-            if (staged_dps.count == 0 && staged_micro.count == 0) break;
+        } while (staged_dps.count > 0 || staged_micro.count > 0);
+        if (staged_dps.count > 0u) {
+            fprintf(stderr,
+                    "[exit] WARNING: %zu staged Full DP(s) could not be confirmed by pool before exit.\n",
+                    staged_dps.count);
         }
     }
 

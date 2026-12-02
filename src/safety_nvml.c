@@ -1,4 +1,12 @@
-#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#elif !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 
 #include "safety_watchdog.h"
 #include <ctype.h>
@@ -109,10 +117,38 @@ static void dyn_close(void *lib) {
 static kng_nvml_api_t *nvml_try_load(void) {
     void *lib = NULL;
 #if defined(_WIN32)
-    lib = (void *)LoadLibraryA("nvml.dll");
+#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#    define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#  endif
+    char sys_dir[MAX_PATH];
+    UINT slen = GetSystemDirectoryA(sys_dir, (UINT)sizeof(sys_dir));
+    if (slen > 0u && slen < sizeof(sys_dir) - 16u) {
+        char nvml_path[MAX_PATH];
+        int pn = snprintf(nvml_path, sizeof(nvml_path), "%s\\nvml.dll", sys_dir);
+        if (pn > 0 && (size_t)pn < sizeof(nvml_path)) {
+            lib = (void *)LoadLibraryExA(nvml_path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+    if (!lib) {
+        lib = (void *)LoadLibraryExA("nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
 #elif defined(__linux__)
-    lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
-    if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_LAZY);
+    static const char *const NVML_LIBS[] = {
+        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib64/libnvidia-ml.so.1",
+        "/usr/lib/libnvidia-ml.so.1",
+        "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+        "/lib64/libnvidia-ml.so.1",
+        "/lib/libnvidia-ml.so.1",
+        "/usr/lib/x86_64-linux-gnu/nvidia/current/libnvidia-ml.so.1",
+        "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+        NULL
+    };
+    for (int i = 0; NVML_LIBS[i] && !lib; ++i) {
+        lib = dlopen(NVML_LIBS[i], RTLD_LAZY | RTLD_LOCAL);
+    }
 #else
     /* macOS: no NVIDIA NVML */
     lib = NULL;
@@ -240,8 +276,9 @@ bool kng_watchdog_init(
                 wd->current_duty * 100.0);
     }
 
-    wd->ema_slice_ms = wd->profile.target_slice_ms * 0.5;
-    wd->last_action  = KNG_WD_RUN;
+    wd->ema_slice_ms         = wd->profile.target_slice_ms * 0.5;
+    wd->emergency_pause_kind = KNG_WD_RUN;
+    wd->last_action          = KNG_WD_RUN;
     return true;
 }
 
@@ -360,15 +397,22 @@ kng_watchdog_action_t kng_watchdog_step(
     wd->last_telemetry = *tel;
     wd->last_poll_ms   = now_ms;
 
-    /* 1. Battery guard takes priority */
+    /* 1. Battery guard preserves emergency_pause_kind instead of clearing it */
     if (tel->on_battery && !wd->allow_battery) {
         wd->current_duty = 0.0;
         wd->last_action  = KNG_WD_PAUSE_BATTERY;
         return KNG_WD_PAUSE_BATTERY;
     }
 
-    /* 2. Fail-safe cap when NVML telemetry is absent */
+    /* 2. Fail CLOSED if an emergency thermal/fan pause is active when NVML fails */
     if (!tel->nvml_ok || !tel->temp_supported) {
+        if (wd->emergency_pause_kind != KNG_WD_RUN || now_ms < wd->pause_until_ms) {
+            wd->current_duty = 0.0;
+            wd->pi_integral  = 0.0;
+            wd->last_action  = (wd->emergency_pause_kind != KNG_WD_RUN)
+                ? wd->emergency_pause_kind : KNG_WD_PAUSE_THERMAL;
+            return wd->last_action;
+        }
         double cap = wd->profile.max_duty;
         if (cap > KNG_FAILSAFE_DUTY_CAP) cap = KNG_FAILSAFE_DUTY_CAP;
         wd->current_duty = cap;
@@ -379,10 +423,11 @@ kng_watchdog_action_t kng_watchdog_step(
 
     /* 3. Fan-health emergency fault: 0% fan while GPU >= 65C */
     if (tel->fan_supported && tel->fan_pct == 0 && tel->temp_c >= KNG_FAN_FAULT_MIN_TEMP_C) {
-        wd->pause_until_ms = now_ms + KNG_THERMAL_PAUSE_MS;
-        wd->current_duty   = 0.0;
-        wd->pi_integral    = 0.0;
-        wd->last_action    = KNG_WD_PAUSE_FAN_FAULT;
+        wd->pause_until_ms       = now_ms + KNG_THERMAL_PAUSE_MS;
+        wd->current_duty         = 0.0;
+        wd->pi_integral          = 0.0;
+        wd->emergency_pause_kind = KNG_WD_PAUSE_FAN_FAULT;
+        wd->last_action          = KNG_WD_PAUSE_FAN_FAULT;
         return KNG_WD_PAUSE_FAN_FAULT;
     }
 
@@ -391,25 +436,30 @@ kng_watchdog_action_t kng_watchdog_step(
         wd->pause_until_ms = now_ms + KNG_THERMAL_PAUSE_MS;
         wd->current_duty   = 0.0;
         wd->pi_integral    = 0.0;
-        wd->last_action    = KNG_WD_PAUSE_THERMAL;
-        return KNG_WD_PAUSE_THERMAL;
+        if (wd->emergency_pause_kind != KNG_WD_PAUSE_FAN_FAULT) {
+            wd->emergency_pause_kind = KNG_WD_PAUSE_THERMAL;
+        }
+        wd->last_action = wd->emergency_pause_kind;
+        return wd->last_action;
     }
 
     /* 5. Active emergency cooldown hold + hysteresis resume */
-    if (wd->last_action == KNG_WD_PAUSE_THERMAL || wd->last_action == KNG_WD_PAUSE_FAN_FAULT) {
+    if (wd->emergency_pause_kind != KNG_WD_RUN) {
         bool timer_active = (now_ms < wd->pause_until_ms);
         bool too_warm     = (tel->temp_c > wd->profile.resume_temp_c);
-        bool fan_still_0  = (wd->last_action == KNG_WD_PAUSE_FAN_FAULT
-                             && tel->fan_supported && tel->fan_pct == 0
+        bool fan_still_0  = (wd->emergency_pause_kind == KNG_WD_PAUSE_FAN_FAULT
+                             && (!tel->fan_supported || tel->fan_pct == 0)
                              && tel->temp_c >= 60);
         if (timer_active || too_warm || fan_still_0) {
             wd->current_duty = 0.0;
-            return wd->last_action;
+            wd->last_action  = wd->emergency_pause_kind;
+            return wd->emergency_pause_kind;
         }
         /* Hysteresis cleared: gently resume at min(max_duty, 0.35) */
-        wd->current_duty = (wd->profile.max_duty < 0.35) ? wd->profile.max_duty : 0.35;
-        wd->pi_integral  = 0.0;
-        wd->last_action  = KNG_WD_RUN;
+        wd->current_duty         = (wd->profile.max_duty < 0.35) ? wd->profile.max_duty : 0.35;
+        wd->pi_integral          = 0.0;
+        wd->emergency_pause_kind = KNG_WD_RUN;
+        wd->last_action          = KNG_WD_RUN;
         return KNG_WD_RUN;
     }
 
@@ -473,7 +523,11 @@ uint32_t kng_watchdog_tune_steps(
     if (max_steps < min_steps) max_steps = min_steps;
     if (current_steps < min_steps) current_steps = min_steps;
     if (!isfinite(measured_slice_ms) || measured_slice_ms <= 0.05) {
-        return current_steps;
+        wd->consecutive_over_cap++;
+        uint32_t next_safe = current_steps / 2u;
+        if (next_safe < min_steps) next_safe = min_steps;
+        if (next_safe > max_steps) next_safe = max_steps;
+        return next_safe;
     }
 
     wd->ema_slice_ms = (wd->ema_slice_ms <= 0.0)

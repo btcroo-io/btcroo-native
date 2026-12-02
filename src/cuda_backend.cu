@@ -7,13 +7,13 @@
 #include <string.h>
 
 /* ============================================================================
- * Wave 38 Native NVIDIA CUDA Backend (`sm_75..sm_120`, RTX 2070..RTX 5090)
+ * Native NVIDIA CUDA Backend (`sm_61..sm_120`)
  *
  * Key Architectural Invariants:
  *   1. ZERO `"=&r"` PTX constraints — uses CUDA 12.0+ scoped virtual registers
  *      (`{ .reg .u32 ...; }`) so nvcc V12.0..V12.8 compiles with 0 warnings!
  *   2. Production `k_shift = 0` with exact 128-bit signed `delta_L` (ZERO coset
- *      saturation per Wave 37 Section 3.4!).
+ *      saturation!).
  *   3. 100% Bit-Exact Canonical Min-X Stateless Cycle Exit (`mode 0/1/2/3/4`,
  *      orthogonal `esc2`, 20-bit `p1`, `prev_cmin` + `reentry`), identical to
  *      WebGPU (`kng_webgpu.wgsl`) and `sim_merge_dp_v2.c`.
@@ -1854,17 +1854,18 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
 __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx) {
     uint4 lo, hi;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    uint32_t off = base * stride + idx;
-    lo = __ldcg(&w_pts[(size_t)off]);
-    hi = __ldcg(&w_pts[(size_t)(off + stride)]);
+    size_t off = (size_t)base * stride + (size_t)idx;
+    lo = __ldcg(&w_pts[off]);
+    hi = __ldcg(&w_pts[off + (size_t)stride]);
 #else
     if (base < 4u) {
         size_t off = ((size_t)(idx >> 5u) << 7u) + ((size_t)base << 5u) + (size_t)(idx & 31u);
         lo = __ldcg(&w_pts[off]);
         hi = __ldcg(&w_pts[off + 32u]);
     } else {
-        lo = __ldcg(&w_pts[(size_t)base * stride + idx]);
-        hi = __ldcg(&w_pts[(size_t)(base + 1u) * stride + idx]);
+        size_t off = (size_t)base * stride + (size_t)idx;
+        lo = __ldcg(&w_pts[off]);
+        hi = __ldcg(&w_pts[off + (size_t)stride]);
     }
 #endif
     Fe256 r;
@@ -1875,43 +1876,44 @@ __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint3
 
 __device__ __forceinline__ void store_pts(uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx, const Fe256 &v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    uint32_t off = base * stride + idx;
-    __stcg(&w_pts[(size_t)off],            make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-    __stcg(&w_pts[(size_t)(off + stride)], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+    size_t off = (size_t)base * stride + (size_t)idx;
+    __stcg(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+    __stcg(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #else
     if (base < 4u) {
         size_t off = ((size_t)(idx >> 5u) << 7u) + ((size_t)base << 5u) + (size_t)(idx & 31u);
         __stcg(&w_pts[off],       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stcg(&w_pts[off + 32u], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
     } else {
-        __stcg(&w_pts[(size_t)base * stride + idx],        make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stcg(&w_pts[(size_t)(base + 1u) * stride + idx], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+        size_t off = (size_t)base * stride + (size_t)idx;
+        __stcg(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stcg(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
     }
 #endif
 }
 
-__device__ __forceinline__ Fe256 load_pref_m2_pidx(const uint4 *__restrict__ w_pts, uint32_t stride, uint32_t pidx) {
-    uint32_t off = KNG_PTS_PREF * stride + pidx;
-    uint4 lo = __ldcg(&w_pts[(size_t)off]);
-    uint4 hi = __ldcg(&w_pts[(size_t)(off + stride)]);
+__device__ __forceinline__ Fe256 load_pref_m2_pidx(const uint4 *__restrict__ w_pts, uint32_t stride, size_t pidx) {
+    size_t off = (size_t)KNG_PTS_PREF * stride + pidx;
+    uint4 lo = __ldcg(&w_pts[off]);
+    uint4 hi = __ldcg(&w_pts[off + (size_t)stride]);
     Fe256 r;
     r.d[0] = lo.x; r.d[1] = lo.y; r.d[2] = lo.z; r.d[3] = lo.w;
     r.d[4] = hi.x; r.d[5] = hi.y; r.d[6] = hi.z; r.d[7] = hi.w;
     return r;
 }
 
-__device__ __forceinline__ void store_pref_m2_pidx(uint4 *__restrict__ w_pts, uint32_t stride, uint32_t pidx, const Fe256 &v) {
-    uint32_t off = KNG_PTS_PREF * stride + pidx;
-    __stcg(&w_pts[(size_t)off],            make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-    __stcg(&w_pts[(size_t)(off + stride)], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+__device__ __forceinline__ void store_pref_m2_pidx(uint4 *__restrict__ w_pts, uint32_t stride, size_t pidx, const Fe256 &v) {
+    size_t off = (size_t)KNG_PTS_PREF * stride + pidx;
+    __stcg(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+    __stcg(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 }
 
 __device__ __forceinline__ Fe256 load_pref_m2(const uint4 *__restrict__ w_pts, uint32_t stride, uint32_t n_pairs, uint32_t b, uint32_t pair_base) {
-    uint32_t pidx = b * n_pairs + pair_base;
+    size_t pidx = (size_t)b * n_pairs + (size_t)pair_base;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     return load_pref_m2_pidx(w_pts, stride, pidx);
 #else
-    size_t poff = (size_t)KNG_PTS_PREF * stride + ((size_t)(pidx >> 4u) << 5u) + (size_t)(pidx & 15u);
+    size_t poff = (size_t)KNG_PTS_PREF * stride + ((pidx >> 4u) << 5u) + (pidx & 15u);
     uint4 lo = __ldcg(&w_pts[poff]);
     uint4 hi = __ldcg(&w_pts[poff + 16u]);
     Fe256 r;
@@ -1922,11 +1924,11 @@ __device__ __forceinline__ Fe256 load_pref_m2(const uint4 *__restrict__ w_pts, u
 }
 
 __device__ __forceinline__ void store_pref_m2(uint4 *__restrict__ w_pts, uint32_t stride, uint32_t n_pairs, uint32_t b, uint32_t pair_base, const Fe256 &v) {
-    uint32_t pidx = b * n_pairs + pair_base;
+    size_t pidx = (size_t)b * n_pairs + (size_t)pair_base;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     store_pref_m2_pidx(w_pts, stride, pidx, v);
 #else
-    size_t poff = (size_t)KNG_PTS_PREF * stride + ((size_t)(pidx >> 4u) << 5u) + (size_t)(pidx & 15u);
+    size_t poff = (size_t)KNG_PTS_PREF * stride + ((pidx >> 4u) << 5u) + (pidx & 15u);
     __stcg(&w_pts[poff],       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
     __stcg(&w_pts[poff + 16u], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #endif
@@ -2192,6 +2194,10 @@ __device__ __noinline__ void spawn_walker_dev(
     uint32_t *__restrict__ w_meta,
     kng_output_ring_t *__restrict__ dp_out
 ) {
+    if (params.sched_NV == 0u || params.sched_S == 0u || params.sched_R == 0u ||
+        params.sched_NbT == 0u || params.sched_NbW == 0u || params.sched_L == 0u) {
+        return;
+    }
     const uint32_t stride = params.num_walkers;
     uint32_t rlo = w_meta[(size_t)KNG_META_RNG_LO * stride + idx];
     uint32_t rhi = w_meta[(size_t)KNG_META_RNG_HI * stride + idx];
@@ -2205,6 +2211,7 @@ __device__ __noinline__ void spawn_walker_dev(
     float aprob = __uint_as_float(sched[KNG_SCHED_HEADER_WORDS + aoff]);
     uint32_t aidx = sched[KNG_SCHED_HEADER_WORDS + snv + aoff];
     uint32_t lo = (u01 < aprob) ? col : aidx;
+    if (lo >= params.sched_NV) lo = col;
 
     uint32_t R = params.sched_R;
     uint32_t NbT = params.sched_NbT;
@@ -2216,6 +2223,7 @@ __device__ __noinline__ void spawn_walker_dev(
         uint32_t t = lo - NbT * R;
         uint32_t stride_a = NbW * R;
         ia = 1u + (t / stride_a);
+        if (ia >= 4u) ia = 3u;
         uint32_t rem = t % stride_a;
         p = rem / R;
         d = rem % R;
@@ -2537,7 +2545,17 @@ void k_spawn_and_project(
 
 /* ==================== Cold Out-of-Line Helpers (Keep k_walk_batch 0-Spill!) ==================== */
 
-__device__ __noinline__ void emit_dp_cold(
+__device__ __forceinline__ uint32_t reserve_bounded_slot(uint32_t *counter, uint32_t cap) {
+    uint32_t cur = atomicAdd(counter, 0u);
+    while (cur < cap) {
+        uint32_t prev = atomicCAS(counter, cur, cur + 1u);
+        if (prev == cur) return cur;
+        cur = prev;
+    }
+    return cap;
+}
+
+__device__ __noinline__ bool emit_dp_cold(
     uint32_t sched_L,
     uint32_t k_br_mask,
     const uint32_t *__restrict__ w_meta,
@@ -2554,19 +2572,27 @@ __device__ __noinline__ void emit_dp_cold(
     uint32_t nl3,
     uint32_t is_micro
 ) {
-    if (is_micro != 0u && dp_out->dp_count >= KNG_MICRO_DP_RING_CAP) {
-        return;
-    }
-    uint32_t slot = atomicAdd(&dp_out->dp_count, 1u);
-    if (slot >= KNG_MAX_DPS_PER_DISPATCH) {
-        return;
+    uint32_t slot = 0u;
+    if (is_micro == 0u) {
+        uint32_t full_idx = reserve_bounded_slot(&dp_out->dp_count, KNG_FULL_DP_RING_CAP);
+        if (full_idx >= KNG_FULL_DP_RING_CAP) {
+            atomicAdd(&dp_out->pad1, 1u);
+            return false;
+        }
+        slot = full_idx;
+    } else {
+        uint32_t micro_idx = reserve_bounded_slot(&dp_out->micro_count, KNG_MICRO_DP_RING_CAP);
+        if (micro_idx >= KNG_MICRO_DP_RING_CAP) {
+            return false;
+        }
+        slot = KNG_FULL_DP_RING_CAP + micro_idx;
     }
     int32_t shi32 = w_shi32[idx];
     U128 s_abs;
     s_abs.w[0] = n0;
     s_abs.w[1] = n1;
     s_abs.w[2] = n2;
-    s_abs.w[3] = (uint32_t)((shi32 << 7) + (int32_t)nl3 - 64);
+    s_abs.w[3] = ((uint32_t)shi32 << 7u) + nl3 - 64u;
     U128 delta_l = eps_neg ? u128_neg_dev(s_abs) : s_abs;
 
     int32_t a0 = kng_flag_a0(w_meta[(size_t)KNG_META_FLAGS * stride + idx]);
@@ -2588,9 +2614,7 @@ __device__ __noinline__ void emit_dp_cold(
     rec.is_micro  = is_micro;
     rec.pad1      = 0u;
     dp_out->dps[slot] = rec;
-    if (is_micro != 0u) {
-        atomicAdd(&dp_out->micro_count, 1u);
-    }
+    return true;
 }
 
 __device__ __noinline__ uint32_t step_canon_or_rare_cold(
@@ -2875,12 +2899,20 @@ __device__ __noinline__ bool emit_dp_cold_sm75(
         return false;
     }
     uint32_t is_micro = is_full ? 0u : 1u;
-    if (is_micro != 0u && dp_out->dp_count >= KNG_MICRO_DP_RING_CAP) {
-        return false;
-    }
-    uint32_t slot = atomicAdd(&dp_out->dp_count, 1u);
-    if (slot >= KNG_MAX_DPS_PER_DISPATCH) {
-        return is_full;
+    uint32_t slot = 0u;
+    if (is_micro == 0u) {
+        uint32_t full_idx = reserve_bounded_slot(&dp_out->dp_count, KNG_FULL_DP_RING_CAP);
+        if (full_idx >= KNG_FULL_DP_RING_CAP) {
+            atomicAdd(&dp_out->pad1, 1u);
+            return false;
+        }
+        slot = full_idx;
+    } else {
+        uint32_t micro_idx = reserve_bounded_slot(&dp_out->micro_count, KNG_MICRO_DP_RING_CAP);
+        if (micro_idx >= KNG_MICRO_DP_RING_CAP) {
+            return false;
+        }
+        slot = KNG_FULL_DP_RING_CAP + micro_idx;
     }
     uint4 sa = w_hot128[idx];
     if (phase >= 5u) {
@@ -2918,9 +2950,6 @@ __device__ __noinline__ bool emit_dp_cold_sm75(
     rec.is_micro  = is_micro;
     rec.pad1      = 0u;
     dp_out->dps[slot] = rec;
-    if (is_micro != 0u) {
-        atomicAdd(&dp_out->micro_count, 1u);
-    }
     return is_full;
 }
 
@@ -3043,7 +3072,10 @@ void k_walk_batch(
     uint32_t loc_eb  = 0u; /* low 16b = esc, high 16b = brent */
     uint32_t loc_ovf = 0u;
 
-    if (params.steps_per_dispatch == 0u) return;
+    if (params.steps_per_dispatch == 0u || n_threads_grid == 0u ||
+        (size_t)B_TH * n_threads_grid > (size_t)stride) {
+        return;
+    }
 
     /* Helper: compute unified 608-entry SMEM jump index (cold path __noinline__ avoids hoisting &w_rare!) */
     auto compute_j_idx = [&](const Fe256 &x, uint32_t mode, uint32_t esc2, uint32_t idx) -> uint32_t {
@@ -3059,8 +3091,8 @@ void k_walk_batch(
     Fe256 state_p;
     if (__builtin_expect(params.pref_valid != 0u, 1)) {
         if (!odd) {
-            uint4 lo = w_pts[inv_tail_base + pair_base];
-            uint4 hi = w_pts[inv_tail_base + n_pairs_grid + pair_base];
+            uint4 lo = w_pts[inv_tail_base + (size_t)pair_base];
+            uint4 hi = w_pts[inv_tail_base + (size_t)n_pairs_grid + (size_t)pair_base];
             state_p.d[0] = lo.x; state_p.d[1] = lo.y; state_p.d[2] = lo.z; state_p.d[3] = lo.w;
             state_p.d[4] = hi.x; state_p.d[5] = hi.y; state_p.d[6] = hi.z; state_p.d[7] = hi.w;
         } else {
@@ -3370,8 +3402,8 @@ void k_walk_batch(
     }
 
     if (!odd) {
-        w_pts[inv_tail_base + pair_base]                = make_uint4(state_p.d[0], state_p.d[1], state_p.d[2], state_p.d[3]);
-        w_pts[inv_tail_base + n_pairs_grid + pair_base] = make_uint4(state_p.d[4], state_p.d[5], state_p.d[6], state_p.d[7]);
+        w_pts[inv_tail_base + (size_t)pair_base]                        = make_uint4(state_p.d[0], state_p.d[1], state_p.d[2], state_p.d[3]);
+        w_pts[inv_tail_base + (size_t)n_pairs_grid + (size_t)pair_base] = make_uint4(state_p.d[4], state_p.d[5], state_p.d[6], state_p.d[7]);
     }
 
     /* Warp-level reduction before global atomicAdd (32x fewer global atomics!) */
@@ -3481,13 +3513,16 @@ void k_walk_batch_sm61(
     uint32_t loc_eb  = 0u;
     uint32_t loc_ovf = 0u;
 
-    if (params.steps_per_dispatch == 0u) return;
+    if (params.steps_per_dispatch == 0u || n_threads_grid == 0u ||
+        (size_t)B_TH * n_threads_grid > (size_t)stride) {
+        return;
+    }
 
     const size_t inv_tail_base = (size_t)8u * stride;
     Fe256 inv_all;
     if (__builtin_expect(params.pref_valid != 0u, 1)) {
-        uint4 lo = w_pts[inv_tail_base + idx_base];
-        uint4 hi = w_pts[inv_tail_base + n_threads_grid + idx_base];
+        uint4 lo = w_pts[inv_tail_base + (size_t)idx_base];
+        uint4 hi = w_pts[inv_tail_base + (size_t)n_threads_grid + (size_t)idx_base];
         inv_all.d[0] = lo.x; inv_all.d[1] = lo.y; inv_all.d[2] = lo.z; inv_all.d[3] = lo.w;
         inv_all.d[4] = hi.x; inv_all.d[5] = hi.y; inv_all.d[6] = hi.z; inv_all.d[7] = hi.w;
     } else {
@@ -3516,27 +3551,27 @@ void k_walk_batch_sm61(
 
     const uint32_t any_dp_hi = (params.enable_micro_dp != 0u && params.micro_dp_hi > params.dp_thresh_hi)
         ? params.micro_dp_hi : params.dp_thresh_hi;
-    const uint32_t wy_base_off   = KNG_PTS_WY   * stride;
-    const uint32_t pref_base_off = KNG_PTS_PREF * stride;
-    auto load_pts_off = [&](uint32_t off) -> Fe256 {
-        uint4 lo = __ldcs(&w_pts[(size_t)off]);
-        uint4 hi = __ldcs(&w_pts[(size_t)(off + stride)]);
+    const size_t wy_base_off   = (size_t)KNG_PTS_WY   * stride;
+    const size_t pref_base_off = (size_t)KNG_PTS_PREF * stride;
+    auto load_pts_off = [&](size_t off) -> Fe256 {
+        uint4 lo = __ldcs(&w_pts[off]);
+        uint4 hi = __ldcs(&w_pts[off + (size_t)stride]);
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_pts_off = [&](uint32_t off, const Fe256 &v) {
-        __stwt(&w_pts[(size_t)off],            make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stwt(&w_pts[(size_t)(off + stride)], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+    auto store_pts_off = [&](size_t off, const Fe256 &v) {
+        __stwt(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
     };
-    auto load_pts_cs = [&](uint32_t off) -> Fe256 {
-        uint4 lo = __ldcs(&w_pts[(size_t)off]);
-        uint4 hi = __ldcs(&w_pts[(size_t)(off + stride)]);
+    auto load_pts_cs = [&](size_t off) -> Fe256 {
+        uint4 lo = __ldcs(&w_pts[off]);
+        uint4 hi = __ldcs(&w_pts[off + (size_t)stride]);
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_pts_wt = [&](uint32_t off, const Fe256 &v) {
-        __stwt(&w_pts[(size_t)off],            make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stwt(&w_pts[(size_t)(off + stride)], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+    auto store_pts_wt = [&](size_t off, const Fe256 &v) {
+        __stwt(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
     };
 
     #pragma unroll 1
@@ -3549,7 +3584,7 @@ void k_walk_batch_sm61(
 
         uint32_t idx_cur = b_start * n_threads_grid + idx_base;
         uint4 hot = __ldcs(&w_hot128[idx_cur]);
-        Fe256 wx  = load_pts_cs(idx_cur);
+        Fe256 wx  = load_pts_cs((size_t)idx_cur);
         Fe256 acc_next = fe_one_dev();
 
         #pragma unroll 1
@@ -3557,9 +3592,9 @@ void k_walk_batch_sm61(
             const uint32_t idx = idx_cur;
             Fe256 p;
             if (__builtin_expect(s + 1u < B_TH, 1)) {
-                p = load_pts_off(pref_base_off + idx);
+                p = load_pts_off(pref_base_off + (size_t)idx);
             }
-            Fe256 wy = load_pts_cs(wy_base_off + idx);
+            Fe256 wy = load_pts_cs(wy_base_off + (size_t)idx);
 
             uint32_t mode  = kng_hot_mode(hot.w);
             uint32_t alive = (mode != KNG_MODE_DEAD) ? 1u : 0u;
@@ -3603,7 +3638,7 @@ void k_walk_batch_sm61(
                 rx         = fe_add_neg256_sm61(fe_sub_opt_sm61(lam2, wx), njx);
                 fe_norm_inplace(rx);
                 /* Drain 32B WX write during MUL#4 (591 insts) instead of slamming GDDR5 at loop bottom! */
-                store_pts_wt(idx, rx);
+                store_pts_wt((size_t)idx, rx);
                 Fe256 ry   = fe_sub_opt_sm61(fe_mul_walk(lam, fe_sub_opt_sm61(wx, rx)), wy);
                 fe_norm_inplace(ry);
 
@@ -3642,7 +3677,7 @@ void k_walk_batch_sm61(
                 fe_neg_cond_sm61(ry, y_odd);
                 eps_neg ^= y_odd;
 
-                store_pts_wt(wy_base_off + idx, ry);
+                store_pts_wt(wy_base_off + (size_t)idx, ry);
 
                 uint32_t died = 0u;
                 if (__builtin_expect(cy != 0, 0)) {
@@ -3656,10 +3691,11 @@ void k_walk_batch_sm61(
 
                 if (__builtin_expect(rx.d[5] <= any_dp_hi && died == 0u, 0)) {
                     if (dev_thresh_hit(rx, params.dp_thresh_hi, params.dp_thresh_lo)) {
-                        emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 0u);
-                        died = 1u;
+                        if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 0u)) {
+                            died = 1u;
+                        }
                     } else if (params.enable_micro_dp != 0u && dev_thresh_hit(rx, params.micro_dp_hi, params.micro_dp_lo)) {
-                        emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 1u);
+                        (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 1u);
                     }
                 }
 
@@ -3732,7 +3768,7 @@ void k_walk_batch_sm61(
             if (__builtin_expect(s + 1u < B_TH, 1)) {
                 idx_cur += idx_step;
                 hot = __ldcs(&w_hot128[idx_cur]);
-                wx  = load_pts_cs(idx_cur);
+                wx  = load_pts_cs((size_t)idx_cur);
             }
 
             Fe256 ndx = fe_one_dev();
@@ -3745,7 +3781,7 @@ void k_walk_batch_sm61(
             if (__builtin_expect(s == 0u, 0)) {
                 acc_next = ndx;
             } else {
-                store_pts_off(pref_base_off + idx, acc_next);
+                store_pts_off(pref_base_off + (size_t)idx, acc_next);
                 acc_next = fe_mul_walk_inl(acc_next, ndx);
             }
         }
@@ -3753,8 +3789,8 @@ void k_walk_batch_sm61(
         inv_all = block_batch_inv_walk(acc_next, s_warp_roots);
     }
 
-    w_pts[inv_tail_base + idx_base]                  = make_uint4(inv_all.d[0], inv_all.d[1], inv_all.d[2], inv_all.d[3]);
-    w_pts[inv_tail_base + n_threads_grid + idx_base] = make_uint4(inv_all.d[4], inv_all.d[5], inv_all.d[6], inv_all.d[7]);
+    w_pts[inv_tail_base + (size_t)idx_base]                          = make_uint4(inv_all.d[0], inv_all.d[1], inv_all.d[2], inv_all.d[3]);
+    w_pts[inv_tail_base + (size_t)n_threads_grid + (size_t)idx_base] = make_uint4(inv_all.d[4], inv_all.d[5], inv_all.d[6], inv_all.d[7]);
 
     uint32_t loc_esc   = loc_eb & 0xFFFFu;
     uint32_t loc_brent = loc_eb >> 16u;
@@ -3847,9 +3883,14 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
         d->sm_count            = (uint32_t)prop.multiProcessorCount;
         d->vram_bytes          = (uint64_t)prop.totalGlobalMem;
         uint32_t b_th          = (prop.major < 7) ? CUDA_B_TH_SM61 : CUDA_B_TH;
+        uint32_t wpb           = CUDA_BLOCK_THREADS * b_th;
+        uint64_t rec           = (uint64_t)d->sm_count * (uint64_t)wpb;
+        if (rec > (uint64_t)KNG_MAX_GPU_WALKERS) {
+            rec = ((uint64_t)KNG_MAX_GPU_WALKERS / (uint64_t)wpb) * (uint64_t)wpb;
+        }
         d->block_threads       = CUDA_BLOCK_THREADS;
         d->walkers_per_thread  = b_th;
-        d->recommended_walkers = d->sm_count * CUDA_BLOCK_THREADS * b_th;
+        d->recommended_walkers = (uint32_t)rec;
     }
     return written;
 }
@@ -3929,9 +3970,16 @@ static void *cuda_create(
     uint32_t b_th              = sel->walkers_per_thread;
     uint32_t walkers_per_block = CUDA_BLOCK_THREADS * b_th;
     uint32_t nw = (opts->num_walkers > 0u) ? opts->num_walkers : sel->recommended_walkers;
+    const uint32_t max_nw = KNG_MAX_GPU_WALKERS;
+    if (nw > max_nw) {
+        fprintf(stderr, "[cuda] Requested walker count %u exceeds cap %u.\n", nw, max_nw);
+        free(ctx);
+        return NULL;
+    }
     if (nw < walkers_per_block) nw = walkers_per_block;
-    /* Round up to multiple of walkers_per_block for full-warp coalescing */
-    nw = ((nw + walkers_per_block - 1u) / walkers_per_block) * walkers_per_block;
+    /* Overflow-safe round up to multiple of walkers_per_block for full-warp coalescing */
+    nw = ((nw - 1u) / walkers_per_block + 1u) * walkers_per_block;
+    if (nw > max_nw) nw = (max_nw / walkers_per_block) * walkers_per_block;
 
     ctx->device_index    = sel->device_index;
     ctx->is_pascal       = is_pascal;
@@ -4190,7 +4238,7 @@ static bool cuda_download_state(
             s_abs.w[0] = hot.x;
             s_abs.w[1] = hot.y;
             s_abs.w[2] = hot.z;
-            s_abs.w[3] = (uint32_t)((h_shi[i] << 7) + (int32_t)lo7 - 64);
+            s_abs.w[3] = ((uint32_t)h_shi[i] << 7u) + lo7 - 64u;
         } else {
             uint32_t hx = h_hot64[i].x;
             mode    = kng_hot64_mode(hx);
@@ -4347,21 +4395,38 @@ static bool cuda_walk_slice(
         ctx->jlog_phase = (ctx->jlog_phase + steps_per_dispatch) % 15u;
     }
 
-    uint32_t emitted = ctx->h_dp_out->dp_count;
-    if (emitted > KNG_MAX_DPS_PER_DISPATCH) emitted = KNG_MAX_DPS_PER_DISPATCH;
-    if (emitted > 0u) {
+    uint32_t n_full_ring = ctx->h_dp_out->dp_count;
+    if (n_full_ring > KNG_FULL_DP_RING_CAP) n_full_ring = KNG_FULL_DP_RING_CAP;
+    uint32_t n_micro_ring = ctx->h_dp_out->micro_count;
+    if (n_micro_ring > KNG_MICRO_DP_RING_CAP) n_micro_ring = KNG_MICRO_DP_RING_CAP;
+
+    if (n_full_ring > 0u) {
         CUDA_CHECK(cudaMemcpy(ctx->h_dp_out->dps, ctx->d_dp_out->dps,
-                              (size_t)emitted * sizeof(kng_dp_record_t),
+                              (size_t)n_full_ring * sizeof(kng_dp_record_t),
                               cudaMemcpyDeviceToHost));
+    }
+    if (n_micro_ring > 0u) {
+        CUDA_CHECK(cudaMemcpy(ctx->h_dp_out->dps + KNG_FULL_DP_RING_CAP,
+                              ctx->d_dp_out->dps + KNG_FULL_DP_RING_CAP,
+                              (size_t)n_micro_ring * sizeof(kng_dp_record_t),
+                              cudaMemcpyDeviceToHost));
+    }
+    if (ctx->h_dp_out->pad1 > 0u) {
+        fprintf(stderr, "[cuda] WARNING: %u Full-DP ring overflow drop(s) in dispatch!\n",
+                ctx->h_dp_out->pad1);
     }
 
     size_t n_full = 0, n_micro = 0;
-    for (uint32_t i = 0; i < emitted; ++i) {
+    for (uint32_t i = 0; i < n_full_ring; ++i) {
         const kng_dp_record_t *rec = &ctx->h_dp_out->dps[i];
-        if (rec->is_micro == 0u) {
-            if (out_dps && n_full < max_dps) out_dps[n_full++] = *rec;
-        } else {
-            if (out_micro_dps && n_micro < max_micro_dps) out_micro_dps[n_micro++] = *rec;
+        if (rec->is_micro == 0u && out_dps && n_full < max_dps) {
+            out_dps[n_full++] = *rec;
+        }
+    }
+    for (uint32_t i = 0; i < n_micro_ring; ++i) {
+        const kng_dp_record_t *rec = &ctx->h_dp_out->dps[KNG_FULL_DP_RING_CAP + i];
+        if (rec->is_micro != 0u && out_micro_dps && n_micro < max_micro_dps) {
+            out_micro_dps[n_micro++] = *rec;
         }
     }
 

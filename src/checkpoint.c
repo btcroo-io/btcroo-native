@@ -1,26 +1,40 @@
-#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#elif !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 
 #include "protocol.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
+#  include <fcntl.h>
 #  include <io.h>
+#  include <sys/stat.h>
 #  include <windows.h>
 #else
+#  include <fcntl.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
 /* ============================================================================
  * Atomic Local Walker Checkpoint (`checkpoint.bin`)
- *   - 0 cloud trail bandwidth (local write-tmp -> fsync -> atomic rename)
+ *   - 0 cloud trail bandwidth (safe mkstemp/O_EXCL -> fsync -> atomic rename)
  *   - Magic "KNGC", version 1, puzzleId + epoch lock, Castagnoli CRC32C
  * ============================================================================ */
 
-#define KNG_CKPT_MAGIC   0x43474e4bu /* "KNGC" little-endian */
-#define KNG_CKPT_VERSION 1u
+#define KNG_CKPT_MAGIC       0x43474e4bu /* "KNGC" little-endian */
+#define KNG_CKPT_VERSION     1u
+#define KNG_MAX_CKPT_WALKERS KNG_MAX_GPU_WALKERS
 
 typedef struct {
     uint32_t magic;
@@ -79,6 +93,7 @@ bool kng_checkpoint_save(
     size_t meta_word_count
 ) {
     if (!path || !path[0] || !meta || !pts_words || !meta_words) return false;
+    if (meta->num_walkers == 0u || meta->num_walkers > KNG_MAX_CKPT_WALKERS) return false;
 
     size_t expected_pts  = (size_t)meta->num_walkers * KNG_WALKER_PTS_WORDS_PER_WALKER;
     size_t expected_meta = (size_t)meta->num_walkers * KNG_WALKER_META_WORDS;
@@ -97,7 +112,7 @@ bool kng_checkpoint_save(
     hdr.total_steps           = meta->total_steps;
     hdr.total_dps             = meta->total_dps;
     hdr.total_micro_dps       = meta->total_micro_dps;
-    hdr.payload_bytes         = (uint64_t)(pts_word_count + meta_word_count) * sizeof(uint32_t);
+    hdr.payload_bytes         = ((uint64_t)pts_word_count + (uint64_t)meta_word_count) * sizeof(uint32_t);
 
     /* Compute CRC32C over header (with crc32c=0) + pts_words + meta_words */
     uint32_t crc = 0u;
@@ -107,11 +122,46 @@ bool kng_checkpoint_save(
     hdr.crc32c = crc;
 
     char tmp_path[1024];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *fp = NULL;
+#if defined(_WIN32)
+    DWORD pid = GetCurrentProcessId();
+    ULONGLONG ticks = GetTickCount64();
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    for (unsigned int attempt = 0; attempt < 64u; ++attempt) {
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.%08lx.%016llx.%u.tmp",
+                         path, (unsigned long)pid, (unsigned long long)ticks, attempt);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return false;
+        hFile = CreateFileA(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    }
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    int fd = _open_osfhandle((intptr_t)hFile, _O_WRONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(hFile);
+        DeleteFileA(tmp_path);
+        return false;
+    }
+    fp = _fdopen(fd, "wb");
+    if (!fp) {
+        _close(fd);
+        DeleteFileA(tmp_path);
+        return false;
+    }
+#else
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
     if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return false;
-
-    FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) return false;
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+    fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        unlink(tmp_path);
+        return false;
+    }
+#endif
 
     bool ok = true;
     if (fwrite(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) ok = false;
@@ -150,8 +200,38 @@ bool kng_checkpoint_load(
     *out_meta_words = NULL;
     *out_meta_word_count = 0;
 
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = NULL;
+    uint64_t file_size = 0ULL;
+#if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return false;
+    }
+    fp = fopen(path, "rb");
     if (!fp) return false;
+    struct __stat64 st;
+    if (_fstat64(_fileno(fp), &st) != 0 || (st.st_mode & _S_IFREG) == 0 ||
+        st.st_size < (__int64)sizeof(kng_ckpt_header_t)) {
+        fclose(fp);
+        return false;
+    }
+    file_size = (uint64_t)st.st_size;
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(kng_ckpt_header_t)) {
+        close(fd);
+        return false;
+    }
+    file_size = (uint64_t)st.st_size;
+    fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return false;
+    }
+#endif
 
     kng_ckpt_header_t hdr;
     if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
@@ -173,20 +253,31 @@ bool kng_checkpoint_load(
         fclose(fp);
         return false;
     }
-    if (hdr.num_walkers == 0u || hdr.num_walkers > (1u << 24u)
+    if (hdr.num_walkers == 0u || hdr.num_walkers > KNG_MAX_CKPT_WALKERS
         || hdr.pts_words_per_walker != KNG_WALKER_PTS_WORDS_PER_WALKER
         || hdr.meta_words_per_walker != KNG_WALKER_META_WORDS) {
         fclose(fp);
         return false;
     }
 
-    size_t pts_cnt  = (size_t)hdr.num_walkers * KNG_WALKER_PTS_WORDS_PER_WALKER;
-    size_t meta_cnt = (size_t)hdr.num_walkers * KNG_WALKER_META_WORDS;
-    uint64_t expected_payload = (uint64_t)(pts_cnt + meta_cnt) * sizeof(uint32_t);
+    uint64_t pts_cnt_u64  = (uint64_t)hdr.num_walkers * (uint64_t)KNG_WALKER_PTS_WORDS_PER_WALKER;
+    uint64_t meta_cnt_u64 = (uint64_t)hdr.num_walkers * (uint64_t)KNG_WALKER_META_WORDS;
+    uint64_t expected_payload = (pts_cnt_u64 + meta_cnt_u64) * (uint64_t)sizeof(uint32_t);
     if (hdr.payload_bytes != expected_payload) {
         fclose(fp);
         return false;
     }
+    if (expected_payload > UINT64_MAX - (uint64_t)sizeof(kng_ckpt_header_t) ||
+        file_size != (uint64_t)sizeof(kng_ckpt_header_t) + expected_payload) {
+        fclose(fp);
+        return false;
+    }
+    if (pts_cnt_u64 > SIZE_MAX / sizeof(uint32_t) || meta_cnt_u64 > SIZE_MAX / sizeof(uint32_t)) {
+        fclose(fp);
+        return false;
+    }
+    size_t pts_cnt  = (size_t)pts_cnt_u64;
+    size_t meta_cnt = (size_t)meta_cnt_u64;
 
     uint32_t *pts  = (uint32_t *)malloc(pts_cnt * sizeof(uint32_t));
     uint32_t *meta = (uint32_t *)malloc(meta_cnt * sizeof(uint32_t));

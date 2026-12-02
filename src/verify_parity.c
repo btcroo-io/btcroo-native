@@ -1,3 +1,14 @@
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#elif !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
+#include "ed25519_internal.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include <inttypes.h>
@@ -5,6 +16,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
 
 /* ============================================================================
  * Bit-Exact Cross-Engine Parity & Safety Verification Harness
@@ -459,7 +477,31 @@ static int test_canonical_minx_and_curve_invariant(void) {
 /* ==================== Test 4: Checkpoint Save/Reload + CRC32C Corruption ==================== */
 
 static int test_checkpoint(void) {
-    const char *path = "/tmp/kng_verify_parity_ckpt.bin";
+    char dir_tmpl[512];
+    char path[600];
+#if defined(_WIN32)
+    char tmp_root[256];
+    DWORD tlen = GetTempPathA((DWORD)sizeof(tmp_root), tmp_root);
+    if (tlen == 0 || tlen >= sizeof(tmp_root)) return 1;
+    snprintf(dir_tmpl, sizeof(dir_tmpl), "%s\\kng_verify_%lu_%llu",
+             tmp_root, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    if (!CreateDirectoryA(dir_tmpl, NULL)) return 1;
+    snprintf(path, sizeof(path), "%s\\ckpt.bin", dir_tmpl);
+#else
+    const char *tmp_env = getenv("TMPDIR");
+    if (!tmp_env || !tmp_env[0]) tmp_env = "/tmp";
+    size_t tlen = strlen(tmp_env);
+    while (tlen > 1u && tmp_env[tlen - 1u] == '/') tlen--;
+    if (tlen >= sizeof(dir_tmpl) - 32u) return 1;
+    memcpy(dir_tmpl, tmp_env, tlen);
+    dir_tmpl[tlen] = '\0';
+    snprintf(dir_tmpl + tlen, sizeof(dir_tmpl) - tlen, "/kng_verify_XXXXXX");
+    if (!mkdtemp(dir_tmpl)) {
+        fprintf(stderr, "[FAIL] mkdtemp failed\n");
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s/ckpt.bin", dir_tmpl);
+#endif
     const uint32_t nw = 64u;
     size_t pts_n  = (size_t)nw * KNG_WALKER_PTS_WORDS_PER_WALKER;
     size_t meta_n = (size_t)nw * KNG_WALKER_META_WORDS;
@@ -541,6 +583,11 @@ static int test_checkpoint(void) {
 
 cleanup:
     remove(path);
+#if defined(_WIN32)
+    RemoveDirectoryA(dir_tmpl);
+#else
+    rmdir(dir_tmpl);
+#endif
     free(pts);
     free(meta);
     return rc;
@@ -636,15 +683,82 @@ static int test_safety_watchdog(void) {
         return 1;
     }
 
-    /* 2e. WDDM TDR slice cap tuner: 55ms slice MUST immediately cut steps */
+    /* 2e. WDDM TDR slice cap tuner: 55ms slice MUST immediately cut steps; NaN/0ms MUST back off */
     uint32_t s_tuned = kng_watchdog_tune_steps(&wd, 100u, 55.0, 1u, 1024u);
     if (s_tuned >= 60u) {
         fprintf(stderr, "[FAIL] slice tuner did not back off fast on 55ms slice (got %u)\n", s_tuned);
+        kng_watchdog_shutdown(&wd);
+        return 1;
+    }
+    uint32_t s_nan = kng_watchdog_tune_steps(&wd, 100u, (double)NAN, 1u, 1024u);
+    uint32_t s_zero = kng_watchdog_tune_steps(&wd, 100u, 0.0, 1u, 1024u);
+    if (s_nan >= 100u || s_zero >= 100u) {
+        fprintf(stderr, "[FAIL] slice tuner failed to back off on NaN/0ms (%u, %u)\n", s_nan, s_zero);
+        kng_watchdog_shutdown(&wd);
         return 1;
     }
 
+    /* 2f. Fail-closed emergency thermal/fan-fault regressions across transient NVML errors & battery toggles */
+    {
+        kng_watchdog_t wd_reg;
+        if (!kng_watchdog_init(&wd_reg, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) return 1;
+        /* Case 1: Thermal 83C -> nvml=0 -> 79C (must remain PAUSE_THERMAL at 0 duty!) */
+        kng_telemetry_t hot = { true, true, true, true, true, 83, 60, 0, 0, false };
+        if (kng_watchdog_step(&wd_reg, &hot, 10000ULL) != KNG_WD_PAUSE_THERMAL || wd_reg.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 1 entry failed\n");
+            return 1;
+        }
+        if (kng_watchdog_step(&wd_reg, &no_nvml, 11000ULL) != KNG_WD_PAUSE_THERMAL || wd_reg.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 1 nvml=0 failed open!\n");
+            return 1;
+        }
+        kng_telemetry_t warm = { true, true, true, true, true, 79, 60, 0, 0, false };
+        if (kng_watchdog_step(&wd_reg, &warm, 12000ULL) != KNG_WD_PAUSE_THERMAL || wd_reg.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 1 resumed prematurely at 79C!\n");
+            return 1;
+        }
+
+        /* Case 2: Fan fault 66C/0% -> nvml=0 -> 64C/0% (must remain PAUSE_FAN_FAULT at 0 duty!) */
+        kng_watchdog_t wd_fan;
+        if (!kng_watchdog_init(&wd_fan, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) return 1;
+        kng_telemetry_t fan_bad = { true, true, true, true, true, 66, 0, 0, 0, false };
+        if (kng_watchdog_step(&wd_fan, &fan_bad, 50000ULL) != KNG_WD_PAUSE_FAN_FAULT || wd_fan.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 2 entry failed\n");
+            return 1;
+        }
+        if (kng_watchdog_step(&wd_fan, &no_nvml, 51000ULL) != KNG_WD_PAUSE_FAN_FAULT || wd_fan.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 2 nvml=0 failed open!\n");
+            return 1;
+        }
+        kng_telemetry_t fan_still0 = { true, true, true, true, true, 64, 0, 0, 0, false };
+        if (kng_watchdog_step(&wd_fan, &fan_still0, 52000ULL) != KNG_WD_PAUSE_FAN_FAULT || wd_fan.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 2 resumed with 0%% fan!\n");
+            return 1;
+        }
+
+        /* Case 3: Thermal 83C -> battery toggle -> AC return at 79C (must remain PAUSE_THERMAL!) */
+        kng_watchdog_t wd_bat;
+        if (!kng_watchdog_init(&wd_bat, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) return 1;
+        if (kng_watchdog_step(&wd_bat, &hot, 100000ULL) != KNG_WD_PAUSE_THERMAL) {
+            fprintf(stderr, "[FAIL] wd regression Case 3 entry failed\n");
+            return 1;
+        }
+        kng_telemetry_t batt_hot = { true, true, true, true, true, 81, 60, 0, 0, true };
+        if (kng_watchdog_step(&wd_bat, &batt_hot, 101000ULL) != KNG_WD_PAUSE_BATTERY || wd_bat.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 3 battery toggle failed\n");
+            return 1;
+        }
+        if (kng_watchdog_step(&wd_bat, &warm, 102000ULL) != KNG_WD_PAUSE_THERMAL || wd_bat.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] wd regression Case 3 battery flicker canceled thermal latch!\n");
+            return 1;
+        }
+        kng_watchdog_shutdown(&wd_reg);
+        kng_watchdog_shutdown(&wd_fan);
+        kng_watchdog_shutdown(&wd_bat);
+    }
+
     kng_watchdog_shutdown(&wd);
-    printf("[PASS] Test 5: Safety Watchdog (rig opt-in, <=45%% fail-safe, PI 65C[%.0f%%]->75C[%.0f%%]->83C[PAUSE]->68C[RESUME], 0-RPM fan fault, battery guard, TDR slice tuner)\n",
+    printf("[PASS] Test 5: Safety Watchdog (rig opt-in, <=45%% fail-safe, PI 65C[%.0f%%]->75C[%.0f%%]->83C[PAUSE]->68C[RESUME], 0-RPM fan fault, battery guard, fail-closed regressions, TDR tuner)\n",
            duty_at_65 * 100.0, duty_at_75 * 100.0);
     return 0;
 }
@@ -770,6 +884,102 @@ static int test_cuda_fe_reduce_parity(void) {
     return 0;
 }
 
+/* ==================== Test 7: RFC 8032 Ed25519 Verification & Pinned Key ==================== */
+
+static bool hex_to_bytes_exact(uint8_t *out, size_t n, const char *hex) {
+    if (!hex || strlen(hex) != n * 2u) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned int v = 0;
+        for (int k = 0; k < 2; ++k) {
+            char c = hex[i * 2u + (size_t)k];
+            unsigned int nib = 0;
+            if (c >= '0' && c <= '9') nib = (unsigned int)(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = (unsigned int)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') nib = (unsigned int)(c - 'A' + 10);
+            else return false;
+            v = (v << 4) | nib;
+        }
+        out[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+static int test_ed25519_vectors(void) {
+    static const char *PK1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    static const char *SG1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                             "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    static const char *PK2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    static const char *SG2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+                             "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+    static const char *PK3 = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+    static const char *SG3 = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+                             "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a";
+
+    uint8_t pk[32], sig[64];
+    if (!hex_to_bytes_exact(pk, 32, PK1) || !hex_to_bytes_exact(sig, 64, SG1) ||
+        !ed_verify_sig(sig, (const uint8_t *)"", 0u, pk)) {
+        fprintf(stderr, "[FAIL] Ed25519 RFC 8032 TEST 1 failed\n");
+        return 1;
+    }
+    /* Flip 1 bit in signature -> must reject */
+    sig[0] ^= 0x01u;
+    if (ed_verify_sig(sig, (const uint8_t *)"", 0u, pk)) {
+        fprintf(stderr, "[FAIL] Ed25519 accepted mutated TEST 1 sig\n");
+        return 1;
+    }
+    sig[0] ^= 0x01u;
+    /* S >= L malleability check: set S = L -> must reject */
+    static const uint8_t L_BYTES[32] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+    };
+    memcpy(sig + 32, L_BYTES, 32);
+    if (ed_verify_sig(sig, (const uint8_t *)"", 0u, pk)) {
+        fprintf(stderr, "[FAIL] Ed25519 accepted non-canonical S = L\n");
+        return 1;
+    }
+
+    const uint8_t msg2[1] = { 0x72u };
+    if (!hex_to_bytes_exact(pk, 32, PK2) || !hex_to_bytes_exact(sig, 64, SG2) ||
+        !ed_verify_sig(sig, msg2, 1u, pk)) {
+        fprintf(stderr, "[FAIL] Ed25519 RFC 8032 TEST 2 failed\n");
+        return 1;
+    }
+
+    const uint8_t msg3[2] = { 0xafu, 0x82u };
+    if (!hex_to_bytes_exact(pk, 32, PK3) || !hex_to_bytes_exact(sig, 64, SG3) ||
+        !ed_verify_sig(sig, msg3, 2u, pk)) {
+        fprintf(stderr, "[FAIL] Ed25519 RFC 8032 TEST 3 failed\n");
+        return 1;
+    }
+
+    /* Verify pinned pool receipt pubkey Base64 -> hex -> keyId match */
+    uint8_t pinned_pk[32], expected_pk[32];
+    size_t pinned_len = 0;
+    if (!ed_b64_decode(KNG_RECEIPT_PUBKEY_B64, strlen(KNG_RECEIPT_PUBKEY_B64),
+                       pinned_pk, sizeof(pinned_pk), &pinned_len) ||
+        pinned_len != 32u ||
+        !hex_to_bytes_exact(expected_pk, 32, KNG_RECEIPT_PUBKEY_HEX) ||
+        memcmp(pinned_pk, expected_pk, 32) != 0) {
+        fprintf(stderr, "[FAIL] Pinned receipt pubkey Base64/Hex mismatch\n");
+        return 1;
+    }
+    char pk_hash_hex[65];
+    ed_sha256_hex(pk_hash_hex, pinned_pk, 32u);
+    char derived_kid[32];
+    snprintf(derived_kid, sizeof(derived_kid), "ed25519-%.16s", pk_hash_hex);
+    if (strcmp(derived_kid, KNG_RECEIPT_KEY_ID) != 0) {
+        fprintf(stderr, "[FAIL] Pinned receipt keyId mismatch (%s vs %s)\n",
+                derived_kid, KNG_RECEIPT_KEY_ID);
+        return 1;
+    }
+
+    printf("[PASS] Test 7: RFC 8032 Ed25519 TEST 1/2/3 + malleability rejection + pinned pool keyId exact\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "../stack1-poc/public/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -793,9 +1003,10 @@ int main(int argc, char **argv) {
     fails += test_checkpoint();
     fails += test_safety_watchdog();
     fails += test_cuda_fe_reduce_parity();
+    fails += test_ed25519_vectors();
 
     if (fails == 0) {
-        printf("=== ALL 6 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 7 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

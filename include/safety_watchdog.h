@@ -70,6 +70,7 @@ typedef struct {
     double                pi_integral;
     uint64_t              last_poll_ms;
     uint64_t              pause_until_ms;
+    kng_watchdog_action_t emergency_pause_kind; /* Sticky THERMAL or FAN_FAULT latch */
     kng_watchdog_action_t last_action;
     kng_telemetry_t       last_telemetry;
 

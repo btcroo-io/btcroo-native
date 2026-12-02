@@ -1,12 +1,12 @@
 # Kangaroo Native GPU Client (`native-client/`)
 
-Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (Class B public-key-known interval DLP, epoch `w38-u106-dp405-stateless-v3`), targeting **NVIDIA CUDA (`sm_75..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)**.
+Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (public-key-known interval DLP, epoch `p140-v3`), targeting **NVIDIA CUDA (`sm_75..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)**.
 
 ## Key Guarantees
 
 1. **100% Bit-Exact Cross-Engine Parity (`CUDA == WebGPU`):**
    - Exact SplitMix64 jump LUT (`512` `J`, `64` `J_esc`, `32` `J_brent`) using locked `UNIVERSAL_JUMP_MAX_MULT_HEX = 56cb485f6f831c85a824a127` and `UNIVERSAL_JUMP_SEED_HEX = 9988776655442f02`.
-   - Production **`k_shift = 0`** with exact signed 128-bit `delta_L` (strictly `0.000%` coset saturation per Wave 37 Section 3.4).
+   - Production **`k_shift = 0`** with exact signed 128-bit `delta_L` (strictly `0.000%` coset saturation).
    - Bit-exact **Canonical Min-X Stateless Cycle Exit** (`mode 0/1/2/3/4`, orthogonal `esc2`, 20-bit `p1`, `prev_cmin`, `reentry`).
    - Disjoint `d[5]/d[4]` predicate emitting both **Full DPs** (`2^40.5`, respawns walker) and **Native Micro-DPs** (`2^36`, trail continues uninterrupted).
    - Zero `"=&r"` PTX constraints (CUDA 12.0+ scoped virtual registers) + SMEM-cached `512`-entry LUT (`32.5 KiB`) + `__shfl_xor_sync` warp butterfly + 1-root block batch inversion (`__launch_bounds__(512, 1)`).
@@ -24,9 +24,9 @@ Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (Cl
      | `rig` | `95%` | `<= 80°C` | `>= 84°C` | Requires explicit `--i-accept-rig-mode` |
    - **Fail-Safe & Guards:** Emergency 30s pause on `temp >= hard_pause_c` OR `fan == 0% && temp >= 65°C`; fails safe to `<= 45%` duty if NVML is unavailable; auto-pauses on battery power unless `--allow-battery` is set.
 3. **Local Durability & Zero Cloud Trail Bandwidth:**
-   - Atomic `checkpoint.bin` (`write .tmp -> fsync -> rename`) every `60s` protected by Castagnoli CRC32C and epoch lock (`0` cloud trail bandwidth!).
+   - Atomic `checkpoint.bin` (`mkstemp/O_EXCL -> fsync -> atomic rename`) every `600s` protected by Castagnoli CRC32C and epoch lock (`0` cloud trail bandwidth!).
    - Validates payout address with full BIP-173 Bech32 / BIP-350 Bech32m / Base58Check before starting.
-   - Saves server Ed25519 Signed DP Receipts locally to `receipts.jsonl`, retains unacknowledged DPs on non-2xx HTTP errors, and auto-halts if `/api/status` reports `puzzle140SolvedOnChain: true`.
+   - Verifies Ed25519 Signed DP Receipts against the pinned pool verification key before persisting compact JSONL to `receipts.jsonl` or releasing staged Full DPs, retains unconfirmed DPs on non-2xx/partial responses, and auto-halts on HTTP `409`/`410` or when `/api/status` reports `puzzle140SolvedOnChain: true`.
 
 ## Build & Run
 
@@ -58,15 +58,15 @@ cmake --build build --config Release
 # List detected GPUs (verify PCI bus ID & index):
 ./kangaroo-native --list-devices
 
-# Dual-GPU Hive (always pin RTX 2070 by substring match) in offline 15s benchmark:
+# Multi-GPU workstation (pin GPU by substring match) in offline 15s benchmark:
 ./kangaroo-native --device-name 2070 --profile balanced --schedule ../stack1-poc/public/sched_xiii_bal_7200_nb128.k13 --offline-bench 15
 
-# Production pool run:
+# Production pool run (defaults to --pool https://api.btcroo.io):
 ./kangaroo-native \
   --address bc1q... \
   --device-name 2070 \
   --profile balanced \
-  --pool https://kangaroo.ddga.ltd \
+  --pool https://api.btcroo.io \
   --schedule ../stack1-poc/public/sched_xiii_bal_7200_nb128.k13
 ```
 

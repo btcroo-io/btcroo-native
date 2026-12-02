@@ -16,7 +16,8 @@
  *      - Workgroup size 256 (8 Wave32 subgroups) with LDS-cached 512-entry `(jx, jy)`
  *        LUT (32 KiB) + 8-wave root batch inversion (`<= 28ms` per VkQueueSubmit slice
  *        for Windows WDDM TDR safety).
- *   2. Read-Only Thermal Watchdog Hook (`amd-adlx64.dll` via `LoadLibraryA`):
+ *   2. Read-Only Thermal Watchdog Hook (`amd-adlx64.dll` via `LoadLibraryExA`
+ *      with `LOAD_LIBRARY_SEARCH_SYSTEM32`):
  *      - Read-only `IADLXGPUMetrics::GPUHotspotTemperature`, `GPUTemperature`,
  *        `GPUFanSpeed`, `GPUPower` feeding directly into `kng_watchdog_step()` in
  *        `safety_nvml.c` (strictly ZERO clock/voltage/fan mutation calls).

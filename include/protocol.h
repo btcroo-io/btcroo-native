@@ -10,23 +10,28 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Locked Wave 38 Protocol Constants (100% Parity with stack1-poc/protocol.ts)
- * Class B ONLY (Public-Key-Known Interval DLP: Q = k*G verified, N = 2^139).
+ * Locked BTCroo Protocol Constants (100% Parity with stack1-poc/protocol.ts)
+ * Public-Key-Known Interval DLP: Q = k*G verified, N = 2^139.
  * ============================================================================ */
 
 #define KNG_PUZZLE_ID                   "puzzle-140"
-#define KNG_EPOCH                       "w38-u106-dp405-stateless-v3"
+#define KNG_EPOCH                       "p140-v3"
 #define KNG_NEXT_PUZZLE_ID              "puzzle-145"
 #define KNG_PUZZLE_ADDR                 "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo"
 #define KNG_DEMO_BTC_ADDRESS            "bc1q5l2ur80xdry7774esfmp5vwswx7z2qsaulnhpu"
-#define KNG_DEFAULT_POOL_URL            "https://kangaroo.ddga.ltd"
+#define KNG_DEFAULT_POOL_URL            "https://api.btcroo.io"
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
+
+/* Pinned Pool Ed25519 Receipt Verification Key */
+#define KNG_RECEIPT_KEY_ID              "ed25519-bb29dcf63868a542"
+#define KNG_RECEIPT_PUBKEY_B64          "Ze/RBrEcyRpXn39ORpAcP1vKR3BuoJSzPO9OhC4CtCw="
+#define KNG_RECEIPT_PUBKEY_HEX          "65efd106b11cc91a579f7f4e46901c3f5bca47706ea094b33cef4e842e02b42c"
 
 #define KNG_BIT_WIDTH                   140u
 #define KNG_PUBKEY_COMPRESSED_HEX \
     "031f6a332d3c5c4f2de2378c012f429cd109ba07d69690c6c701b6bb87860d6640"
 
-/* Wave 36/38 Disjoint DP Predicate on Fe256 words d[5], d[4] */
+/* Disjoint DP Predicate on Fe256 words d[5], d[4] */
 #define KNG_DP_SHIFT_X2                 81u  /* 40.5 * 2 */
 #define KNG_DP_THRESH_HI                0u
 #define KNG_DP_THRESH_LO                0x00b504f3u
@@ -36,7 +41,7 @@ extern "C" {
 #define KNG_MICRO_DP_NATIVE_HI          0u
 #define KNG_MICRO_DP_NATIVE_LO          0x10000000u
 
-/* Universal Wave 36 Jump Parameters (k_shift = 0, exact 128-bit delta_L) */
+/* Universal Jump Parameters (k_shift = 0, exact 128-bit delta_L) */
 #define KNG_MODULUS_L                   7200u
 #define KNG_JUMP_COUNT                  512u
 #define KNG_ESCAPE_COUNT                64u
@@ -93,9 +98,16 @@ extern "C" {
 #define KNG_MODE_DEAD                   3u
 #define KNG_MODE_CANON_ESC              4u
 
-/* Output ring capacity per dispatch */
+/* Walker allocation & checkpoint bounds (supports up to 64M GPU walkers) */
+#define KNG_MAX_GPU_WALKERS             (1u << 26u)
+
+/* Output ring capacity per dispatch: disjoint Full-DP [0..127] and Micro-DP [128..511] */
 #define KNG_MAX_DPS_PER_DISPATCH        512u
-#define KNG_MICRO_DP_RING_CAP           384u /* Always reserve >=128 slots for Full DPs */
+#define KNG_FULL_DP_RING_CAP            128u
+#define KNG_MICRO_DP_RING_CAP           384u
+
+/* HTTP transport limits */
+#define KNG_HTTP_MAX_RESP_BYTES         (1024u * 1024u)
 
 /* API caps matching cf-worker edge limits */
 #define KNG_API_MAX_DPS_PER_REQ         32u
@@ -281,6 +293,19 @@ bool kng_verify_dp_invariant(
 );
 
 /* Jump Table & Schedule Builder API (src/jump_table.c) */
+bool kng_build_tables_with_policy(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const uint8_t *k13_bytes,
+    size_t k13_len,
+    const char *species_policy
+);
+bool kng_build_tables_from_file_with_policy(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const char *k13_path,
+    const char *species_policy
+);
 bool kng_build_tables(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
@@ -338,13 +363,17 @@ typedef struct {
     char     engine_name[32];
     char     lease_id[128];
     char     lease_token[256];
+    char     species_policy[32];
     char     receipts_path[512];
     bool     dry_run;
+    bool     allow_insecure_http;
     bool     solved_on_chain;
+    bool     epoch_conflict;
     uint64_t verified_steps_total;
+    uint64_t last_confirmed_dp_mask;
 } kng_pool_client_t;
 
-void kng_pool_init(
+bool kng_pool_init(
     kng_pool_client_t *client,
     const char *pool_url,
     const char *owner,
@@ -352,7 +381,16 @@ void kng_pool_init(
     const char *receipts_path,
     bool dry_run
 );
-bool kng_pool_acquire_lease(kng_pool_client_t *client, kng_puzzle_config_t *puzzle);
+bool kng_pool_init_with_opts(
+    kng_pool_client_t *client,
+    const char *pool_url,
+    const char *owner,
+    const char *engine_name,
+    const char *receipts_path,
+    bool dry_run,
+    bool allow_insecure_http
+);
+bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t *puzzle);
 bool kng_pool_submit_checkpoint(
     kng_pool_client_t *client,
     const kng_puzzle_config_t *puzzle,

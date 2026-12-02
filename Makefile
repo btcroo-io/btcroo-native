@@ -4,7 +4,7 @@ CFLAGS  ?= -std=c11 -O3 -Wall -Wextra -Werror -Iinclude
 SANFLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
 
 # Default CUDA fatbin targets RTX 2070 (sm_75) through RTX 5090 (sm_120).
-# On CUDA 12.0 (e.g. Hive RTX 2070), use: make cuda ARCH=sm_75
+# On CUDA 12.0 (e.g. RTX 2070), use: make cuda ARCH=sm_75
 ARCH    ?= sm_75
 NVCC_FLAGS ?= -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-v -Iinclude
 
@@ -42,14 +42,14 @@ endif
 
 all: verify host
 
-verify: $(HOST_CORE_SRCS) src/verify_parity.c include/protocol.h include/safety_watchdog.h
+verify: $(HOST_CORE_SRCS) src/verify_parity.c include/protocol.h include/safety_watchdog.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) $(SANFLAGS) $(HOST_CORE_SRCS) src/verify_parity.c -o verify_parity $(SYS_LIBS)
 	./verify_parity
 
-host: $(CLIENT_SRCS) include/protocol.h include/gpu_backend.h include/safety_watchdog.h
+host: $(CLIENT_SRCS) include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) $(CLIENT_SRCS) -o kangaroo-native-host $(NET_LIBS) $(SYS_LIBS)
 
-cuda: $(CLIENT_SRCS) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h
+cuda: $(CLIENT_SRCS) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/secp256k1_host.c  -o build_secp256k1_host.o
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/btc_addr.c        -o build_btc_addr.o
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/jump_table.c      -o build_jump_table.o

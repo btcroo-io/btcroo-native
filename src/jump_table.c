@@ -1,8 +1,32 @@
+#if defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#elif !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
 #include "protocol.h"
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <unistd.h>
+#endif
 
 /* ============================================================================
  * Bit-Exact Design XIII Jump LUT & K13B Schedule Builder
@@ -292,22 +316,23 @@ static bool build_and_pack_jump_tier(
 /* ==================== Schedule / Vose Alias / Residue Table ==================== */
 
 static int gcd_int(int a, int b) {
-    int x = a < 0 ? -a : a;
-    int y = b < 0 ? -b : b;
-    while (y != 0) {
-        int t = x % y;
+    uint64_t x = (a < 0) ? (uint64_t)(-(int64_t)a) : (uint64_t)a;
+    uint64_t y = (b < 0) ? (uint64_t)(-(int64_t)b) : (uint64_t)b;
+    while (y != 0ULL) {
+        uint64_t t = x % y;
         x = y;
         y = t;
     }
-    return x;
+    return (int)x;
 }
 
 static int vp_int(int n, int p, int cap) {
-    if (n == 0) return cap;
+    if (n == 0 || p <= 1) return cap;
     int v = 0;
-    int cur = n < 0 ? -n : n;
-    while (cur % p == 0 && v < cap) {
-        cur /= p;
+    uint64_t cur = (n < 0) ? (uint64_t)(-(int64_t)n) : (uint64_t)n;
+    uint64_t pu  = (uint64_t)p;
+    while (cur % pu == 0ULL && v < cap) {
+        cur /= pu;
         v++;
     }
     return v;
@@ -455,7 +480,7 @@ static void write_sched_header(
         memcpy(&a_bits, &a_val, sizeof(a_bits));
         buf[i] = a_bits;
 
-        uint64_t ma = (i == 0u) ? 1ULL : (uint64_t)(a_val < 0 ? -a_val : a_val);
+        uint64_t ma = (i == 0u) ? 1ULL : ((a_val < 0) ? (uint64_t)(-(int64_t)a_val) : (uint64_t)a_val);
         uint64_t nb = (i == 0u) ? (uint64_t)NbT : (uint64_t)NbW;
         kng_fe256_t num, raw_B;
         if (i == 0u) {
@@ -484,13 +509,39 @@ static void write_sched_header(
     }
 }
 
+static void apply_species_policy_weights(
+    double *weights,
+    uint32_t tame_slots,
+    uint32_t nv,
+    const char *species_policy
+) {
+    if (!species_policy || !species_policy[0]) return;
+    if (strcmp(species_policy, "tame-only") == 0) {
+        for (uint32_t i = tame_slots; i < nv; ++i) weights[i] = 0.0;
+        return;
+    }
+    if (strcmp(species_policy, "tame-heavy") != 0) {
+        return;
+    }
+    double tame_sum = 0.0, wild_sum = 0.0;
+    for (uint32_t i = 0; i < tame_slots && i < nv; ++i) tame_sum += weights[i];
+    for (uint32_t i = tame_slots; i < nv; ++i) wild_sum += weights[i];
+    if (tame_sum > 0.0 && wild_sum > 0.0) {
+        double ts = 0.7 / tame_sum;
+        double ws = 0.3 / wild_sum;
+        for (uint32_t i = 0; i < tame_slots && i < nv; ++i) weights[i] *= ts;
+        for (uint32_t i = tame_slots; i < nv; ++i) weights[i] *= ws;
+    }
+}
+
 static bool build_sched_from_k13(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const uint8_t *bytes,
     size_t len,
     double bar_div,
-    double wild_half_span
+    double wild_half_span,
+    const char *species_policy
 ) {
     if (!bytes || len < 68u) return false;
     uint32_t magic   = read_le_u32(bytes + 0);
@@ -506,29 +557,62 @@ static bool build_sched_from_k13(
     uint32_t NV        = read_le_u32(bytes + 32);
     uint32_t tame_mode = read_le_u32(bytes + 36);
 
-    if (L != puzzle->modulus_L || K != 4u || R != 18u || S == 0u || NV == 0u) return false;
-    size_t body_off = 64u + (size_t)(S + 1u) * 4u;
-    size_t expected = body_off + (size_t)S * ((size_t)K * 4u + (size_t)NV * 2u);
+    if (L != puzzle->modulus_L || K != 4u || R != 18u) return false;
+    if (NbT == 0u || NbT > 65536u || NbW == 0u || NbW > 65536u) return false;
+    if (S == 0u || S > 1024u || NV == 0u) return false;
+
+    uint64_t expected_nv = (uint64_t)NbT * (uint64_t)R
+                         + (uint64_t)(K - 1u) * (uint64_t)NbW * (uint64_t)R;
+    if ((uint64_t)NV != expected_nv) return false;
+
+    size_t n_edges     = (size_t)S + 1u;
+    size_t body_off    = 64u + n_edges * 4u;
+    size_t stage_bytes = (size_t)K * 4u + (size_t)NV * 2u;
+    if ((size_t)S > (SIZE_MAX - body_off) / stage_bytes) return false;
+    size_t expected = body_off + (size_t)S * stage_bytes;
     if (len < expected) return false;
 
     int32_t a_arr[4];
     for (uint32_t i = 0; i < 4u; ++i) {
-        a_arr[i] = read_le_i32(bytes + 48u + i * 4u);
+        a_arr[i] = read_le_i32(bytes + 48u + (size_t)i * 4u);
+    }
+    if (a_arr[0] != 0 || a_arr[1] != 1 || a_arr[2] != 3 || a_arr[3] != 9) {
+        return false;
     }
 
-    float *tau_edges = (float *)malloc((size_t)(S + 1u) * sizeof(float));
+    float *tau_edges = (float *)malloc(n_edges * sizeof(float));
     if (!tau_edges) return false;
-    for (uint32_t i = 0; i <= S; ++i) {
+    for (size_t i = 0; i < n_edges; ++i) {
         tau_edges[i] = read_le_f32(bytes + 64u + i * 4u);
+        if (!isfinite(tau_edges[i])) {
+            free(tau_edges);
+            return false;
+        }
     }
 
     int32_t roffs[1024];
     build_residue_offsets(roffs, a_arr, K, L, 9, 5, 2, 6, R);
+    if (roffs[K * R] < 0) {
+        free(tau_edges);
+        return false;
+    }
     uint32_t tot_rflat = (uint32_t)roffs[K * R];
+    if ((size_t)S > SIZE_MAX / (size_t)NV) {
+        free(tau_edges);
+        return false;
+    }
     size_t snv = (size_t)S * (size_t)NV;
+    if (snv > (SIZE_MAX - (size_t)KNG_SCHED_HEADER_WORDS - (size_t)tot_rflat) / 2u) {
+        free(tau_edges);
+        return false;
+    }
     size_t total_words = (size_t)KNG_SCHED_HEADER_WORDS + 2u * snv + (size_t)tot_rflat;
+    if (total_words > SIZE_MAX / sizeof(uint32_t)) {
+        free(tau_edges);
+        return false;
+    }
     uint32_t *buf = (uint32_t *)calloc(total_words, sizeof(uint32_t));
-    double *weights = (double *)malloc((size_t)NV * sizeof(double));
+    double *weights = (double *)calloc((size_t)NV, sizeof(double));
     if (!buf || !weights) {
         free(tau_edges); free(buf); free(weights);
         return false;
@@ -542,15 +626,24 @@ static bool build_sched_from_k13(
     for (uint32_t s = 0; s < S; ++s) {
         double scales[4];
         for (uint32_t ia = 0; ia < K; ++ia) {
-            scales[ia] = (double)read_le_f32(bytes + cursor + ia * 4u);
+            scales[ia] = (double)read_le_f32(bytes + cursor + (size_t)ia * 4u);
+            if (!isfinite(scales[ia]) || scales[ia] < 0.0) {
+                free(tau_edges); free(buf); free(weights);
+                return false;
+            }
         }
         size_t q_off = cursor + (size_t)K * 4u;
         for (uint32_t i = 0; i < NV; ++i) {
             uint16_t q = read_le_u16(bytes + q_off + (size_t)i * 2u);
             uint32_t ia = (i < tame_slots) ? 0u : (1u + (i - tame_slots) / wild_stride);
+            if (ia >= K) {
+                free(tau_edges); free(buf); free(weights);
+                return false;
+            }
             weights[i] = ((double)q / 65535.0) * scales[ia];
         }
         cursor = q_off + (size_t)NV * 2u;
+        apply_species_policy_weights(weights, tame_slots, NV, species_policy);
         if (!build_vose_alias(
                 weights, NV, buf,
                 (size_t)KNG_SCHED_HEADER_WORDS + (size_t)s * (size_t)NV,
@@ -567,7 +660,7 @@ static bool build_sched_from_k13(
     out->sched_words      = buf;
     out->sched_word_count = total_words;
     out->tau_edges        = tau_edges;
-    out->tau_edge_count   = (size_t)(S + 1u);
+    out->tau_edge_count   = n_edges;
     out->meta.L           = L;
     out->meta.R           = R;
     out->meta.K           = K;
@@ -586,7 +679,8 @@ static bool build_fallback_sched(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     double bar_div,
-    double wild_half_span
+    double wild_half_span,
+    const char *species_policy
 ) {
     uint32_t L = puzzle->modulus_L;
     uint32_t R = 18u, K = 4u, NbT = 1u, NbW = 64u, S = 1u;
@@ -628,6 +722,7 @@ static bool build_fallback_sched(
         }
     }
 
+    apply_species_policy_weights(weights, NbT * R, NV, species_policy);
     if (!build_vose_alias(weights, NV, buf,
                           (size_t)KNG_SCHED_HEADER_WORDS,
                           (size_t)KNG_SCHED_HEADER_WORDS + (size_t)NV)) {
@@ -702,11 +797,12 @@ static void compute_jump_params(
     *out_wild_half_span = 0.5 + KNG_GIBBS_OVERHANG_ALPHA * sigma_trail;
 }
 
-bool kng_build_tables(
+bool kng_build_tables_with_policy(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const uint8_t *k13_bytes,
-    size_t k13_len
+    size_t k13_len,
+    const char *species_policy
 ) {
     memset(out, 0, sizeof(*out));
     if (!kng_build_species_points(out->species_pts, puzzle->pubkey_hex, puzzle->bit_width)) {
@@ -772,8 +868,13 @@ bool kng_build_tables(
     out->lut_words = lut;
     out->lut_word_count = KNG_LUT_WORDS;
 
-    if (!k13_bytes || !build_sched_from_k13(out, puzzle, k13_bytes, k13_len, bar_div, wild_half_span)) {
-        if (!build_fallback_sched(out, puzzle, bar_div, wild_half_span)) {
+    if (k13_bytes != NULL) {
+        if (!build_sched_from_k13(out, puzzle, k13_bytes, k13_len, bar_div, wild_half_span, species_policy)) {
+            kng_free_tables(out);
+            return false;
+        }
+    } else {
+        if (!build_fallback_sched(out, puzzle, bar_div, wild_half_span, species_policy)) {
             kng_free_tables(out);
             return false;
         }
@@ -781,34 +882,99 @@ bool kng_build_tables(
     return true;
 }
 
+bool kng_build_tables(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const uint8_t *k13_bytes,
+    size_t k13_len
+) {
+    return kng_build_tables_with_policy(out, puzzle, k13_bytes, k13_len, "balanced");
+}
+
+bool kng_build_tables_from_file_with_policy(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const char *k13_path,
+    const char *species_policy
+) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (k13_path && k13_path[0]) {
+        errno = 0;
+#if defined(_WIN32)
+        DWORD attrs = GetFileAttributesA(k13_path);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+                return false;
+            }
+            FILE *fp = fopen(k13_path, "rb");
+            if (!fp) return false;
+            struct __stat64 st;
+            bool stat_ok = (_fstat64(_fileno(fp), &st) == 0)
+                        && ((st.st_mode & _S_IFREG) != 0)
+                        && (st.st_size > 0)
+                        && (st.st_size < (__int64)(64ULL * 1024ULL * 1024ULL));
+            if (!stat_ok) {
+                fclose(fp);
+                return false;
+            }
+            size_t sz = (size_t)st.st_size;
+            buf = (uint8_t *)malloc(sz);
+            if (!buf || fread(buf, 1, sz, fp) != sz) {
+                free(buf);
+                fclose(fp);
+                return false;
+            }
+            len = sz;
+            fclose(fp);
+        } else {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                return false;
+            }
+        }
+#else
+        int fd = open(k13_path, O_RDONLY | O_NOFOLLOW);
+        if (fd >= 0) {
+            struct stat st;
+            bool stat_ok = (fstat(fd, &st) == 0)
+                        && S_ISREG(st.st_mode)
+                        && (st.st_size > 0)
+                        && ((uint64_t)st.st_size < (64ULL * 1024ULL * 1024ULL));
+            if (!stat_ok) {
+                close(fd);
+                return false;
+            }
+            FILE *fp = fdopen(fd, "rb");
+            if (!fp) {
+                close(fd);
+                return false;
+            }
+            size_t sz = (size_t)st.st_size;
+            buf = (uint8_t *)malloc(sz);
+            if (!buf || fread(buf, 1, sz, fp) != sz) {
+                free(buf);
+                fclose(fp);
+                return false;
+            }
+            len = sz;
+            fclose(fp);
+        } else if (errno != ENOENT) {
+            return false;
+        }
+#endif
+    }
+    bool ok = kng_build_tables_with_policy(out, puzzle, buf, len, species_policy);
+    free(buf);
+    return ok;
+}
+
 bool kng_build_tables_from_file(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const char *k13_path
 ) {
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    if (k13_path && k13_path[0]) {
-        FILE *fp = fopen(k13_path, "rb");
-        if (fp) {
-            if (fseek(fp, 0, SEEK_END) == 0) {
-                long sz = ftell(fp);
-                if (sz > 0 && sz < 64L * 1024L * 1024L && fseek(fp, 0, SEEK_SET) == 0) {
-                    buf = (uint8_t *)malloc((size_t)sz);
-                    if (buf && fread(buf, 1, (size_t)sz, fp) == (size_t)sz) {
-                        len = (size_t)sz;
-                    } else {
-                        free(buf);
-                        buf = NULL;
-                    }
-                }
-            }
-            fclose(fp);
-        }
-    }
-    bool ok = kng_build_tables(out, puzzle, buf, len);
-    free(buf);
-    return ok;
+    return kng_build_tables_from_file_with_policy(out, puzzle, k13_path, "balanced");
 }
 
 void kng_free_tables(kng_tables_t *tables) {
