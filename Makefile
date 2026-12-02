@@ -3,11 +3,24 @@ NVCC    ?= nvcc
 CFLAGS  ?= -std=c11 -O3 -Wall -Wextra -Werror -Iinclude
 SANFLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
 
-# Single-arch default (e.g. `make cuda ARCH=sm_61` or `make cuda ARCH=sm_75`).
-# Multi-arch fatbin: `make cuda-fatbin` (override ARCHS on CUDA 12.8+:
-# `make cuda-fatbin ARCHS="61 70 75 80 86 89 90 100 120"`).
+# Single-arch default (e.g. `make cuda ARCH=sm_61`, `ARCH=sm_75`, or `ARCH=sm_120`).
+# Multi-arch fatbin: `make cuda-fatbin` auto-detects nvcc version (override with ARCHS="..."):
+#   - CUDA 12.8..12.9: 61 70 75 80 86 89 90 100 120 (+ compute_120 PTX)
+#   - CUDA 13.0+:      75 80 86 89 90 100 120 (+ compute_120 PTX; sm_61/sm_70 dropped in CUDA 13)
+#   - CUDA < 12.8:     61 70 75 80 86 89 (+ compute_89 PTX)
 ARCH    ?= sm_75
-ARCHS   ?= 61 70 75 80 86 89
+ifndef ARCHS
+  NVCC_VER_NUM := $(shell $(NVCC) --version 2>/dev/null | awk '/release [0-9]+\.[0-9]+/ { sub(/.*release /, ""); split($$1, v, /[.,]/); printf "%d", v[1]*100 + v[2]; exit }')
+  ifeq ($(NVCC_VER_NUM),)
+    ARCHS := 61 70 75 80 86 89
+  else ifneq ($(shell [ "$(NVCC_VER_NUM)" -ge 1300 ] 2>/dev/null && echo 1),)
+    ARCHS := 75 80 86 89 90 100 120
+  else ifneq ($(shell [ "$(NVCC_VER_NUM)" -ge 1208 ] 2>/dev/null && echo 1),)
+    ARCHS := 61 70 75 80 86 89 90 100 120
+  else
+    ARCHS := 61 70 75 80 86 89
+  endif
+endif
 FATBIN_GENCODE = $(foreach a,$(ARCHS),-gencode arch=compute_$(a),code=sm_$(a)) \
 	-gencode arch=compute_$(lastword $(ARCHS)),code=compute_$(lastword $(ARCHS))
 NVCC_FLAGS        ?= -O3 -std=c++17 -arch=$(ARCH) -Xptxas=-v -Iinclude

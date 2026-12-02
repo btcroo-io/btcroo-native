@@ -1,6 +1,8 @@
 # Kangaroo Native GPU Client (`native-client/`)
 
-Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (public-key-known interval DLP, epoch `p140-v3`), targeting **NVIDIA CUDA (`sm_75..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)**.
+Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (public-key-known interval DLP, epoch `p140-v3`), targeting **NVIDIA CUDA (`sm_61..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)** *(Phase 2, parked)*.
+
+See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for the live tracker of specifically optimized and benchmarked GPU models, launch shapes, and verification gates.
 
 ## Key Guarantees
 

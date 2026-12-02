@@ -4025,44 +4025,155 @@ static uint64_t cuda_estimate_vram_bytes(
     return (uint64_t)nw * per_walker + tail_bytes + fixed_misc;
 }
 
+static bool cuda_parse_env_u32(
+    const char *name,
+    uint32_t min_v,
+    uint32_t max_v,
+    uint32_t *out_v
+) {
+    const char *raw = getenv(name);
+    if (!raw || !raw[0]) return false;
+    if (raw[0] == '-' || raw[0] == '+') {
+        fprintf(stderr, "[cuda] Ignoring invalid %s=\"%s\" (expected unsigned integer in [%u..%u]).\n",
+                name, raw, min_v, max_v);
+        return false;
+    }
+    char *end = NULL;
+    unsigned long long parsed = strtoull(raw, &end, 10);
+    if (!end || *end != '\0' || parsed < (unsigned long long)min_v || parsed > (unsigned long long)max_v) {
+        fprintf(stderr, "[cuda] Ignoring invalid %s=\"%s\" (expected integer in [%u..%u]).\n",
+                name, raw, min_v, max_v);
+        return false;
+    }
+    *out_v = (uint32_t)parsed;
+    return true;
+}
+
+typedef struct {
+    uint32_t    block_threads;  /* 128, 256, or 512 */
+    uint32_t    default_b_th;   /* default walkers per thread */
+    uint32_t    blocks_per_sm;  /* 1..4 blocks per SM */
+    const char *profile_name;
+    bool        is_tuned;
+    bool        env_overridden;
+} CudaArchProfile;
+
+static CudaArchProfile cuda_select_arch_profile(
+    uint32_t cc_major,
+    uint32_t cc_minor,
+    KngLayoutMode layout_mode,
+    bool apply_env_overrides
+) {
+    CudaArchProfile p;
+    p.block_threads  = CUDA_DEFAULT_BLOCK_THREADS;
+    p.default_b_th   = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+        ? CUDA_DEFAULT_B_TH_M1 : CUDA_DEFAULT_B_TH_M2;
+    p.blocks_per_sm  = 1u;
+    p.profile_name   = "sm_generic-provisional";
+    p.is_tuned       = false;
+    p.env_overridden = false;
+
+    if (layout_mode == KNG_LAYOUT_M1_LINEAR || cc_major < 7u) {
+        p.block_threads = 512u;
+        p.default_b_th  = CUDA_DEFAULT_B_TH_M1;
+        p.blocks_per_sm = 1u;
+        p.profile_name  = "sm_61-pascal";
+        p.is_tuned      = (cc_major == 6u && cc_minor == 1u);
+    } else if (cc_major == 7u && cc_minor == 5u) {
+        p.block_threads = 512u;
+        p.default_b_th  = CUDA_DEFAULT_B_TH_M2;
+        p.blocks_per_sm = 1u;
+        p.profile_name  = "sm_75-turing";
+        p.is_tuned      = true;
+    } else if (cc_major == 8u && cc_minor == 0u) {
+        p.profile_name  = "sm_80-ampere-provisional";
+    } else if (cc_major == 8u && cc_minor == 6u) {
+        p.profile_name  = "sm_86-ampere-provisional";
+    } else if (cc_major == 8u && cc_minor == 9u) {
+        p.profile_name  = "sm_89-ada-provisional";
+    } else if (cc_major == 9u) {
+        p.profile_name  = "sm_90-hopper-provisional";
+    } else if (cc_major == 10u) {
+        p.profile_name  = "sm_100-blackwell-dc-provisional";
+    } else if (cc_major >= 12u) {
+        p.profile_name  = "sm_120-blackwell-provisional";
+    }
+
+    if (apply_env_overrides) {
+        uint32_t v = 0u;
+        if (cuda_parse_env_u32("KNG_CUDA_BLOCK_THREADS", 128u, 512u, &v)) {
+            if (v == 128u || v == 256u || v == 512u) {
+                p.block_threads  = v;
+                p.env_overridden = true;
+            } else {
+                fprintf(stderr, "[cuda] Ignoring KNG_CUDA_BLOCK_THREADS=%u (supported: 128, 256, 512).\n", v);
+            }
+        }
+        if (cuda_parse_env_u32("KNG_CUDA_B_TH", 2u, 4096u, &v)) {
+            if (layout_mode == KNG_LAYOUT_M2_TILED_JLOG) {
+                v = (v / 2u) * 2u;
+                if (v < 2u) v = 2u;
+            }
+            p.default_b_th   = v;
+            p.env_overridden = true;
+        }
+        if (cuda_parse_env_u32("KNG_CUDA_BLOCKS_PER_SM", 1u, 4u, &v)) {
+            p.blocks_per_sm  = v;
+            p.env_overridden = true;
+        }
+    }
+    return p;
+}
+
 static bool cuda_choose_auto_shape(
     KngLayoutMode layout_mode,
     uint32_t sm_count,
     uint32_t block_threads,
+    uint32_t default_b_th,
+    uint32_t blocks_per_sm,
     uint64_t budget_bytes,
     uint32_t *out_grid_blocks,
     uint32_t *out_b_th,
     uint32_t *out_nw
 ) {
     if (sm_count == 0u || block_threads == 0u) return false;
-    uint32_t default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-        ? CUDA_DEFAULT_B_TH_M1 : CUDA_DEFAULT_B_TH_M2;
+    if (blocks_per_sm == 0u) blocks_per_sm = 1u;
+    uint32_t min_b      = (layout_mode == KNG_LAYOUT_M2_TILED_JLOG) ? 2u : 1u;
     uint64_t per_walker = (layout_mode == KNG_LAYOUT_M1_LINEAR) ? 268ULL : 288ULL;
-    uint64_t sm_tail    = (uint64_t)sm_count * (uint64_t)block_threads * 32ULL;
     uint64_t fixed_misc = 8ULL * 1024ULL * 1024ULL;
-    uint64_t unit       = (uint64_t)block_threads * 2ULL;
+    uint64_t unit       = (uint64_t)block_threads * (uint64_t)min_b;
 
-    uint64_t avail_for_walkers = (budget_bytes > sm_tail + fixed_misc)
-        ? (budget_bytes - sm_tail - fixed_misc) : 0ULL;
-    uint64_t max_nw_vram = avail_for_walkers / per_walker;
-    uint64_t max_nw_cap  = (max_nw_vram < (uint64_t)KNG_MAX_GPU_WALKERS)
-        ? max_nw_vram : (uint64_t)KNG_MAX_GPU_WALKERS;
-    uint64_t sm_threads  = (uint64_t)sm_count * (uint64_t)block_threads;
-    uint64_t max_b_all   = max_nw_cap / sm_threads;
+    /* Try requested blocks_per_sm first, then fall back to 1 block/SM if VRAM-constrained. */
+    for (uint32_t bps = blocks_per_sm; bps >= 1u; bps = (bps > 1u) ? 1u : 0u) {
+        uint64_t target_blocks = (uint64_t)sm_count * (uint64_t)bps;
+        uint64_t sm_tail       = target_blocks * (uint64_t)block_threads * 32ULL;
+        uint64_t avail_for_walkers = (budget_bytes > sm_tail + fixed_misc)
+            ? (budget_bytes - sm_tail - fixed_misc) : 0ULL;
+        uint64_t max_nw_vram   = avail_for_walkers / per_walker;
+        uint64_t max_nw_cap    = (max_nw_vram < (uint64_t)KNG_MAX_GPU_WALKERS)
+            ? max_nw_vram : (uint64_t)KNG_MAX_GPU_WALKERS;
+        uint64_t target_threads = target_blocks * (uint64_t)block_threads;
+        uint64_t max_b_all      = max_nw_cap / target_threads;
 
-    if (max_b_all >= 2ULL) {
-        uint32_t b_th = (max_b_all >= (uint64_t)default_b_th)
-            ? default_b_th : (uint32_t)max_b_all;
-        if (b_th >= 32u) {
-            b_th = (b_th / 32u) * 32u;
-        } else {
-            b_th = (b_th / 2u) * 2u;
+        if (max_b_all >= (uint64_t)min_b) {
+            uint32_t b_th;
+            if (max_b_all >= (uint64_t)default_b_th) {
+                b_th = (default_b_th / min_b) * min_b;
+            } else {
+                b_th = (uint32_t)max_b_all;
+                if (b_th >= 32u) {
+                    b_th = (b_th / 32u) * 32u;
+                } else {
+                    b_th = (b_th / min_b) * min_b;
+                }
+            }
+            if (b_th < min_b) b_th = min_b;
+            *out_grid_blocks = (uint32_t)target_blocks;
+            *out_b_th        = b_th;
+            *out_nw          = (uint32_t)target_blocks * block_threads * b_th;
+            return true;
         }
-        if (b_th < 2u) b_th = 2u;
-        *out_grid_blocks = sm_count;
-        *out_b_th        = b_th;
-        *out_nw          = sm_count * block_threads * b_th;
-        return true;
+        if (bps == 1u) break;
     }
 
     uint64_t avail_tiny = (budget_bytes > fixed_misc) ? (budget_bytes - fixed_misc) : 0ULL;
@@ -4072,8 +4183,8 @@ static bool cuda_choose_auto_shape(
     if (min_blocks == 0ULL) return false;
     if (min_blocks > (uint64_t)sm_count) min_blocks = (uint64_t)sm_count;
     *out_grid_blocks = (uint32_t)min_blocks;
-    *out_b_th        = 2u;
-    *out_nw          = (uint32_t)min_blocks * block_threads * 2u;
+    *out_b_th        = min_b;
+    *out_nw          = (uint32_t)min_blocks * block_threads * min_b;
     return true;
 }
 
@@ -4167,14 +4278,17 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
         d->vram_bytes    = (uint64_t)prop.totalGlobalMem;
 
         KngLayoutMode layout = (prop.major < 7) ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
+        CudaArchProfile arch = cuda_select_arch_profile(d->compute_major, d->compute_minor, layout, true);
         uint64_t budget = cuda_vram_budget_auto((uint64_t)prop.totalGlobalMem, (uint64_t)prop.totalGlobalMem);
         uint32_t gb = 0u, b_th = 0u, rec = 0u;
-        if (cuda_choose_auto_shape(layout, d->sm_count, CUDA_DEFAULT_BLOCK_THREADS, budget, &gb, &b_th, &rec)) {
-            d->block_threads       = CUDA_DEFAULT_BLOCK_THREADS;
+        if (cuda_choose_auto_shape(layout, d->sm_count, arch.block_threads,
+                                   arch.default_b_th, arch.blocks_per_sm,
+                                   budget, &gb, &b_th, &rec)) {
+            d->block_threads       = arch.block_threads;
             d->walkers_per_thread  = b_th;
             d->recommended_walkers = rec;
         } else {
-            d->block_threads       = CUDA_DEFAULT_BLOCK_THREADS;
+            d->block_threads       = arch.block_threads;
             d->walkers_per_thread  = 0u;
             d->recommended_walkers = 0u;
         }
@@ -4253,7 +4367,9 @@ static void *cuda_create(
 
     KngLayoutMode layout_mode = (sel->compute_major < 7u)
         ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
-    const uint32_t block_threads = CUDA_DEFAULT_BLOCK_THREADS;
+    CudaArchProfile arch = cuda_select_arch_profile(
+        sel->compute_major, sel->compute_minor, layout_mode, true);
+    const uint32_t block_threads = arch.block_threads;
     size_t free_vram_sz = 0u, total_vram_sz = 0u;
     uint64_t free_vram = sel->vram_bytes, total_vram = sel->vram_bytes;
     uint32_t grid_blocks = 0u, b_th = 0u, nw = 0u;
@@ -4284,7 +4400,8 @@ static void *cuda_create(
     {
         uint64_t auto_budget = cuda_vram_budget_auto(free_vram, total_vram);
         bool have_auto = cuda_choose_auto_shape(
-            layout_mode, sel->sm_count, block_threads, auto_budget,
+            layout_mode, sel->sm_count, block_threads,
+            arch.default_b_th, arch.blocks_per_sm, auto_budget,
             &auto_gb, &auto_b_th, &auto_nw);
 
         if (opts->num_walkers > 0u) {
@@ -4305,17 +4422,44 @@ static void *cuda_create(
             grid_blocks = auto_gb;
             b_th        = auto_b_th;
             nw          = auto_nw;
-            uint32_t default_b = is_m1 ? CUDA_DEFAULT_B_TH_M1 : CUDA_DEFAULT_B_TH_M2;
-            if (b_th < default_b || grid_blocks < sel->sm_count) {
+            uint32_t target_blocks = sel->sm_count * arch.blocks_per_sm;
+            if (b_th < arch.default_b_th || grid_blocks < target_blocks) {
                 fprintf(stderr,
-                        "[cuda] VRAM-safe launch shape: blocks=%u/%u b_th=%u walkers=%u "
+                        "[cuda] VRAM-safe launch shape: blocks=%u/%u threads=%u b_th=%u walkers=%u "
                         "(free=%.1f MiB / total=%.1f MiB)\n",
-                        grid_blocks, sel->sm_count, b_th, nw,
+                        grid_blocks, target_blocks, block_threads, b_th, nw,
                         (double)free_vram / (1024.0 * 1024.0),
                         (double)total_vram / (1024.0 * 1024.0));
             }
         }
     }
+
+    /* Request max SMEM carveout on Ampere+ when targeting >=2 concurrent blocks/SM (45.75 KiB/block). */
+    if (!is_m1 && sel->compute_major >= 8u && grid_blocks >= sel->sm_count * 2u) {
+        if (block_threads == 128u) {
+            (void)cudaFuncSetAttribute(
+                k_walk_batch<128u>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+        } else if (block_threads == 256u) {
+            (void)cudaFuncSetAttribute(
+                k_walk_batch<256u>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+        } else {
+            (void)cudaFuncSetAttribute(
+                k_walk_batch<512u>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+        }
+    }
+
+    fprintf(stderr,
+            "[cuda] Profile=%s%s (sm_%u%u, %u SMs) | shape: blocks=%u threads=%u b_th=%u walkers=%u\n",
+            arch.profile_name,
+            arch.env_overridden ? "+env" : "",
+            sel->compute_major, sel->compute_minor, sel->sm_count,
+            grid_blocks, block_threads, b_th, nw);
 
     ctx->b_th        = b_th;
     ctx->num_walkers = nw;
@@ -4916,15 +5060,47 @@ static bool cuda_spawn_step(void *raw_ctx, uint32_t stage, double *out_ms) {
         p.walker_offset = w_off;
         p.walker_chunk  = w_chunk;
         if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
-            k_spawn_and_project<KNG_LAYOUT_M1_LINEAR, CUDA_DEFAULT_BLOCK_THREADS>
-                <<<launch_blocks, CUDA_DEFAULT_BLOCK_THREADS, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, NULL, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+            switch (ctx->block_threads) {
+            case 128u:
+                k_spawn_and_project<KNG_LAYOUT_M1_LINEAR, 128u>
+                    <<<launch_blocks, 128u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, NULL, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            case 256u:
+                k_spawn_and_project<KNG_LAYOUT_M1_LINEAR, 256u>
+                    <<<launch_blocks, 256u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, NULL, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            default:
+                k_spawn_and_project<KNG_LAYOUT_M1_LINEAR, 512u>
+                    <<<launch_blocks, 512u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, NULL, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            }
         } else {
-            k_spawn_and_project<KNG_LAYOUT_M2_TILED_JLOG, CUDA_DEFAULT_BLOCK_THREADS>
-                <<<launch_blocks, CUDA_DEFAULT_BLOCK_THREADS, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_hot64, NULL, ctx->d_w_rare, ctx->d_dp_out);
+            switch (ctx->block_threads) {
+            case 128u:
+                k_spawn_and_project<KNG_LAYOUT_M2_TILED_JLOG, 128u>
+                    <<<launch_blocks, 128u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, ctx->d_w_hot64, NULL, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            case 256u:
+                k_spawn_and_project<KNG_LAYOUT_M2_TILED_JLOG, 256u>
+                    <<<launch_blocks, 256u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, ctx->d_w_hot64, NULL, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            default:
+                k_spawn_and_project<KNG_LAYOUT_M2_TILED_JLOG, 512u>
+                    <<<launch_blocks, 512u, 0, ctx->stream>>>(
+                        p, ctx->d_lut, ctx->d_sched, ctx->d_w_pts, ctx->d_w_meta,
+                        ctx->d_w_hot128, ctx->d_w_hot64, NULL, ctx->d_w_rare, ctx->d_dp_out);
+                break;
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         cudaError_t qerr = cudaStreamQuery(ctx->stream);
@@ -4966,15 +5142,47 @@ static bool cuda_walk_slice(
     CudaWalkParams p = make_cuda_params(ctx, steps_per_dispatch, stage);
     CUDA_CHECK(cudaEventRecord(ctx->ev_start, ctx->stream));
     if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
-        k_walk_batch_sm61<CUDA_DEFAULT_BLOCK_THREADS>
-            <<<ctx->grid_blocks, CUDA_DEFAULT_BLOCK_THREADS, 0, ctx->stream>>>(
-                p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+        switch (ctx->block_threads) {
+        case 128u:
+            k_walk_batch_sm61<128u>
+                <<<ctx->grid_blocks, 128u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        case 256u:
+            k_walk_batch_sm61<256u>
+                <<<ctx->grid_blocks, 256u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        default:
+            k_walk_batch_sm61<512u>
+                <<<ctx->grid_blocks, 512u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        }
     } else {
-        k_walk_batch<CUDA_DEFAULT_BLOCK_THREADS>
-            <<<ctx->grid_blocks, CUDA_DEFAULT_BLOCK_THREADS, 0, ctx->stream>>>(
-                p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
+        switch (ctx->block_threads) {
+        case 128u:
+            k_walk_batch<128u>
+                <<<ctx->grid_blocks, 128u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        case 256u:
+            k_walk_batch<256u>
+                <<<ctx->grid_blocks, 256u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        default:
+            k_walk_batch<512u>
+                <<<ctx->grid_blocks, 512u, 0, ctx->stream>>>(
+                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
+            break;
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(ctx->ev_stop, ctx->stream));
