@@ -4,7 +4,7 @@ project(kangaroo_native LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-option(KNG_ENABLE_CUDA "Build NVIDIA CUDA GPU backend (sm_75..sm_120)" ON)
+option(KNG_ENABLE_CUDA "Build NVIDIA CUDA GPU backend (sm_61..sm_120)" ON)
 option(KNG_ENABLE_CURL "Use libcurl on POSIX hosts (Windows uses WinHTTP)" ON)
 
 set(KNG_CORE_SOURCES
@@ -18,19 +18,32 @@ set(KNG_CORE_SOURCES
 set(KNG_CLIENT_SOURCES
     ${KNG_CORE_SOURCES}
     src/pool_client.c
+    src/supervisor.c
     src/vulkan_amd_stub.c
     src/main.c
 )
 
+if(NOT WIN32 AND KNG_ENABLE_CURL)
+    find_package(CURL QUIET)
+endif()
+
 # Standalone host parity & safety verification binary (no CUDA required)
-add_executable(verify_parity ${KNG_CORE_SOURCES} src/verify_parity.c)
+add_executable(verify_parity ${KNG_CORE_SOURCES} src/pool_client.c src/supervisor.c src/verify_parity.c)
 target_include_directories(verify_parity PRIVATE include)
+if(WIN32)
+    target_link_libraries(verify_parity PRIVATE winhttp)
+else()
+    target_link_libraries(verify_parity PRIVATE m pthread)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(verify_parity PRIVATE dl)
+    endif()
+    if(KNG_ENABLE_CURL AND CURL_FOUND)
+        target_compile_definitions(verify_parity PRIVATE KNG_USE_CURL=1)
+        target_link_libraries(verify_parity PRIVATE CURL::libcurl)
+    endif()
+endif()
 if(NOT MSVC)
     target_compile_options(verify_parity PRIVATE -O3 -Wall -Wextra -Werror)
-    target_link_libraries(verify_parity PRIVATE m)
-    if(UNIX AND NOT APPLE)
-        target_link_libraries(verify_parity PRIVATE dl pthread)
-    endif()
 endif()
 
 # Native GPU Client binary
@@ -42,9 +55,15 @@ if(KNG_ENABLE_CUDA)
         set(CMAKE_CUDA_STANDARD 17)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            # Turing RTX 20xx (75), Ampere (80/86), Ada (89), Hopper (90)
-            # Add 120 for RTX 50xx when building with CUDA 12.8+
-            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89")
+            # Pascal (61), Volta (70), Turing (75), Ampere (80/86), Ada (89)
+            # Add Hopper (90) & Blackwell (100/120) when building with CUDA 12.8+
+            if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")
+                set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;100;120")
+            elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+                set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89;90;100;120")
+            else()
+                set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89")
+            endif()
         endif()
         list(APPEND KNG_CLIENT_SOURCES src/cuda_backend.cu)
     else()
@@ -69,12 +88,9 @@ else()
     if(UNIX AND NOT APPLE)
         target_link_libraries(kangaroo-native PRIVATE dl)
     endif()
-    if(KNG_ENABLE_CURL)
-        find_package(CURL QUIET)
-        if(CURL_FOUND)
-            target_compile_definitions(kangaroo-native PRIVATE KNG_USE_CURL=1)
-            target_link_libraries(kangaroo-native PRIVATE CURL::libcurl)
-        endif()
+    if(KNG_ENABLE_CURL AND CURL_FOUND)
+        target_compile_definitions(kangaroo-native PRIVATE KNG_USE_CURL=1)
+        target_link_libraries(kangaroo-native PRIVATE CURL::libcurl)
     endif()
 endif()
 

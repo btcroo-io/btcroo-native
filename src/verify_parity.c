@@ -11,6 +11,7 @@
 #include "ed25519_internal.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
+#include "supervisor.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -474,11 +475,146 @@ static int test_canonical_minx_and_curve_invariant(void) {
     return 0;
 }
 
-/* ==================== Test 4: Checkpoint Save/Reload + CRC32C Corruption ==================== */
+/* ==================== Test 4: CRC32C Slice-by-8, Streaming Checkpoint, Peek & File Lock ==================== */
+
+static uint32_t ref_crc32c_bitwise(uint32_t init_crc, const uint8_t *data, size_t len) {
+    uint32_t crc = ~init_crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1u) ^ (0x82f63b78u & mask);
+        }
+    }
+    return ~crc;
+}
+
+typedef struct {
+    const uint32_t *pts;
+    const uint32_t *meta;
+    uint32_t        total_walkers;
+} test_ckpt_soa_ro_t;
+
+typedef struct {
+    uint32_t *pts;
+    uint32_t *meta;
+    uint32_t  total_walkers;
+} test_ckpt_soa_rw_t;
+
+static bool test_ckpt_read_chunk(
+    void *user,
+    uint32_t walker_offset,
+    uint32_t walker_count,
+    uint32_t *pts_buf,
+    uint32_t *meta_buf
+) {
+    const test_ckpt_soa_ro_t *src = (const test_ckpt_soa_ro_t *)user;
+    uint32_t nw = src->total_walkers;
+    for (uint32_t pl = 0u; pl < 8u; ++pl) {
+        memcpy(pts_buf + (size_t)pl * walker_count * 4u,
+               src->pts + ((size_t)pl * nw + walker_offset) * 4u,
+               (size_t)walker_count * 16u);
+    }
+    for (uint32_t m = 0u; m < KNG_WALKER_META_WORDS; ++m) {
+        memcpy(meta_buf + (size_t)m * walker_count,
+               src->meta + (size_t)m * nw + walker_offset,
+               (size_t)walker_count * sizeof(uint32_t));
+    }
+    return true;
+}
+
+static bool test_ckpt_write_chunk(
+    void *user,
+    uint32_t walker_offset,
+    uint32_t walker_count,
+    uint32_t *pts_buf,
+    uint32_t *meta_buf
+) {
+    test_ckpt_soa_rw_t *dst = (test_ckpt_soa_rw_t *)user;
+    uint32_t nw = dst->total_walkers;
+    for (uint32_t pl = 0u; pl < 8u; ++pl) {
+        memcpy(dst->pts + ((size_t)pl * nw + walker_offset) * 4u,
+               pts_buf + (size_t)pl * walker_count * 4u,
+               (size_t)walker_count * 16u);
+    }
+    for (uint32_t m = 0u; m < KNG_WALKER_META_WORDS; ++m) {
+        memcpy(dst->meta + (size_t)m * nw + walker_offset,
+               meta_buf + (size_t)m * walker_count,
+               (size_t)walker_count * sizeof(uint32_t));
+    }
+    return true;
+}
+
+static bool files_byte_identical(const char *path_a, const char *path_b) {
+    FILE *fa = fopen(path_a, "rb");
+    FILE *fb = fopen(path_b, "rb");
+    if (!fa || !fb) {
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+        return false;
+    }
+    uint8_t ba[4096], bb[4096];
+    bool eq = true;
+    for (;;) {
+        size_t ra = fread(ba, 1, sizeof(ba), fa);
+        size_t rb = fread(bb, 1, sizeof(bb), fb);
+        if (ra != rb || (ra > 0u && memcmp(ba, bb, ra) != 0)) {
+            eq = false;
+            break;
+        }
+        if (ra == 0u) break;
+    }
+    fclose(fa);
+    fclose(fb);
+    return eq;
+}
+
+static int test_crc32c_slice8(void) {
+    static const uint8_t RFC_VEC[] = "123456789";
+    uint32_t rfc_got = kng_crc32c(0u, RFC_VEC, 9u);
+    if (rfc_got != 0xE3069283u) {
+        fprintf(stderr, "[FAIL] CRC32C RFC vector: got=0x%08x expected=0xE3069283\n", rfc_got);
+        return 1;
+    }
+    if (kng_crc32c(0u, RFC_VEC, 0u) != 0u || kng_crc32c(0x12345678u, NULL, 0u) != 0x12345678u) {
+        fprintf(stderr, "[FAIL] CRC32C empty/init vector failed\n");
+        return 1;
+    }
+
+    uint8_t buf[4100];
+    uint64_t rng = 0xfeedfacecafebeefULL;
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        buf[i] = (uint8_t)(ref_splitmix64(&rng) & 0xFFu);
+    }
+
+    for (size_t off = 0u; off < 8u; ++off) {
+        for (size_t len = 0u; len <= 64u; ++len) {
+            uint32_t init = (uint32_t)(off * 0x11111111u + len);
+            uint32_t got  = kng_crc32c(init, buf + off, len);
+            uint32_t exp  = ref_crc32c_bitwise(init, buf + off, len);
+            if (got != exp) {
+                fprintf(stderr, "[FAIL] CRC32C mismatch off=%zu len=%zu: got=0x%08x exp=0x%08x\n",
+                        off, len, got, exp);
+                return 1;
+            }
+        }
+    }
+
+    uint32_t big_got = kng_crc32c(0u, buf + 3, 4091u);
+    uint32_t big_exp = ref_crc32c_bitwise(0u, buf + 3, 4091u);
+    uint32_t chained = kng_crc32c(kng_crc32c(0u, buf + 3, 1777u), buf + 3 + 1777u, 4091u - 1777u);
+    if (big_got != big_exp || chained != big_exp) {
+        fprintf(stderr, "[FAIL] CRC32C large/chained mismatch\n");
+        return 1;
+    }
+    printf("[PASS] Test 4a: Slice-by-8 CRC32C bit-exact vs bitwise reference & RFC 0xE3069283\n");
+    return 0;
+}
 
 static int test_checkpoint(void) {
     char dir_tmpl[512];
     char path[600];
+    char path_stream[620];
 #if defined(_WIN32)
     char tmp_root[256];
     DWORD tlen = GetTempPathA((DWORD)sizeof(tmp_root), tmp_root);
@@ -487,6 +623,7 @@ static int test_checkpoint(void) {
              tmp_root, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     if (!CreateDirectoryA(dir_tmpl, NULL)) return 1;
     snprintf(path, sizeof(path), "%s\\ckpt.bin", dir_tmpl);
+    snprintf(path_stream, sizeof(path_stream), "%s\\ckpt_stream.bin", dir_tmpl);
 #else
     const char *tmp_env = getenv("TMPDIR");
     if (!tmp_env || !tmp_env[0]) tmp_env = "/tmp";
@@ -501,13 +638,20 @@ static int test_checkpoint(void) {
         return 1;
     }
     snprintf(path, sizeof(path), "%s/ckpt.bin", dir_tmpl);
+    snprintf(path_stream, sizeof(path_stream), "%s/ckpt_stream.bin", dir_tmpl);
 #endif
-    const uint32_t nw = 64u;
+    /* Exercise multi-chunk streaming (> KNG_CKPT_CHUNK_WALKERS = 131072) with uneven tail */
+    const uint32_t nw = KNG_CKPT_CHUNK_WALKERS + 12345u;
     size_t pts_n  = (size_t)nw * KNG_WALKER_PTS_WORDS_PER_WALKER;
     size_t meta_n = (size_t)nw * KNG_WALKER_META_WORDS;
     uint32_t *pts  = (uint32_t *)malloc(pts_n * sizeof(uint32_t));
     uint32_t *meta = (uint32_t *)malloc(meta_n * sizeof(uint32_t));
-    if (!pts || !meta) { free(pts); free(meta); return 1; }
+    uint32_t *s_pts  = (uint32_t *)calloc(pts_n, sizeof(uint32_t));
+    uint32_t *s_meta = (uint32_t *)calloc(meta_n, sizeof(uint32_t));
+    if (!pts || !meta || !s_pts || !s_meta) {
+        free(pts); free(meta); free(s_pts); free(s_meta);
+        return 1;
+    }
 
     for (size_t i = 0; i < pts_n; ++i)  pts[i]  = (uint32_t)(i * 2654435761u + 17u);
     for (size_t i = 0; i < meta_n; ++i) meta[i] = (uint32_t)(i * 2246822519u + 31u);
@@ -523,8 +667,58 @@ static int test_checkpoint(void) {
     m_in.total_micro_dps = 314ULL;
 
     int rc = 0;
+    kng_file_lock_t lock1, lock2;
+    if (!kng_file_lock_acquire(&lock1, path) || !lock1.locked) {
+        fprintf(stderr, "[FAIL] kng_file_lock_acquire failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+    if (kng_file_lock_acquire(&lock2, path)) {
+        fprintf(stderr, "[FAIL] concurrent second lock unexpectedly succeeded!\n");
+        kng_file_lock_release(&lock2);
+        kng_file_lock_release(&lock1);
+        rc = 1;
+        goto cleanup;
+    }
+    kng_file_lock_release(&lock1);
+    if (!kng_file_lock_acquire(&lock2, path)) {
+        fprintf(stderr, "[FAIL] re-acquire after lock release failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+
     if (!kng_checkpoint_save(path, &m_in, pts, pts_n, meta, meta_n)) {
         fprintf(stderr, "[FAIL] checkpoint save failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+
+    test_ckpt_soa_ro_t ro_ctx = { pts, meta, nw };
+    if (!kng_checkpoint_save_streamed(path_stream, &m_in, test_ckpt_read_chunk, &ro_ctx)) {
+        fprintf(stderr, "[FAIL] checkpoint save_streamed failed\n");
+        rc = 1;
+        goto cleanup;
+    }
+
+    if (!files_byte_identical(path, path_stream)) {
+        fprintf(stderr, "[FAIL] streamed checkpoint file differs from kng_checkpoint_save!\n");
+        rc = 1;
+        goto cleanup;
+    }
+
+    kng_checkpoint_meta_t m_peek;
+    if (!kng_checkpoint_peek(path_stream, KNG_PUZZLE_ID, KNG_EPOCH, &m_peek) ||
+        m_peek.num_walkers != nw ||
+        m_peek.batch_base != m_in.batch_base ||
+        m_peek.total_steps != m_in.total_steps ||
+        m_peek.total_dps != m_in.total_dps ||
+        m_peek.total_micro_dps != m_in.total_micro_dps) {
+        fprintf(stderr, "[FAIL] kng_checkpoint_peek mismatch\n");
+        rc = 1;
+        goto cleanup;
+    }
+    if (kng_checkpoint_peek(path_stream, KNG_PUZZLE_ID, "wrong-epoch-v0", &m_peek)) {
+        fprintf(stderr, "[FAIL] kng_checkpoint_peek accepted wrong epoch\n");
         rc = 1;
         goto cleanup;
     }
@@ -551,6 +745,18 @@ static int test_checkpoint(void) {
     }
     free(r_pts); free(r_meta);
 
+    test_ckpt_soa_rw_t rw_ctx = { s_pts, s_meta, nw };
+    kng_checkpoint_meta_t m_stream_out;
+    if (!kng_checkpoint_load_streamed(path_stream, KNG_PUZZLE_ID, KNG_EPOCH,
+                                      &m_stream_out, test_ckpt_write_chunk, &rw_ctx) ||
+        memcmp(pts, s_pts, pts_n * sizeof(uint32_t)) != 0 ||
+        memcmp(meta, s_meta, meta_n * sizeof(uint32_t)) != 0 ||
+        m_stream_out.total_steps != m_in.total_steps) {
+        fprintf(stderr, "[FAIL] checkpoint load_streamed mismatch\n");
+        rc = 1;
+        goto cleanup;
+    }
+
     /* Epoch mismatch must be rejected */
     if (kng_checkpoint_load(path, KNG_PUZZLE_ID, "wrong-epoch-v0", &m_out,
                             &r_pts, &r_pts_n, &r_meta, &r_meta_n)) {
@@ -560,7 +766,7 @@ static int test_checkpoint(void) {
         goto cleanup;
     }
 
-    /* Flip 1 bit in payload -> CRC32C MUST reject! */
+    /* Flip 1 bit in payload -> CRC32C MUST reject in both load & load_streamed! */
     FILE *fp = fopen(path, "r+b");
     if (fp) {
         if (fseek(fp, 256L, SEEK_SET) == 0) {
@@ -578,11 +784,20 @@ static int test_checkpoint(void) {
         rc = 1;
         goto cleanup;
     }
+    if (kng_checkpoint_load_streamed(path, KNG_PUZZLE_ID, KNG_EPOCH,
+                                     &m_stream_out, test_ckpt_write_chunk, &rw_ctx)) {
+        fprintf(stderr, "[FAIL] load_streamed failed to detect 1-bit CRC32C corruption!\n");
+        rc = 1;
+        goto cleanup;
+    }
 
-    printf("[PASS] Test 4: Atomic checkpoint.bin save/reload + epoch guard + CRC32C 1-bit corruption rejection\n");
+    printf("[PASS] Test 4b: Byte-exact streamed checkpoint (%u walkers) + peek + file lock + CRC32C corruption rejection\n", nw);
 
 cleanup:
+    kng_file_lock_release(&lock2);
+    if (lock2.lock_path[0]) remove(lock2.lock_path);
     remove(path);
+    remove(path_stream);
 #if defined(_WIN32)
     RemoveDirectoryA(dir_tmpl);
 #else
@@ -590,6 +805,8 @@ cleanup:
 #endif
     free(pts);
     free(meta);
+    free(s_pts);
+    free(s_meta);
     return rc;
 }
 
@@ -757,8 +974,33 @@ static int test_safety_watchdog(void) {
         kng_watchdog_shutdown(&wd_bat);
     }
 
+    /* 2g. ignore_fan_zero skips 0-RPM fault at 66C while STILL enforcing hard_pause_c */
+    {
+        kng_watchdog_t wd_ig;
+        if (!kng_watchdog_init(&wd_ig, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) return 1;
+        if (wd_ig.ignore_fan_zero) {
+            fprintf(stderr, "[FAIL] ignore_fan_zero did not default to false\n");
+            kng_watchdog_shutdown(&wd_ig);
+            return 1;
+        }
+        kng_watchdog_set_ignore_fan_zero(&wd_ig, true);
+        kng_telemetry_t fan0_66 = { true, true, true, true, true, 66, 0, 120000, 70, false };
+        if (kng_watchdog_step(&wd_ig, &fan0_66, 10000ULL) != KNG_WD_RUN || wd_ig.current_duty <= 0.0) {
+            fprintf(stderr, "[FAIL] ignore_fan_zero=true paused on 0-RPM fan at 66C\n");
+            kng_watchdog_shutdown(&wd_ig);
+            return 1;
+        }
+        kng_telemetry_t fan0_80 = { true, true, true, true, true, 80, 0, 140000, 90, false };
+        if (kng_watchdog_step(&wd_ig, &fan0_80, 11000ULL) != KNG_WD_PAUSE_THERMAL || wd_ig.current_duty != 0.0) {
+            fprintf(stderr, "[FAIL] ignore_fan_zero=true failed to enforce hard_pause_c at 80C\n");
+            kng_watchdog_shutdown(&wd_ig);
+            return 1;
+        }
+        kng_watchdog_shutdown(&wd_ig);
+    }
+
     kng_watchdog_shutdown(&wd);
-    printf("[PASS] Test 5: Safety Watchdog (rig opt-in, <=45%% fail-safe, PI 65C[%.0f%%]->75C[%.0f%%]->83C[PAUSE]->68C[RESUME], 0-RPM fan fault, battery guard, fail-closed regressions, TDR tuner)\n",
+    printf("[PASS] Test 5: Safety Watchdog (rig opt-in, <=45%% fail-safe, PI 65C[%.0f%%]->75C[%.0f%%]->83C[PAUSE]->68C[RESUME], 0-RPM fan fault + ignore_fan_zero, battery guard, fail-closed regressions, TDR tuner)\n",
            duty_at_65 * 100.0, duty_at_75 * 100.0);
     return 0;
 }
@@ -980,6 +1222,156 @@ static int test_ed25519_vectors(void) {
     return 0;
 }
 
+/* ==================== Test 8: Semver Compare Edge Cases ==================== */
+
+static int test_semver_compare(void) {
+    struct {
+        const char *a;
+        const char *b;
+        int expected;
+    } cases[] = {
+        { "0.2.0", "0.2.0", 0 },
+        { "v0.2.0", "V0.2.0", 0 },
+        { "0.2.0", "0.2.1", -1 },
+        { "0.3.0", "0.2.9", 1 },
+        { "0.10.0", "0.2.0", 1 },
+        { "1.0", "1.0.0", 0 },
+        { "2", "1.9.9", 1 },
+        { "1.0.0-rc1", "1.0.0", -1 },
+        { "1.0.0-alpha.2", "1.0.0-alpha.10", -1 },
+        { "1.2.3+build45", "1.2.3", 0 },
+        { NULL, NULL, 0 },
+        { "", "0.1.0", -1 },
+        { "0.1.0", "invalid", 1 },
+        { "1..2", "abc", 0 },
+        { "1.2.3.4", "1.2.3", -1 }
+    };
+    size_t n = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < n; ++i) {
+        int got = kng_semver_compare(cases[i].a, cases[i].b);
+        if (got != cases[i].expected) {
+            fprintf(stderr, "[FAIL] semver_compare(\"%s\", \"%s\") = %d (expected %d)\n",
+                    cases[i].a ? cases[i].a : "NULL",
+                    cases[i].b ? cases[i].b : "NULL",
+                    got, cases[i].expected);
+            return 1;
+        }
+    }
+    printf("[PASS] Test 8: %zu/%zu kng_semver_compare edge cases exact\n", n, n);
+    return 0;
+}
+
+/* ==================== Test 9: Multi-GPU Supervisor Helpers ==================== */
+
+static int test_supervisor_helpers(void) {
+    kng_gpu_device_info_t devs[3];
+    memset(devs, 0, sizeof(devs));
+    devs[0].device_index = 0;
+    snprintf(devs[0].name, sizeof(devs[0].name), "NVIDIA GeForce GTX 1070 Ti");
+    snprintf(devs[0].pci_bus_id, sizeof(devs[0].pci_bus_id), "0000:04:00.0");
+    devs[1].device_index = 1;
+    snprintf(devs[1].name, sizeof(devs[1].name), "NVIDIA GeForce RTX 2070");
+    snprintf(devs[1].pci_bus_id, sizeof(devs[1].pci_bus_id), "0000:07:00.0");
+    devs[2].device_index = 2;
+    snprintf(devs[2].name, sizeof(devs[2].name), "NVIDIA RTX 4090");
+    snprintf(devs[2].pci_bus_id, sizeof(devs[2].pci_bus_id), "0000:0a:00.0");
+
+    int sel[8];
+    char err[128];
+
+    /* 1. --devices parsing: all, indices, substrings, deduplication, order preservation */
+    int n = kng_sup_parse_devices_spec("all", devs, 3, sel, 8, err, sizeof(err));
+    if (n != 3 || sel[0] != 0 || sel[1] != 1 || sel[2] != 2) {
+        fprintf(stderr, "[FAIL] parse_devices('all') returned %d (%s)\n", n, err);
+        return 1;
+    }
+    n = kng_sup_parse_devices_spec("2070, 0, gtx 1070, 1", devs, 3, sel, 8, err, sizeof(err));
+    if (n != 2 || sel[0] != 1 || sel[1] != 0) {
+        fprintf(stderr, "[FAIL] parse_devices dedup/order failed: n=%d (%s)\n", n, err);
+        return 1;
+    }
+    /* Invalid tokens must fail cleanly */
+    if (kng_sup_parse_devices_spec("99", devs, 3, sel, 8, err, sizeof(err)) >= 0 ||
+        kng_sup_parse_devices_spec("5090", devs, 3, sel, 8, err, sizeof(err)) >= 0 ||
+        kng_sup_parse_devices_spec("0,,1", devs, 3, sel, 8, err, sizeof(err)) >= 0 ||
+        kng_sup_parse_devices_spec("", devs, 3, sel, 8, err, sizeof(err)) >= 0) {
+        fprintf(stderr, "[FAIL] parse_devices accepted invalid spec\n");
+        return 1;
+    }
+
+    /* 2. Short GPU names & per-PCI checkpoint/receipts path derivation */
+    char short0[24], short1[24];
+    kng_sup_short_gpu_name(short0, sizeof(short0), devs[0].name);
+    kng_sup_short_gpu_name(short1, sizeof(short1), devs[1].name);
+    if (strcmp(short0, "GTX1070Ti") != 0 || strcmp(short1, "RTX2070") != 0) {
+        fprintf(stderr, "[FAIL] short_gpu_name got '%s' / '%s'\n", short0, short1);
+        return 1;
+    }
+
+    char p1[256], p2[256], p3[256], p4[256];
+    if (!kng_sup_derive_per_gpu_path(p1, sizeof(p1), "sup_dir/", NULL, "checkpoint", ".bin", "0000:04:00.0", 0) ||
+        strcmp(p1, "sup_dir/checkpoint_0000_04_00_0.bin") != 0 ||
+        !kng_sup_derive_per_gpu_path(p2, sizeof(p2), "sup_dir", NULL, "receipts", ".jsonl", "0000:07:00.0", 1) ||
+        strcmp(p2, "sup_dir/receipts_0000_07_00_0.jsonl") != 0 ||
+        !kng_sup_derive_per_gpu_path(p3, sizeof(p3), NULL, "/tmp/custom.bin", "checkpoint", ".bin", "0000:04:00.0", 0) ||
+        strcmp(p3, "/tmp/custom_0000_04_00_0.bin") != 0 ||
+        !kng_sup_derive_per_gpu_path(p4, sizeof(p4), NULL, NULL, "checkpoint", ".bin", "", 2) ||
+        strcmp(p4, "checkpoint_dev2.bin") != 0) {
+        fprintf(stderr, "[FAIL] derive_per_gpu_path mismatch: '%s' | '%s' | '%s' | '%s'\n", p1, p2, p3, p4);
+        return 1;
+    }
+
+    /* 3. Per-GPU seed derivation must be distinct across devices */
+    uint64_t s0 = kng_sup_derive_child_seed(42ULL, 0);
+    uint64_t s1 = kng_sup_derive_child_seed(42ULL, 1);
+    uint64_t s2 = kng_sup_derive_child_seed(42ULL, 2);
+    if (s0 == s1 || s1 == s2 || s0 == s2 || s0 == 42ULL) {
+        fprintf(stderr, "[FAIL] derive_child_seed collision\n");
+        return 1;
+    }
+
+    /* 4. [sup-metric] parsing */
+    kng_sup_metric_t met;
+    const char *mline =
+        "[sup-metric] gops=1.9632 steps=1234567890 session_steps=500000 full_dp=2 micro_dp=19 "
+        "temp=77 fan=65 power=142.3 vram_mib=4911 state=running";
+    if (!kng_sup_parse_metric_line(mline, &met) || !met.valid ||
+        fabs(met.gops - 1.9632) > 1e-6 || met.total_steps != 1234567890ULL ||
+        met.session_steps != 500000ULL || met.full_dps != 2ULL || met.micro_dps != 19ULL ||
+        met.temp_c != 77 || met.fan_pct != 65 || fabs(met.power_w - 142.3) > 1e-6 ||
+        strcmp(met.state, "running") != 0) {
+        fprintf(stderr, "[FAIL] parse_metric_line failed\n");
+        return 1;
+    }
+
+    /* 5. Sliding-window exponential restart backoff: 5s, 15s, 30s, 60s, 60s; 6th in 10m fails; >10m resets */
+    kng_sup_backoff_t bo;
+    memset(&bo, 0, sizeof(bo));
+    static const uint64_t EXPECTED_DELAYS[5] = { 5000ULL, 15000ULL, 30000ULL, 60000ULL, 60000ULL };
+    uint64_t delay = 0ULL;
+    for (int i = 0; i < 5; ++i) {
+        if (!kng_sup_backoff_record_crash(&bo, 10000ULL + (uint64_t)i * 10000ULL, &delay) ||
+            delay != EXPECTED_DELAYS[i]) {
+            fprintf(stderr, "[FAIL] backoff step %d got %" PRIu64 " (expected %" PRIu64 ")\n",
+                    i, delay, EXPECTED_DELAYS[i]);
+            return 1;
+        }
+    }
+    /* 6th crash within 10 minutes must refuse restart */
+    if (kng_sup_backoff_record_crash(&bo, 100000ULL, &delay)) {
+        fprintf(stderr, "[FAIL] backoff allowed >5 restarts within 10m window\n");
+        return 1;
+    }
+    /* After 10-minute sliding window expires, backoff must reset to 5s */
+    if (!kng_sup_backoff_record_crash(&bo, 1000000ULL, &delay) || delay != 5000ULL) {
+        fprintf(stderr, "[FAIL] backoff failed to reset after 10m window (got %" PRIu64 ")\n", delay);
+        return 1;
+    }
+
+    printf("[PASS] Test 9: Multi-GPU supervisor helpers (--devices parser, per-PCI paths, seeds, metrics, 5x/10m backoff)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "../web/public/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -1000,13 +1392,16 @@ int main(int argc, char **argv) {
     fails += test_lut_and_k13b(k13_path, false);
     fails += test_btc_vectors();
     fails += test_canonical_minx_and_curve_invariant();
+    fails += test_crc32c_slice8();
     fails += test_checkpoint();
     fails += test_safety_watchdog();
     fails += test_cuda_fe_reduce_parity();
     fails += test_ed25519_vectors();
+    fails += test_semver_compare();
+    fails += test_supervisor_helpers();
 
     if (fails == 0) {
-        printf("=== ALL 7 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 10 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

@@ -109,16 +109,54 @@ static void vulkan_amd_get_layout(
     if (out_meta_words)  *out_meta_words  = 0;
 }
 
+static bool vulkan_amd_download_state_range(
+    void *ctx,
+    uint32_t walker_offset,
+    uint32_t walker_count,
+    uint32_t *pts_words,
+    uint32_t *meta_words,
+    uint64_t *out_batch_base
+) {
+    (void)ctx; (void)walker_offset; (void)walker_count;
+    (void)pts_words; (void)meta_words; (void)out_batch_base;
+    return false;
+}
+
+static bool vulkan_amd_upload_state_range(
+    void *ctx,
+    uint32_t walker_offset,
+    uint32_t walker_count,
+    const uint32_t *pts_words,
+    const uint32_t *meta_words,
+    uint64_t batch_base
+) {
+    (void)ctx; (void)walker_offset; (void)walker_count;
+    (void)pts_words; (void)meta_words; (void)batch_base;
+    return false;
+}
+
+static bool vulkan_amd_mark_range_dead(
+    void *ctx,
+    uint32_t walker_offset,
+    uint32_t walker_count
+) {
+    (void)ctx; (void)walker_offset; (void)walker_count;
+    return false;
+}
+
 static const kng_gpu_vtable_t VULKAN_AMD_VTABLE = {
-    .engine_name    = "vulkan",
-    .list_devices   = vulkan_amd_list_devices,
-    .create         = vulkan_amd_create,
-    .destroy        = vulkan_amd_destroy,
-    .upload_state   = vulkan_amd_upload_state,
-    .download_state = vulkan_amd_download_state,
-    .spawn_step     = vulkan_amd_spawn_step,
-    .walk_slice     = vulkan_amd_walk_slice,
-    .get_layout     = vulkan_amd_get_layout
+    .engine_name          = "vulkan",
+    .list_devices         = vulkan_amd_list_devices,
+    .create               = vulkan_amd_create,
+    .destroy              = vulkan_amd_destroy,
+    .upload_state         = vulkan_amd_upload_state,
+    .download_state       = vulkan_amd_download_state,
+    .spawn_step           = vulkan_amd_spawn_step,
+    .walk_slice           = vulkan_amd_walk_slice,
+    .get_layout           = vulkan_amd_get_layout,
+    .download_state_range = vulkan_amd_download_state_range,
+    .upload_state_range   = vulkan_amd_upload_state_range,
+    .mark_range_dead      = vulkan_amd_mark_range_dead
 };
 
 const kng_gpu_vtable_t *kng_vulkan_amd_backend_vtable(void) {

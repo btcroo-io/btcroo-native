@@ -60,6 +60,7 @@ typedef enum {
 typedef struct {
     kng_safety_profile_t  profile;
     bool                  allow_battery;
+    bool                  ignore_fan_zero;
     bool                  nvml_loaded;
     bool                  nvml_warned;
     int32_t               nvml_device_idx;
@@ -107,6 +108,7 @@ bool kng_watchdog_init(
     int32_t fallback_nvml_index  /* used only if pci_bus_id is NULL/empty */
 );
 void kng_watchdog_shutdown(kng_watchdog_t *wd);
+void kng_watchdog_set_ignore_fan_zero(kng_watchdog_t *wd, bool ignore);
 
 /* Live Hardware Read-Only Polling (NVML + OS Battery Check) */
 bool kng_watchdog_read_battery(void);

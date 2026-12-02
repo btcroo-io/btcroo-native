@@ -247,10 +247,18 @@ bool kng_watchdog_init(
     if (api) {
         nvmlDevice_t dev = NULL;
         nvmlReturn_t rc = -1;
+        const char *cvd = getenv("CUDA_VISIBLE_DEVICES");
+        bool cvd_set = (cvd != NULL && cvd[0] != '\0');
         if (wd->pci_bus_id[0] && api->by_pci_fn) {
             rc = api->by_pci_fn(wd->pci_bus_id, &dev);
+            if (rc != NVML_SUCCESS && cvd_set) {
+                fprintf(stderr,
+                        "[safety] WARNING: NVML PCI lookup failed for '%s' under CUDA_VISIBLE_DEVICES; "
+                        "skipping index fallback to avoid reading wrong physical GPU.\n",
+                        wd->pci_bus_id);
+            }
         }
-        if (rc != NVML_SUCCESS && api->by_index_fn) {
+        if (rc != NVML_SUCCESS && !cvd_set && api->by_index_fn) {
             rc = api->by_index_fn((unsigned int)wd->nvml_device_idx, &dev);
         }
         if (rc == NVML_SUCCESS && dev != NULL) {
@@ -293,6 +301,10 @@ void kng_watchdog_shutdown(kng_watchdog_t *wd) {
         wd->nvml_dev = NULL;
         wd->nvml_loaded = false;
     }
+}
+
+void kng_watchdog_set_ignore_fan_zero(kng_watchdog_t *wd, bool ignore) {
+    if (wd) wd->ignore_fan_zero = ignore;
 }
 
 /* ==================== Battery Guard ==================== */
@@ -421,8 +433,8 @@ kng_watchdog_action_t kng_watchdog_step(
         return KNG_WD_RUN;
     }
 
-    /* 3. Fan-health emergency fault: 0% fan while GPU >= 65C */
-    if (tel->fan_supported && tel->fan_pct == 0 && tel->temp_c >= KNG_FAN_FAULT_MIN_TEMP_C) {
+    /* 3. Fan-health emergency fault: 0% fan while GPU >= 65C (unless ignore_fan_zero is set) */
+    if (!wd->ignore_fan_zero && tel->fan_supported && tel->fan_pct == 0 && tel->temp_c >= KNG_FAN_FAULT_MIN_TEMP_C) {
         wd->pause_until_ms       = now_ms + KNG_THERMAL_PAUSE_MS;
         wd->current_duty         = 0.0;
         wd->pi_integral          = 0.0;
@@ -447,7 +459,8 @@ kng_watchdog_action_t kng_watchdog_step(
     if (wd->emergency_pause_kind != KNG_WD_RUN) {
         bool timer_active = (now_ms < wd->pause_until_ms);
         bool too_warm     = (tel->temp_c > wd->profile.resume_temp_c);
-        bool fan_still_0  = (wd->emergency_pause_kind == KNG_WD_PAUSE_FAN_FAULT
+        bool fan_still_0  = (!wd->ignore_fan_zero
+                             && wd->emergency_pause_kind == KNG_WD_PAUSE_FAN_FAULT
                              && (!tel->fan_supported || tel->fan_pct == 0)
                              && tel->temp_c >= 60);
         if (timer_active || too_warm || fan_still_0) {

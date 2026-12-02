@@ -22,6 +22,12 @@ extern "C" {
 #define KNG_DEFAULT_POOL_URL            "https://api.btcroo.io"
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
 
+#ifndef KNG_NATIVE_CLIENT_VERSION
+#define KNG_NATIVE_CLIENT_VERSION       "0.2.0"
+#endif
+#define KNG_VERSION_CHECK_INTERVAL_SEC  3600u
+#define KNG_UPDATE_NOTICE_INTERVAL_SEC  1800u
+
 /* Pinned Pool Ed25519 Receipt Verification Key */
 #define KNG_RECEIPT_KEY_ID              "ed25519-bb29dcf63868a542"
 #define KNG_RECEIPT_PUBKEY_B64          "Ze/RBrEcyRpXn39ORpAcP1vKR3BuoJSzPO9OhC4CtCw="
@@ -98,8 +104,8 @@ extern "C" {
 #define KNG_MODE_DEAD                   3u
 #define KNG_MODE_CANON_ESC              4u
 
-/* Walker allocation & checkpoint bounds (supports up to 64M GPU walkers) */
-#define KNG_MAX_GPU_WALKERS             (1u << 26u)
+/* Walker allocation & checkpoint bounds (supports up to 256M GPU walkers) */
+#define KNG_MAX_GPU_WALKERS             (1u << 28u)
 
 /* Output ring capacity per dispatch: disjoint Full-DP [0..127] and Micro-DP [128..511] */
 #define KNG_MAX_DPS_PER_DISPATCH        512u
@@ -326,6 +332,8 @@ bool kng_btc_address_valid(const char *address);
 bool kng_btc_address_normalize(char *out, size_t out_cap, const char *address);
 
 /* Atomic Local Checkpoint API (src/checkpoint.c) */
+#define KNG_CKPT_CHUNK_WALKERS          131072u
+
 typedef struct {
     char     puzzle_id[32];
     char     epoch[64];
@@ -336,7 +344,27 @@ typedef struct {
     uint64_t total_micro_dps;
 } kng_checkpoint_meta_t;
 
+typedef bool (*kng_ckpt_chunk_cb_t)(
+    void *user,
+    uint32_t walker_offset,
+    uint32_t walker_count,
+    uint32_t *pts_buf,
+    uint32_t *meta_buf
+);
+
+typedef struct {
+    intptr_t handle;
+    char     lock_path[528];
+    bool     locked;
+} kng_file_lock_t;
+
 uint32_t kng_crc32c(uint32_t init_crc, const uint8_t *data, size_t len);
+bool kng_checkpoint_peek(
+    const char *path,
+    const char *expected_puzzle_id,
+    const char *expected_epoch,
+    kng_checkpoint_meta_t *out_meta
+);
 bool kng_checkpoint_save(
     const char *path,
     const kng_checkpoint_meta_t *meta,
@@ -355,8 +383,34 @@ bool kng_checkpoint_load(
     uint32_t **out_meta_words,
     size_t *out_meta_word_count
 );
+bool kng_checkpoint_save_streamed(
+    const char *path,
+    const kng_checkpoint_meta_t *meta,
+    kng_ckpt_chunk_cb_t read_chunk_cb,
+    void *user
+);
+bool kng_checkpoint_load_streamed(
+    const char *path,
+    const char *expected_puzzle_id,
+    const char *expected_epoch,
+    kng_checkpoint_meta_t *out_meta,
+    kng_ckpt_chunk_cb_t write_chunk_cb,
+    void *user
+);
+bool kng_file_lock_acquire(kng_file_lock_t *lock, const char *target_path);
+void kng_file_lock_release(kng_file_lock_t *lock);
 
 /* Pool Client API (src/pool_client.c) */
+typedef struct {
+    bool available;
+    bool update_available;
+    bool below_minimum;
+    char latest_version[32];
+    char min_version[32];
+    char download_url[256];
+    char release_notes[256];
+} kng_client_version_info_t;
+
 typedef struct {
     char     pool_url[256];
     char     owner[128];
@@ -371,8 +425,10 @@ typedef struct {
     bool     epoch_conflict;
     uint64_t verified_steps_total;
     uint64_t last_confirmed_dp_mask;
+    kng_client_version_info_t version_info;
 } kng_pool_client_t;
 
+int kng_semver_compare(const char *a, const char *b);
 bool kng_pool_init(
     kng_pool_client_t *client,
     const char *pool_url,
@@ -405,6 +461,7 @@ bool kng_pool_submit_checkpoint(
     size_t *out_accepted_micro_dps
 );
 bool kng_pool_check_status(kng_pool_client_t *client, bool *out_puzzle_solved);
+bool kng_pool_check_client_version(kng_pool_client_t *client);
 
 #ifdef __cplusplus
 }

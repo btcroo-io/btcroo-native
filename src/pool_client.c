@@ -1135,7 +1135,186 @@ static void persist_receipts_jsonl(const char *path, const char *resp_json) {
     (void)verify_and_persist_receipts(path, resp_json, KNG_EPOCH, NULL, NULL, 0u, false, NULL);
 }
 
-/* ==================== Public Pool API ==================== */
+/* ==================== Public Pool API & Semver Check ==================== */
+
+typedef struct {
+    uint64_t major;
+    uint64_t minor;
+    uint64_t patch;
+    bool     has_prerelease;
+    char     prerelease[64];
+} kng_semver_t;
+
+static bool parse_semver_part(const char **pp, uint64_t *out) {
+    const char *p = *pp;
+    if (!isdigit((unsigned char)*p)) return false;
+    uint64_t val = 0u;
+    while (isdigit((unsigned char)*p)) {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return false;
+        val = val * 10ULL + d;
+        p++;
+    }
+    *out = val;
+    *pp = p;
+    return true;
+}
+
+static bool parse_semver(const char *s, kng_semver_t *out) {
+    if (!s || !s[0] || !out) return false;
+    memset(out, 0, sizeof(*out));
+    const char *p = s;
+    if (*p == 'v' || *p == 'V') p++;
+    if (!parse_semver_part(&p, &out->major)) return false;
+    if (*p == '.') {
+        p++;
+        if (!parse_semver_part(&p, &out->minor)) return false;
+        if (*p == '.') {
+            p++;
+            if (!parse_semver_part(&p, &out->patch)) return false;
+        }
+    }
+    if (*p == '-') {
+        p++;
+        if (*p == '\0' || *p == '+') return false;
+        out->has_prerelease = true;
+        size_t len = 0u;
+        while (*p && *p != '+') {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '.' || c == '-')) return false;
+            if (len + 1u < sizeof(out->prerelease)) out->prerelease[len++] = *p;
+            p++;
+        }
+        out->prerelease[len] = '\0';
+    }
+    if (*p == '+') {
+        p++;
+        if (*p == '\0') return false;
+        while (*p) {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '.' || c == '-')) return false;
+            p++;
+        }
+    }
+    return *p == '\0';
+}
+
+static int compare_prerelease(const char *a, const char *b) {
+    const char *pa = a;
+    const char *pb = b;
+    while (*pa || *pb) {
+        if (!*pa) return -1;
+        if (!*pb) return 1;
+        const char *na = strchr(pa, '.');
+        const char *nb = strchr(pb, '.');
+        size_t la = na ? (size_t)(na - pa) : strlen(pa);
+        size_t lb = nb ? (size_t)(nb - pb) : strlen(pb);
+
+        bool num_a = (la > 0u);
+        for (size_t i = 0; i < la && num_a; ++i) {
+            if (!isdigit((unsigned char)pa[i])) num_a = false;
+        }
+        bool num_b = (lb > 0u);
+        for (size_t i = 0; i < lb && num_b; ++i) {
+            if (!isdigit((unsigned char)pb[i])) num_b = false;
+        }
+
+        if (num_a && num_b) {
+            /* Strip leading zeros, then compare length and digits */
+            const char *sa = pa;
+            size_t sla = la;
+            while (sla > 1u && *sa == '0') { sa++; sla--; }
+            const char *sb = pb;
+            size_t slb = lb;
+            while (slb > 1u && *sb == '0') { sb++; slb--; }
+            if (sla != slb) return (sla < slb) ? -1 : 1;
+            int cmp = memcmp(sa, sb, sla);
+            if (cmp != 0) return (cmp < 0) ? -1 : 1;
+        } else if (num_a != num_b) {
+            return num_a ? -1 : 1;
+        } else {
+            size_t min_l = (la < lb) ? la : lb;
+            int cmp = memcmp(pa, pb, min_l);
+            if (cmp != 0) return (cmp < 0) ? -1 : 1;
+            if (la != lb) return (la < lb) ? -1 : 1;
+        }
+
+        pa = na ? (na + 1) : (pa + la);
+        pb = nb ? (nb + 1) : (pb + lb);
+    }
+    return 0;
+}
+
+int kng_semver_compare(const char *a, const char *b) {
+    kng_semver_t va, vb;
+    bool ok_a = parse_semver(a, &va);
+    bool ok_b = parse_semver(b, &vb);
+    if (!ok_a && !ok_b) return 0;
+    if (!ok_a) return -1;
+    if (!ok_b) return 1;
+
+    if (va.major != vb.major) return (va.major < vb.major) ? -1 : 1;
+    if (va.minor != vb.minor) return (va.minor < vb.minor) ? -1 : 1;
+    if (va.patch != vb.patch) return (va.patch < vb.patch) ? -1 : 1;
+
+    if (va.has_prerelease != vb.has_prerelease) {
+        return va.has_prerelease ? -1 : 1;
+    }
+    if (va.has_prerelease) {
+        return compare_prerelease(va.prerelease, vb.prerelease);
+    }
+    return 0;
+}
+
+static bool parse_client_version_obj(
+    const char *obj_start,
+    const char *obj_end,
+    kng_client_version_info_t *out
+) {
+    if (!obj_start || !obj_end || obj_start >= obj_end || !out) return false;
+    kng_client_version_info_t info;
+    memset(&info, 0, sizeof(info));
+
+    if (!json_obj_extract_string(obj_start, obj_end, "latestVersion",
+                                 info.latest_version, sizeof(info.latest_version))) {
+        return false;
+    }
+    kng_semver_t parsed_latest;
+    if (!parse_semver(info.latest_version, &parsed_latest)) {
+        return false;
+    }
+
+    (void)json_obj_extract_string(obj_start, obj_end, "minVersion",
+                                  info.min_version, sizeof(info.min_version));
+    (void)json_obj_extract_string(obj_start, obj_end, "downloadUrl",
+                                  info.download_url, sizeof(info.download_url));
+
+    const char *ns = NULL, *ne = NULL;
+    if (json_obj_find_field(obj_start, obj_end, "releaseNotes", &ns, &ne) && ns < ne && *ns == '"') {
+        char notes_tmp[512];
+        if (json_parse_string(&ns, ne, notes_tmp, sizeof(notes_tmp))) {
+            size_t nlen = strlen(notes_tmp);
+            if (nlen >= sizeof(info.release_notes)) {
+                nlen = sizeof(info.release_notes) - 1u;
+            }
+            memcpy(info.release_notes, notes_tmp, nlen);
+            info.release_notes[nlen] = '\0';
+        }
+    }
+
+    info.available = true;
+    kng_semver_t parsed_cur;
+    if (parse_semver(KNG_NATIVE_CLIENT_VERSION, &parsed_cur)) {
+        info.update_available = (kng_semver_compare(KNG_NATIVE_CLIENT_VERSION, info.latest_version) < 0);
+        kng_semver_t parsed_min;
+        if (info.min_version[0] != '\0' && parse_semver(info.min_version, &parsed_min)) {
+            info.below_minimum = (kng_semver_compare(KNG_NATIVE_CLIENT_VERSION, info.min_version) < 0);
+        }
+    }
+
+    *out = info;
+    return true;
+}
 
 bool kng_pool_init_with_opts(
     kng_pool_client_t *client,
@@ -1206,6 +1385,8 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
         !buf_append_json_escaped(&req, puzzle->puzzle_id) ||
         !buf_append_str(&req, ",\"epoch\":") ||
         !buf_append_json_escaped(&req, puzzle->epoch) ||
+        !buf_append_str(&req, ",\"clientVersion\":") ||
+        !buf_append_json_escaped(&req, KNG_NATIVE_CLIENT_VERSION) ||
         !buf_append_str(&req, ",\"maxTrails\":0}")) {
         free(req.data);
         return false;
@@ -1529,6 +1710,55 @@ bool kng_pool_check_status(kng_pool_client_t *client, bool *out_puzzle_solved) {
     client->solved_on_chain = solved_on_chain || solved_merge;
     if (out_puzzle_solved) *out_puzzle_solved = client->solved_on_chain;
 
+    /* Parse optional nativeClient version object */
+    const char *vcs = NULL, *vce = NULL;
+    if (json_obj_find_field(root_start, root_end, "nativeClient", &vcs, &vce) && vcs < vce && *vcs == '{') {
+        kng_client_version_info_t info;
+        if (parse_client_version_obj(vcs, vce, &info)) {
+            client->version_info = info;
+        }
+    }
+
     free(resp.data);
     return true;
+}
+
+bool kng_pool_check_client_version(kng_pool_client_t *client) {
+    if (!client) return false;
+    if (client->dry_run) return true;
+
+    char url[320];
+    int un = snprintf(url, sizeof(url), "%s/api/client-version", client->pool_url);
+    if (un <= 0 || (size_t)un >= sizeof(url)) return false;
+
+    long status = 0;
+    kng_buf_t resp;
+    if (!http_request_opts("GET", url, NULL, client->allow_insecure_http, &status, &resp)) {
+        free(resp.data);
+        return false;
+    }
+    if (status == 404) {
+        free(resp.data);
+        return kng_pool_check_status(client, NULL);
+    }
+    if (status < 200 || status >= 300 || !resp.data) {
+        free(resp.data);
+        return false;
+    }
+
+    const char *root_start = resp.data;
+    const char *root_end   = resp.data + strlen(resp.data);
+    kng_client_version_info_t info;
+    bool parsed = parse_client_version_obj(root_start, root_end, &info);
+    if (!parsed) {
+        const char *vcs = NULL, *vce = NULL;
+        if (json_obj_find_field(root_start, root_end, "nativeClient", &vcs, &vce) && vcs < vce && *vcs == '{') {
+            parsed = parse_client_version_obj(vcs, vce, &info);
+        }
+    }
+    if (parsed) {
+        client->version_info = info;
+    }
+    free(resp.data);
+    return parsed;
 }

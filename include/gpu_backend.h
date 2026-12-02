@@ -12,7 +12,7 @@ extern "C" {
 
 /* ============================================================================
  * Modular Pluggable GPU Backend Interface
- *   - Primary:  NVIDIA CUDA (`src/cuda_backend.cu`, sm_75..sm_120)
+ *   - Primary:  NVIDIA CUDA (`src/cuda_backend.cu`, sm_61..sm_120)
  *   - Upcoming: Windows AMD RX 9070 XT Vulkan Compute / HIP (`src/vulkan_amd_stub.c`)
  * ============================================================================ */
 
@@ -108,6 +108,36 @@ typedef struct {
         uint32_t *out_num_walkers,
         size_t *out_pts_words,
         size_t *out_meta_words
+    );
+
+    /* Optional streaming chunked state transfer & grow-resume helpers:
+     *   - `pts_words` (if non-NULL): `walker_count * KNG_WALKER_PTS_WORDS_PER_WALKER` words
+     *     in 8 SoA `uint4` planes with stride `walker_count`.
+     *   - `meta_words` (if non-NULL): `walker_count * KNG_WALKER_META_WORDS` words
+     *     in 22 SoA `uint32_t` planes with stride `walker_count`. */
+    bool (*download_state_range)(
+        void *ctx,
+        uint32_t walker_offset,
+        uint32_t walker_count,
+        uint32_t *pts_words,
+        uint32_t *meta_words,
+        uint64_t *out_batch_base
+    );
+
+    bool (*upload_state_range)(
+        void *ctx,
+        uint32_t walker_offset,
+        uint32_t walker_count,
+        const uint32_t *pts_words,
+        const uint32_t *meta_words,
+        uint64_t batch_base
+    );
+
+    /* Mark walkers `[walker_offset, walker_offset + walker_count)` dead for lossless grow-resume */
+    bool (*mark_range_dead)(
+        void *ctx,
+        uint32_t walker_offset,
+        uint32_t walker_count
     );
 } kng_gpu_vtable_t;
 
