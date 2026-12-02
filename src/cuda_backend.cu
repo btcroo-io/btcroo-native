@@ -91,6 +91,7 @@ struct CudaWalkParams {
     uint32_t pref_valid;
     uint32_t pref_parity;
     uint32_t jlog_phase;
+    uint32_t persist_l2_bytes;
     uint64_t batch_base;
     uint64_t max_trail_ticks;
 };
@@ -132,12 +133,18 @@ __device__ __forceinline__ Fe256 fe_one_dev() {
 }
 
 __device__ __forceinline__ bool fe_is_zero_dev(const Fe256 &a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (__builtin_expect(a.d[0] != 0u, 1)) return false;
+#endif
     return (a.d[0] | a.d[1] | a.d[2] | a.d[3] |
             a.d[4] | a.d[5] | a.d[6] | a.d[7]) == 0u;
 }
 
-/* Fast canonical normalization: skips 17-op carry chain on 1 - 2^-192 of calls! */
+/* Fast canonical normalization: skips 17-op carry chain on 1 - 2^-192 (or 1 - 2^-32 1-inst gate) of calls! */
 __device__ __forceinline__ void fe_norm_inplace(Fe256 &a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (__builtin_expect(a.d[7] != 0xFFFFFFFFu, 1)) return;
+#endif
     if ((a.d[2] & a.d[3] & a.d[4] & a.d[5] & a.d[6] & a.d[7]) != 0xFFFFFFFFu) return;
     uint32_t u0, u1, u2, u3, u4, u5, u6, u7, c;
     asm volatile(
@@ -220,7 +227,51 @@ __device__ __forceinline__ Fe256 fe_add_dev(const Fe256 &a, const Fe256 &b) {
 /* Lazy branchless subtraction: exact for any a in [0, 2^256-1] and canonical b in [0, p-1].
  * When both a, b in [0, p-1], output is already strictly in [0, p-1]! */
 __device__ __forceinline__ Fe256 fe_sub_opt(const Fe256 &a, const Fe256 &b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Cold-borrow exact subtraction: when a < b (br=-1), adding p = subtracting K = 2^32 + 977;
+     * borrow out of limb 1 occurs with probability <= 2^-33 -> skip 6 subc on 99.99999999% of calls! */
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7, b2;
+    asm(
+        "{\n\t"
+        ".reg .u32 _t0,_t1,_t2,_t3,_t4,_t5,_t6,_t7,_br,_k0,_k1;\n\t"
+        "sub.cc.u32  _t0, %9,  %17;\n\t"
+        "subc.cc.u32 _t1, %10, %18;\n\t"
+        "subc.cc.u32 _t2, %11, %19;\n\t"
+        "subc.cc.u32 _t3, %12, %20;\n\t"
+        "subc.cc.u32 _t4, %13, %21;\n\t"
+        "subc.cc.u32 _t5, %14, %22;\n\t"
+        "subc.cc.u32 _t6, %15, %23;\n\t"
+        "subc.cc.u32 _t7, %16, %24;\n\t"
+        "subc.u32    _br, 0,   0;\n\t"
+        "and.b32     _k0, _br, 977;\n\t"
+        "and.b32     _k1, _br, 1;\n\t"
+        "sub.cc.u32  %0,  _t0, _k0;\n\t"
+        "subc.cc.u32 %1,  _t1, _k1;\n\t"
+        "subc.u32    %8,  0,   0;\n\t"
+        "mov.u32 %2, _t2; mov.u32 %3, _t3; mov.u32 %4, _t4;\n\t"
+        "mov.u32 %5, _t5; mov.u32 %6, _t6; mov.u32 %7, _t7;\n\t"
+        "}\n\t"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3),
+          "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7), "=r"(b2)
+        : "r"(a.d[0]), "r"(a.d[1]), "r"(a.d[2]), "r"(a.d[3]),
+          "r"(a.d[4]), "r"(a.d[5]), "r"(a.d[6]), "r"(a.d[7]),
+          "r"(b.d[0]), "r"(b.d[1]), "r"(b.d[2]), "r"(b.d[3]),
+          "r"(b.d[4]), "r"(b.d[5]), "r"(b.d[6]), "r"(b.d[7])
+    );
+    if (__builtin_expect(b2 != 0u, 0)) {
+        asm(
+            "sub.cc.u32  %0, %0, 1;\n\t"
+            "subc.cc.u32 %1, %1, 0;\n\t"
+            "subc.cc.u32 %2, %2, 0;\n\t"
+            "subc.cc.u32 %3, %3, 0;\n\t"
+            "subc.cc.u32 %4, %4, 0;\n\t"
+            "subc.u32    %5, %5, 0;\n\t"
+            : "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7)
+        );
+    }
+    Fe256 r = {{ t0, t1, t2, t3, t4, t5, t6, t7 }};
+    return r;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
     asm(
         "{\n\t"
@@ -309,6 +360,70 @@ __device__ __forceinline__ Fe256 fe_sub_dev(const Fe256 &a, const Fe256 &b) {
  *   S = b + c = s + cs*2^256 in [0, 2p-2]; a - S = t - q*2^256 with q in {0, 1, 2};
  *   (t - q*2^256) + q*p = t - q*(2^32 + 977), plus rare +p if t < K when q == 1 (< 2^-224). */
 __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, const Fe256 &c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7, b2;
+    asm(
+        "{\n\t"
+        ".reg .u32 _s0,_s1,_s2,_s3,_s4,_s5,_s6,_s7,_t0,_t1,_t2,_t3,_t4,_t5,_t6,_t7,_cs,_br,_q,_k0;\n\t"
+        "add.cc.u32  _s0, %17, %25;\n\t"
+        "addc.cc.u32 _s1, %18, %26;\n\t"
+        "addc.cc.u32 _s2, %19, %27;\n\t"
+        "addc.cc.u32 _s3, %20, %28;\n\t"
+        "addc.cc.u32 _s4, %21, %29;\n\t"
+        "addc.cc.u32 _s5, %22, %30;\n\t"
+        "addc.cc.u32 _s6, %23, %31;\n\t"
+        "addc.cc.u32 _s7, %24, %32;\n\t"
+        "addc.u32    _cs, 0,   0;\n\t"
+        "sub.cc.u32  _t0, %9,  _s0;\n\t"
+        "subc.cc.u32 _t1, %10, _s1;\n\t"
+        "subc.cc.u32 _t2, %11, _s2;\n\t"
+        "subc.cc.u32 _t3, %12, _s3;\n\t"
+        "subc.cc.u32 _t4, %13, _s4;\n\t"
+        "subc.cc.u32 _t5, %14, _s5;\n\t"
+        "subc.cc.u32 _t6, %15, _s6;\n\t"
+        "subc.cc.u32 _t7, %16, _s7;\n\t"
+        "subc.u32    _br, 0,   _cs;\n\t"
+        "neg.s32     _q,  _br;\n\t"
+        "mul.lo.u32  _k0, _q,  977;\n\t"
+        "sub.cc.u32  %0,  _t0, _k0;\n\t"
+        "subc.cc.u32 %1,  _t1, _q;\n\t"
+        "subc.u32    %8,  0,   0;\n\t"
+        "mov.u32 %2, _t2; mov.u32 %3, _t3; mov.u32 %4, _t4;\n\t"
+        "mov.u32 %5, _t5; mov.u32 %6, _t6; mov.u32 %7, _t7;\n\t"
+        "}\n\t"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3),
+          "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7), "=r"(b2)
+        : "r"(a.d[0]), "r"(a.d[1]), "r"(a.d[2]), "r"(a.d[3]),
+          "r"(a.d[4]), "r"(a.d[5]), "r"(a.d[6]), "r"(a.d[7]),
+          "r"(b.d[0]), "r"(b.d[1]), "r"(b.d[2]), "r"(b.d[3]),
+          "r"(b.d[4]), "r"(b.d[5]), "r"(b.d[6]), "r"(b.d[7]),
+          "r"(c.d[0]), "r"(c.d[1]), "r"(c.d[2]), "r"(c.d[3]),
+          "r"(c.d[4]), "r"(c.d[5]), "r"(c.d[6]), "r"(c.d[7])
+    );
+    if (__builtin_expect(b2 != 0u, 0)) {
+        uint32_t br_top;
+        asm(
+            "sub.cc.u32  %0, %0, 1;\n\t"
+            "subc.cc.u32 %1, %1, 0;\n\t"
+            "subc.cc.u32 %2, %2, 0;\n\t"
+            "subc.cc.u32 %3, %3, 0;\n\t"
+            "subc.cc.u32 %4, %4, 0;\n\t"
+            "subc.cc.u32 %5, %5, 0;\n\t"
+            "subc.u32    %6, 0,  0;\n\t"
+            : "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7), "=r"(br_top)
+        );
+        if (__builtin_expect(br_top != 0u, 0)) {
+            asm(
+                "sub.cc.u32 %0, %0, 977;\n\t"
+                "subc.u32   %1, %1, 1;\n\t"
+                : "+r"(t0), "+r"(t1)
+            );
+        }
+    }
+    Fe256 r = {{ t0, t1, t2, t3, t4, t5, t6, t7 }};
+    fe_norm_inplace(r);
+    return r;
+#else
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
     asm(
         "{\n\t"
@@ -360,6 +475,7 @@ __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, co
     Fe256 r = {{ t0, t1, t2, t3, t4, t5, t6, t7 }};
     fe_norm_inplace(r);
     return r;
+#endif
 }
 
 /* Fast negation for already-normalized nonzero field element (e.g., odd ry) */
@@ -382,7 +498,37 @@ __device__ __forceinline__ void fe_neg_norm_nz(Fe256 &a) {
 
 /* Branchless conditional negation for already-normalized nonzero Fe256 (ZERO 50/50 warp divergence!) */
 __device__ __forceinline__ void fe_neg_cond_norm_nz(Fe256 &a, uint32_t do_neg) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t b2;
+    asm(
+        "{\n\t"
+        ".reg .u32 _m, _k0, _x0, _x1;\n\t"
+        "neg.s32     _m,  %9;\n\t"
+        "and.b32     _k0, _m, 976;\n\t"
+        "xor.b32     _x0, %0, _m;\n\txor.b32 _x1, %1, _m;\n\t"
+        "xor.b32     %2,  %2, _m;\n\txor.b32 %3,  %3, _m;\n\t"
+        "xor.b32     %4,  %4, _m;\n\txor.b32 %5,  %5, _m;\n\t"
+        "xor.b32     %6,  %6, _m;\n\txor.b32 %7,  %7, _m;\n\t"
+        "sub.cc.u32  %0, _x0, _k0;\n\t"
+        "subc.cc.u32 %1, _x1, %9;\n\t"
+        "subc.u32    %8, 0,   0;\n\t"
+        "}\n\t"
+        : "+r"(a.d[0]), "+r"(a.d[1]), "+r"(a.d[2]), "+r"(a.d[3]),
+          "+r"(a.d[4]), "+r"(a.d[5]), "+r"(a.d[6]), "+r"(a.d[7]), "=r"(b2)
+        : "r"(do_neg)
+    );
+    if (__builtin_expect(b2 != 0u, 0)) {
+        asm(
+            "sub.cc.u32  %0, %0, 1;\n\t"
+            "subc.cc.u32 %1, %1, 0;\n\t"
+            "subc.cc.u32 %2, %2, 0;\n\t"
+            "subc.cc.u32 %3, %3, 0;\n\t"
+            "subc.cc.u32 %4, %4, 0;\n\t"
+            "subc.u32    %5, %5, 0;\n\t"
+            : "+r"(a.d[2]), "+r"(a.d[3]), "+r"(a.d[4]), "+r"(a.d[5]), "+r"(a.d[6]), "+r"(a.d[7])
+        );
+    }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm(
         "{\n\t"
         ".reg .u32 _m, _k0, _x0,_x1,_x2,_x3,_x4,_x5,_x6,_x7;\n\t"
@@ -458,6 +604,63 @@ __device__ __forceinline__ Fe256 fe_reduce_512_tpl(
      * Aligns 977*(t8,t10,t12,t14) directly onto {t0..t7} and 977*(t9,t11,t13,t15) directly onto 2^32*{t8..t15},
      * eliminating all 14 64-bit pre-add instructions and all half-rate mul.hi.u32 ops! */
     uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t c3;
+    asm(
+        "{\n\t"
+        ".reg .u64 _e0,_e1,_e2,_e3, _o0,_o1,_o2,_o3, _p, _f;\n\t"
+        ".reg .u32 _ce,_co,_c1,_c2,_w0,_w1,_w2;\n\t"
+        ".reg .u32 _eh0,_el1,_eh1,_el2,_eh2,_el3,_eh3;\n\t"
+        ".reg .u32 _ol0,_oh0,_ol1,_oh1,_ol2,_oh2,_ol3,_oh3;\n\t"
+        "mov.b64 _e0, {%9, %10};  mov.b64 _e1, {%11,%12}; mov.b64 _e2, {%13,%14}; mov.b64 _e3, {%15,%16};\n\t"
+        "mov.b64 _o0, {%17,%18};  mov.b64 _o1, {%19,%20}; mov.b64 _o2, {%21,%22}; mov.b64 _o3, {%23,%24};\n\t"
+        "mul.wide.u32 _p, %17, 977;\n\tadd.cc.u64  _e0, _e0, _p;\n\t"
+        "mul.wide.u32 _p, %19, 977;\n\taddc.cc.u64 _e1, _e1, _p;\n\t"
+        "mul.wide.u32 _p, %21, 977;\n\taddc.cc.u64 _e2, _e2, _p;\n\t"
+        "mul.wide.u32 _p, %23, 977;\n\taddc.cc.u64 _e3, _e3, _p;\n\t"
+        "addc.u32 _ce, 0, 0;\n\t"
+        "mul.wide.u32 _p, %18, 977;\n\tadd.cc.u64  _o0, _o0, _p;\n\t"
+        "mul.wide.u32 _p, %20, 977;\n\taddc.cc.u64 _o1, _o1, _p;\n\t"
+        "mul.wide.u32 _p, %22, 977;\n\taddc.cc.u64 _o2, _o2, _p;\n\t"
+        "mul.wide.u32 _p, %24, 977;\n\taddc.cc.u64 _o3, _o3, _p;\n\t"
+        "addc.u32 _co, 0, 0;\n\t"
+        "mov.b64 {%0,_eh0},_e0;   mov.b64 {_el1,_eh1},_e1; mov.b64 {_el2,_eh2},_e2; mov.b64 {_el3,_eh3},_e3;\n\t"
+        "mov.b64 {_ol0,_oh0},_o0; mov.b64 {_ol1,_oh1},_o1; mov.b64 {_ol2,_oh2},_o2; mov.b64 {_ol3,_oh3},_o3;\n\t"
+        "add.cc.u32  %1,  _eh0, _ol0;\n\taddc.cc.u32 %2, _el1, _oh0;\n\t"
+        "addc.cc.u32 %3,  _eh1, _ol1;\n\taddc.cc.u32 %4, _el2, _oh1;\n\t"
+        "addc.cc.u32 %5,  _eh2, _ol2;\n\taddc.cc.u32 %6, _el3, _oh2;\n\t"
+        "addc.cc.u32 %7,  _eh3, _ol3;\n\taddc.cc.u32 _c1, _ce, _oh3;\n\t"
+        "addc.u32    _c2, _co,  0;\n\t"
+        "mul.wide.u32 _f, _c1, 977;\n\tmov.b64 {_w0,_w1}, _f;\n\t"
+        "mad.lo.u32  _w1, _c2, 977, _w1;\n\t"
+        "add.cc.u32  _w1, _w1, _c1;\n\taddc.u32 _w2, _c2, 0;\n\t"
+        /* Exact cold-carry out of limb 2 (prob <= 3*2^-32): skips 5 addc.cc on r3..r7 on 99.9999999% of muls! */
+        "add.cc.u32  %0, %0, _w0;\n\taddc.cc.u32 %1, %1, _w1;\n\taddc.cc.u32 %2, %2, _w2;\n\t"
+        "addc.u32    %8, 0,  0;\n\t"
+        "}\n\t"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3), "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7),
+          "=r"(c3)
+        : "r"(t0), "r"(t1), "r"(t2), "r"(t3), "r"(t4), "r"(t5), "r"(t6), "r"(t7),
+          "r"(t8), "r"(t9), "r"(t10), "r"(t11), "r"(t12), "r"(t13), "r"(t14), "r"(t15)
+    );
+    if (__builtin_expect(c3 != 0u, 0)) {
+        uint32_t cf;
+        asm("add.cc.u32  %0, %0, 1;\n\t"
+            "addc.cc.u32 %1, %1, 0;\n\t"
+            "addc.cc.u32 %2, %2, 0;\n\t"
+            "addc.cc.u32 %3, %3, 0;\n\t"
+            "addc.cc.u32 %4, %4, 0;\n\t"
+            "addc.u32    %5, 0,  0;\n\t"
+            : "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7), "=r"(cf));
+        if (__builtin_expect(cf != 0u, 0)) {
+            /* Exact over all 2^512 inputs: cf==1 => R' < K^2 < 2^65 => r3..r7==0 & R'+K < 2^66 < 2^96 (0 carry out of r2!) */
+            asm("add.cc.u32  %0, %0, 977;\n\t"
+                "addc.cc.u32 %1, %1, 1;\n\t"
+                "addc.u32    %2, %2, 0;\n\t"
+                : "+r"(r0), "+r"(r1), "+r"(r2));
+        }
+    }
+#else
     asm(
         "{\n\t"
         ".reg .u64 _e0,_e1,_e2,_e3, _o0,_o1,_o2,_o3, _p, _f;\n\t"
@@ -498,6 +701,7 @@ __device__ __forceinline__ Fe256 fe_reduce_512_tpl(
         : "r"(t0), "r"(t1), "r"(t2), "r"(t3), "r"(t4), "r"(t5), "r"(t6), "r"(t7),
           "r"(t8), "r"(t9), "r"(t10), "r"(t11), "r"(t12), "r"(t13), "r"(t14), "r"(t15)
     );
+#endif
     Fe256 r = {{ r0, r1, r2, r3, r4, r5, r6, r7 }};
     if (DO_NORM) fe_norm_inplace(r);
     return r;
@@ -1175,6 +1379,8 @@ __device__ __forceinline__ Fe256 fe_mul_walk(const Fe256 &a, const Fe256 &b) {
 __device__ __forceinline__ Fe256 fe_mul_walk_inl(const Fe256 &a, const Fe256 &b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     return fe_mul_sm61_core(a, b);
+#elif defined(__CUDA_ARCH__)
+    return fe_mul_eo_sm75(a, b);
 #else
     return fe_mul_tpl<0>(a, b);
 #endif
@@ -1508,7 +1714,58 @@ __device__ __forceinline__ void safegcd_divsteps30_dev(
     int32_t &delta, uint32_t f0, uint32_t g0,
     int32_t &u, int32_t &v, int32_t &q, int32_t &r
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Blackwell sm_120 dual-predicate PTX divsteps30:
+     * setp.gt.and.s32 emits 1 ISETP setting both _pswap=(delta>0 && g_odd) and _padd=(delta<=0 && g_odd),
+     * cutting divsteps30 from ~28.6 insts/step (nvcc mask/neg/SEL blowup) to 20 insts/step (-30%!). */
+#define KNG_DIVSTEP_SM120 \
+    "and.b32 _t, _g, 1;\n\t" \
+    "setp.ne.u32 _podd, _t, 0;\n\t" \
+    "setp.gt.and.s32 _pswap|_padd, _d, 0, _podd;\n\t" \
+    "@_pswap neg.s32 _d, _d;\n\t" \
+    "add.s32 _d, _d, 1;\n\t" \
+    "@_pswap mov.u32 _t, _f;\n\t" \
+    "@_pswap mov.u32 _f, _g;\n\t" \
+    "@_pswap sub.u32 _g, _g, _t;\n\t" \
+    "@_padd  add.u32 _g, _g, _f;\n\t" \
+    "shr.u32 _g, _g, 1;\n\t" \
+    "@_pswap mov.u32 _t, _u;\n\t" \
+    "@_pswap mov.u32 _u, _q;\n\t" \
+    "@_pswap sub.u32 _q, _q, _t;\n\t" \
+    "@_padd  add.u32 _q, _q, _u;\n\t" \
+    "add.u32 _u, _u, _u;\n\t" \
+    "@_pswap mov.u32 _t, _v;\n\t" \
+    "@_pswap mov.u32 _v, _r;\n\t" \
+    "@_pswap sub.u32 _r, _r, _t;\n\t" \
+    "@_padd  add.u32 _r, _r, _v;\n\t" \
+    "add.u32 _v, _v, _v;\n\t"
+#define KNG_DIVSTEP5_SM120 \
+    KNG_DIVSTEP_SM120 KNG_DIVSTEP_SM120 KNG_DIVSTEP_SM120 KNG_DIVSTEP_SM120 KNG_DIVSTEP_SM120
+
+    int32_t d_val = delta;
+    uint32_t uu, vv, qq, rr;
+    asm(
+        "{\n\t"
+        ".reg .s32 _d;\n\t"
+        ".reg .u32 _f, _g, _u, _v, _q, _r, _t;\n\t"
+        ".reg .pred _podd, _pswap, _padd;\n\t"
+        "mov.s32 _d, %0;\n\t"
+        "mov.u32 _f, %5;\n\t"
+        "mov.u32 _g, %6;\n\t"
+        "mov.u32 _u, 1; mov.u32 _v, 0; mov.u32 _q, 0; mov.u32 _r, 1;\n\t"
+        KNG_DIVSTEP5_SM120 KNG_DIVSTEP5_SM120 KNG_DIVSTEP5_SM120
+        KNG_DIVSTEP5_SM120 KNG_DIVSTEP5_SM120 KNG_DIVSTEP5_SM120
+        "mov.s32 %0, _d;\n\t"
+        "mov.u32 %1, _u; mov.u32 %2, _v; mov.u32 %3, _q; mov.u32 %4, _r;\n\t"
+        "}\n\t"
+        : "+r"(d_val), "=r"(uu), "=r"(vv), "=r"(qq), "=r"(rr)
+        : "r"(f0), "r"(g0)
+    );
+#undef KNG_DIVSTEP5_SM120
+#undef KNG_DIVSTEP_SM120
+    delta = d_val;
+    u = (int32_t)uu; v = (int32_t)vv; q = (int32_t)qq; r = (int32_t)rr;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint32_t uu = 1u, vv = 0u, qq = 0u, rr = 1u;
     #pragma unroll
     for (int s = 0; s < 30; ++s) {
@@ -1664,17 +1921,16 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
         acc2 >>= 30;
         acc2 += (int64_t)t[1] - (int64_t)m * 4;
         x[0] = (int32_t)(acc2 & 0x3FFFFFFF);
-        acc2 >>= 30;
+        int32_t c2 = (int32_t)(acc2 >> 30);
         #pragma unroll
         for (int i = 2; i < 8; ++i) {
-            acc2 += t[i];
-            x[i - 1] = (int32_t)(acc2 & 0x3FFFFFFF);
-            acc2 >>= 30;
+            int32_t s = t[i] + c2;
+            x[i - 1] = s & 0x3FFFFFFF;
+            c2 = s >> 30;
         }
-        acc2 += (int64_t)t[8] + ((int64_t)m << 16);
-        x[7] = (int32_t)(acc2 & 0x3FFFFFFF);
-        acc2 >>= 30;
-        x[8] = (int32_t)(acc2 + t[9]);
+        int64_t acc8 = (int64_t)t[8] + (int64_t)c2 + ((int64_t)m << 16);
+        x[7] = (int32_t)(acc8 & 0x3FFFFFFF);
+        x[8] = (int32_t)((acc8 >> 30) + t[9]);
     }
 
     int32_t f8 = __shfl_sync(0xFFFFFFFFu, x[8], 0);
@@ -1716,6 +1972,144 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
     return out;
 }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+/* Blackwell sm_120 8-way warp-parallel 4-lane SafeGCD30:
+ * All 32 warp lanes execute 8 independent 4-lane inversions simultaneously (lane_grp = lane>>2, gl = lane&3).
+ * Caller passes root on gl==0 and reads inverse on gl==2 (saves 8 broadcast SHFLs and fills 100% of warp lanes). */
+__device__ __noinline__ Fe256 fe_inv_sg30_4L_8way(Fe256 a_in, uint32_t lane) {
+    const int32_t P30[9] = {
+        0x3FFFFC2F, 0x3FFFFFFB, 0x3FFFFFFF, 0x3FFFFFFF,
+        0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF, 0xFFFF
+    };
+    const uint32_t base = lane & ~3u;
+    const uint32_t gl   = lane & 3u;
+    Fe256 a = a_in;
+    int z_flag = 0;
+    if (gl == 0u) {
+        fe_norm_inplace(a);
+        z_flag = (int)fe_is_zero_dev(a);
+        if (z_flag) a = fe_one_dev();
+    }
+    int is_z = __shfl_sync(0xFFFFFFFFu, z_flag, (int)base);
+
+    uint32_t ad[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        ad[i] = __shfl_sync(0xFFFFFFFFu, (gl == 0u) ? a.d[i] : 0u, (int)base);
+    }
+
+    int32_t x[9];
+    if (gl == 0u) {
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) x[i] = P30[i];
+    } else if (gl == 1u) {
+        x[0] = (int32_t)(ad[0] & 0x3FFFFFFFu);
+        x[1] = (int32_t)(((ad[0] >> 30) | (ad[1] << 2)) & 0x3FFFFFFFu);
+        x[2] = (int32_t)(((ad[1] >> 28) | (ad[2] << 4)) & 0x3FFFFFFFu);
+        x[3] = (int32_t)(((ad[2] >> 26) | (ad[3] << 6)) & 0x3FFFFFFFu);
+        x[4] = (int32_t)(((ad[3] >> 24) | (ad[4] << 8)) & 0x3FFFFFFFu);
+        x[5] = (int32_t)(((ad[4] >> 22) | (ad[5] << 10)) & 0x3FFFFFFFu);
+        x[6] = (int32_t)(((ad[5] >> 20) | (ad[6] << 12)) & 0x3FFFFFFFu);
+        x[7] = (int32_t)(((ad[6] >> 18) | (ad[7] << 14)) & 0x3FFFFFFFu);
+        x[8] = (int32_t)(ad[7] >> 16);
+    } else if (gl == 2u) {
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) x[i] = 0;
+    } else {
+        x[0] = 1;
+        #pragma unroll
+        for (int i = 1; i < 9; ++i) x[i] = 0;
+    }
+
+    int32_t delta = 1;
+    const int is_de = (gl >= 2u) ? 1 : 0;
+    #pragma unroll 1
+    for (int batch = 0; batch < 25; ++batch) {
+        if (batch >= 18) {
+            int g_zero = (gl == 1u)
+                ? ((x[0] | x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7] | x[8]) == 0)
+                : 1;
+            if (__all_sync(0xFFFFFFFFu, g_zero)) break;
+        }
+        uint32_t f0 = (uint32_t)__shfl_sync(0xFFFFFFFFu, x[0], (int)base);
+        uint32_t g0 = (uint32_t)__shfl_sync(0xFFFFFFFFu, x[0], (int)(base | 1u));
+        int32_t u = 0, v = 0, q = 0, r = 0;
+        safegcd_divsteps30_dev(delta, f0, g0, u, v, q, r);
+
+        int32_t c0 = (gl & 1u) ? q : u;
+        int32_t c1 = (gl & 1u) ? r : v;
+        int32_t ca = (gl & 1u) ? c1 : c0;
+        int32_t cb = (gl & 1u) ? c0 : c1;
+
+        int32_t peer[9];
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) peer[i] = __shfl_xor_sync(0xFFFFFFFFu, x[i], 1);
+
+        int32_t t[10];
+        int64_t acc = 0;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            acc += (int64_t)ca * x[i] + (int64_t)cb * peer[i];
+            t[i] = (int32_t)(acc & 0x3FFFFFFF);
+            acc >>= 30;
+        }
+        t[9] = (int32_t)acc;
+
+        uint32_t m_pos = ((uint32_t)t[0] * KNG_P_INV30) & 0x3FFFFFFFu;
+        int32_t m = is_de ? ((t[9] >= 0 && m_pos != 0u) ? ((int32_t)m_pos - (1 << 30)) : (int32_t)m_pos) : 0;
+
+        int64_t acc2 = (int64_t)t[0] - (int64_t)m * 977;
+        acc2 >>= 30;
+        acc2 += (int64_t)t[1] - (int64_t)m * 4;
+        x[0] = (int32_t)(acc2 & 0x3FFFFFFF);
+        int32_t c2 = (int32_t)(acc2 >> 30);
+        #pragma unroll
+        for (int i = 2; i < 8; ++i) {
+            int32_t s = t[i] + c2;
+            x[i - 1] = s & 0x3FFFFFFF;
+            c2 = s >> 30;
+        }
+        int64_t acc8 = (int64_t)t[8] + (int64_t)c2 + ((int64_t)m << 16);
+        x[7] = (int32_t)(acc8 & 0x3FFFFFFF);
+        x[8] = (int32_t)((acc8 >> 30) + t[9]);
+    }
+
+    int32_t f8 = __shfl_sync(0xFFFFFFFFu, x[8], (int)base);
+    Fe256 out = fe_zero_dev();
+    if (gl == 2u && !is_z) {
+        if (f8 < 0) {
+            int64_t acc = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc -= x[i];
+                x[i] = (int32_t)(acc & 0x3FFFFFFF);
+                acc >>= 30;
+            }
+            x[8] = (int32_t)(acc - x[8]);
+        }
+        if (x[8] < 0) {
+            int64_t acc = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc += (int64_t)x[i] + P30[i];
+                x[i] = (int32_t)(acc & 0x3FFFFFFF);
+                acc >>= 30;
+            }
+            x[8] = (int32_t)(acc + x[8] + P30[8]);
+        }
+        out.d[0] = (uint32_t)x[0] | ((uint32_t)x[1] << 30);
+        out.d[1] = ((uint32_t)x[1] >> 2)  | ((uint32_t)x[2] << 28);
+        out.d[2] = ((uint32_t)x[2] >> 4)  | ((uint32_t)x[3] << 26);
+        out.d[3] = ((uint32_t)x[3] >> 6)  | ((uint32_t)x[4] << 24);
+        out.d[4] = ((uint32_t)x[4] >> 8)  | ((uint32_t)x[5] << 22);
+        out.d[5] = ((uint32_t)x[5] >> 10) | ((uint32_t)x[6] << 20);
+        out.d[6] = ((uint32_t)x[6] >> 12) | ((uint32_t)x[7] << 18);
+        out.d[7] = ((uint32_t)x[7] >> 14) | ((uint32_t)x[8] << 16);
+    }
+    return out;
+}
+#endif
+
 /* ==================== Warp Butterfly + 1-Root Block Batch Inversion ==================== */
 
 __device__ __forceinline__ Fe256 fe_shfl_xor(const Fe256 &v, int mask) {
@@ -1723,6 +2117,15 @@ __device__ __forceinline__ Fe256 fe_shfl_xor(const Fe256 &v, int mask) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         r.d[i] = __shfl_xor_sync(0xFFFFFFFFu, v.d[i], mask);
+    }
+    return r;
+}
+
+__device__ __forceinline__ Fe256 fe_shfl_idx(const Fe256 &v, int src_lane) {
+    Fe256 r;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        r.d[i] = __shfl_sync(0xFFFFFFFFu, v.d[i], src_lane);
     }
     return r;
 }
@@ -1783,16 +2186,56 @@ __device__ __forceinline__ Fe256 block_batch_inv(
 template <uint32_t BLOCK_THREADS>
 __device__ __forceinline__ Fe256 block_batch_inv_m2(
     const Fe256 &pair_val,
-    Fe256 s_warp_roots[BLOCK_THREADS / 32u]
+    Fe256 *s_warp_roots
 ) {
     static_assert(BLOCK_THREADS >= 64u && (BLOCK_THREADS % 32u) == 0u && BLOCK_THREADS <= 1024u,
                   "BLOCK_THREADS must be a warp multiple in [64..1024]");
     constexpr uint32_t NUM_WARPS  = BLOCK_THREADS / 32u;
-    constexpr uint32_t GROUP_SIZE = (NUM_WARPS <= 4u) ? 1u : ((NUM_WARPS <= 8u) ? 2u : 4u);
-    constexpr uint32_t NUM_GROUPS = (NUM_WARPS + GROUP_SIZE - 1u) / GROUP_SIZE;
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t warp_id = tid >> 5u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Blackwell sm_120 2-lane cooperative half-warp butterfly + 8-way parallel SafeGCD30:
+     * Even lanes accumulate exclusive products while odd lanes accumulate subtree products ->
+     * 4 fe_mul_walk total (vs 12!) + 0 inter-warp muls + 100% 32/32 lane util in warps 0..3! */
+    constexpr uint32_t NUM_HALF_WARPS = 2u * NUM_WARPS;
+    constexpr uint32_t INV_WARPS      = (NUM_HALF_WARPS + 7u) / 8u;
+    const bool odd = ((lane & 1u) != 0u);
+
+    Fe256 p2    = fe_shfl_xor(pair_val, 2);
+    Fe256 prod2 = fe_mul_walk(pair_val, p2);
+    Fe256 work;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) work.d[i] = odd ? prod2.d[i] : p2.d[i];
+
+    Fe256 peer4 = fe_shfl_idx(work, (int)((lane ^ 4u) | 1u));
+    work        = fe_mul_walk(work, peer4);
+
+    Fe256 peer8 = fe_shfl_idx(work, (int)((lane ^ 8u) | 1u));
+    work        = fe_mul_walk(work, peer8);
+
+    if (lane == 1u) {
+        s_warp_roots[2u * warp_id] = work;
+    } else if (lane == 17u) {
+        s_warp_roots[2u * warp_id + 1u] = work;
+    }
+    __syncthreads();
+
+    if (warp_id < INV_WARPS) {
+        const uint32_t gl       = lane & 3u;
+        const uint32_t root_idx = warp_id * 8u + (lane >> 2u);
+        Fe256 rval = (gl == 0u && root_idx < NUM_HALF_WARPS) ? s_warp_roots[root_idx] : fe_one_dev();
+        Fe256 rinv = fe_inv_sg30_4L_8way(rval, lane);
+        if (gl == 2u && root_idx < NUM_HALF_WARPS) {
+            s_warp_roots[root_idx] = rinv;
+        }
+    }
+    __syncthreads();
+
+    return fe_mul_walk(s_warp_roots[2u * warp_id + (lane >> 4u)], work);
+#else
+    constexpr uint32_t GROUP_SIZE = (NUM_WARPS <= 4u) ? 1u : ((NUM_WARPS <= 8u) ? 2u : 4u);
+    constexpr uint32_t NUM_GROUPS = (NUM_WARPS + GROUP_SIZE - 1u) / GROUP_SIZE;
 
     Fe256 cur       = pair_val;
     Fe256 excl_warp = fe_shfl_xor(cur, 2);
@@ -1840,22 +2283,66 @@ __device__ __forceinline__ Fe256 block_batch_inv_m2(
     __syncthreads();
 
     return fe_mul_walk(s_warp_roots[warp_id], excl_warp);
+#endif
 }
 
 /* 5-stage butterfly for m=1 walk using fe_mul_walk (__noinline__ fe_mul_sm61_ni on Pascal -> 0 B spills!) */
 template <uint32_t BLOCK_THREADS>
 __device__ __forceinline__ Fe256 block_batch_inv_walk(
     const Fe256 &val,
-    Fe256 s_warp_roots[BLOCK_THREADS / 32u]
+    Fe256 *s_warp_roots
 ) {
     static_assert(BLOCK_THREADS >= 64u && (BLOCK_THREADS % 32u) == 0u && BLOCK_THREADS <= 1024u,
                   "BLOCK_THREADS must be a warp multiple in [64..1024]");
     constexpr uint32_t NUM_WARPS = BLOCK_THREADS / 32u;
-    constexpr uint32_t ROOT_SPAN = kng_next_pow2_u32(NUM_WARPS);
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t warp_id = tid >> 5u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Blackwell sm_120 6-mul 2-lane cooperative half-warp butterfly + 4-warp 8-way SafeGCD30:
+     * Cuts 2 full fe_muls/batch vs 8-mul naive half-warp butterfly with 0 divergent root mul! */
+    constexpr uint32_t NUM_HALF_WARPS = 2u * NUM_WARPS;
+    constexpr uint32_t INV_WARPS      = (NUM_HALF_WARPS + 7u) / 8u;
+    const bool odd = ((lane & 1u) != 0u);
 
+    Fe256 p1       = fe_shfl_xor(val, 1);
+    Fe256 pair_val = fe_mul_walk(val, p1);
+
+    Fe256 p2    = fe_shfl_xor(pair_val, 2);
+    Fe256 prod2 = fe_mul_walk(pair_val, p2);
+    Fe256 work;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) work.d[i] = odd ? prod2.d[i] : p2.d[i];
+
+    Fe256 peer4 = fe_shfl_idx(work, (int)((lane ^ 4u) | 1u));
+    work        = fe_mul_walk(work, peer4);
+
+    Fe256 peer8 = fe_shfl_idx(work, (int)((lane ^ 8u) | 1u));
+    work        = fe_mul_walk(work, peer8);
+
+    if (lane == 1u) {
+        s_warp_roots[2u * warp_id] = work;
+    } else if (lane == 17u) {
+        s_warp_roots[2u * warp_id + 1u] = work;
+    }
+    __syncthreads();
+
+    if (warp_id < INV_WARPS) {
+        const uint32_t gl       = lane & 3u;
+        const uint32_t root_idx = warp_id * 8u + (lane >> 2u);
+        Fe256 rval = (gl == 0u && root_idx < NUM_HALF_WARPS) ? s_warp_roots[root_idx] : fe_one_dev();
+        Fe256 rinv = fe_inv_sg30_4L_8way(rval, lane);
+        if (gl == 2u && root_idx < NUM_HALF_WARPS) {
+            s_warp_roots[root_idx] = rinv;
+        }
+    }
+    __syncthreads();
+
+    Fe256 inv_pair_e = fe_mul_walk(s_warp_roots[tid >> 4u], work);
+    Fe256 inv_pair   = fe_shfl_idx(inv_pair_e, (int)(lane & ~1u));
+    return fe_mul_walk(inv_pair, p1);
+#else
+    constexpr uint32_t ROOT_SPAN = kng_next_pow2_u32(NUM_WARPS);
     Fe256 cur       = val;
     Fe256 excl_warp = fe_shfl_xor(cur, 1);
     cur             = fe_mul_walk(cur, excl_warp);
@@ -1891,6 +2378,7 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
     __syncthreads();
 
     return fe_mul_walk(s_warp_roots[warp_id], excl_warp);
+#endif
 }
 
 /* ==================== Coalesced Streaming SoA Memory Helpers ==================== */
@@ -3102,7 +3590,11 @@ void k_walk_batch(
     __shared__ uint4    s_jy_hi[KNG_LUT_TOT];
     __shared__ uint32_t s_jm[3u * KNG_LUT_TOT];
     __shared__ uint32_t s_jm3_br[32u];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
+#else
     __shared__ Fe256    s_warp_roots[NUM_WARPS];
+#endif
 
     const uint32_t tid            = threadIdx.x;
     const uint32_t stride         = params.num_walkers;
@@ -3222,25 +3714,141 @@ void k_walk_batch(
     }
 
     const size_t pref_plane_u4 = (size_t)KNG_PTS_PREF * (size_t)stride;
-    auto load_xy_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Ampere+ sm_80..sm_120 L2 persisting + normal bin-packing (0 GPR cost, uniform descriptors!):
+     * - Large-L2 (e.g. RTX 4090 72 MiB): WX + PREF + hot64 <= persisting L2 -> L2::evict_last; WY -> L2::evict_normal.
+     * - Small-L2 (e.g. A40/3090 6 MiB):  PREF + hot64 -> L2::evict_last; WX + WY -> L2::evict_normal (no L2 thrash!).
+     * - Cold hot128 + jlog64 -> L2::evict_first. Uses ld/st.global.cs.L2::cache_hint (L1-clean, no .STRONG.SM/.WT!). */
+    uint64_t pol_last = 0ULL, pol_norm = 0ULL, pol_first = 0ULL;
+    asm("createpolicy.fractional.L2::evict_last.b64   %0, 1.0;" : "=l"(pol_last));
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_norm));
+    asm("createpolicy.fractional.L2::evict_first.b64  %0, 1.0;" : "=l"(pol_first));
+    const uint64_t pol_wx = ((uint64_t)params.persist_l2_bytes >= (uint64_t)stride * 56ULL)
+        ? pol_last : pol_norm;
+    auto ld_u4_pol = [](const uint4 *ptr, uint64_t pol) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "l"(pol));
+        return v;
+    };
+    auto st_u4_pol = [](uint4 *ptr, uint4 v, uint64_t pol) {
+        asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
+    };
+    auto ld_u2_pol = [](const uint2 *ptr, uint64_t pol) -> uint2 {
+        uint2 v;
+        asm volatile("ld.global.cs.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(v.x), "=r"(v.y)
+            : "l"(ptr), "l"(pol));
+        return v;
+    };
+    auto st_u2_pol = [](uint2 *ptr, uint2 v, uint64_t pol) {
+        asm volatile("st.global.cs.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol));
+    };
+#endif
+    auto load_wx_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,      pol_wx);
+        uint4 hi = ld_u4_pol(ptr + 32, pol_wx);
+#else
         uint4 lo = __ldcs(ptr);
         uint4 hi = __ldcs(ptr + 32);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_xy_ptr = [&](uint4 *ptr, const Fe256 &v) {
+    auto store_wx_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_wx);
+        st_u4_pol(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_wx);
+#else
         __stwt(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stwt(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
+    };
+    auto load_wy_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,      pol_norm);
+        uint4 hi = ld_u4_pol(ptr + 32, pol_norm);
+#else
+        uint4 lo = __ldcs(ptr);
+        uint4 hi = __ldcs(ptr + 32);
+#endif
+        Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
+        return r;
+    };
+    auto store_wy_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_norm);
+        st_u4_pol(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_norm);
+#else
+        __stwt(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     };
     auto load_pref_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,      pol_last);
+        uint4 hi = ld_u4_pol(ptr + 16, pol_last);
+#else
         uint4 lo = __ldlu(ptr);
         uint4 hi = __ldlu(ptr + 16);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
     auto store_pref_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_last);
+        st_u4_pol(ptr + 16, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_last);
+#else
         __stcg(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stcg(ptr + 16, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
+    };
+    auto load_hot_ptr = [&](const uint2 *ptr) -> uint2 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u2_pol(ptr, pol_last);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_hot_ptr = [&](uint2 *ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u2_pol(ptr, v, pol_last);
+#else
+        __stwt(ptr, v);
+#endif
+    };
+    auto load_cold_u4 = [&](const uint4 *ptr) -> uint4 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u4_pol(ptr, pol_first);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_cold_u4 = [&](uint4 *ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr, v, pol_first);
+#else
+        __stwt(ptr, v);
+#endif
+    };
+    auto load_cold_u2 = [&](const uint2 *ptr) -> uint2 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u2_pol(ptr, pol_first);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_cold_u2 = [&](uint2 *ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u2_pol(ptr, v, pol_first);
+#else
+        __stwt(ptr, v);
+#endif
     };
 
     /* 28-SHFL 5.50M Zero-Bubble 2-Lane SIMT m=2 + 2 KiB GDDR6 Tiles + 15-Phase Bijective/Telescoping hot64 (180.27 B/step!) */
@@ -3269,8 +3877,8 @@ void k_walk_batch(
         uint4 *ptr_pref = w_pts + pref_plane_u4 + (((size_t)(pidx_init >> 4u) << 5u) + (size_t)(pidx_init & 15u));
         uint2 *ptr_hot  = w_hot64 + (size_t)idx_cur;
 
-        uint2 hot = __ldcs(ptr_hot);
-        Fe256 wx  = load_xy_ptr(ptr_xy);
+        uint2 hot = load_hot_ptr(ptr_hot);
+        Fe256 wx  = load_wx_ptr(ptr_xy);
         Fe256 p   = fe_one_dev();
         if (!odd) {
             p = load_pref_ptr(ptr_pref);
@@ -3285,7 +3893,7 @@ void k_walk_batch(
             uint2 *const   cur_hot  = ptr_hot;
 
             /* wy arrives during MUL #1 + MUL #2 (~600 cycles); hot64, wx, p were already prefetched in step s-1! */
-            Fe256 wy = load_xy_ptr(cur_xy + 64);
+            Fe256 wy = load_wy_ptr(cur_xy + 64);
 
             uint32_t state3 = kng_hot64_state3(hot.x);
             bool     alive  = (state3 != KNG_MODE_DEAD);
@@ -3316,9 +3924,9 @@ void k_walk_batch(
             uint2 jl0 = make_uint2(0u, 0u);
             uint2 jl1 = make_uint2(0u, 0u);
             if (__builtin_expect(do_flush15 && alive && !was_z, 0)) {
-                sa  = __ldcs(&w_hot128[idx]);
-                jl0 = __ldcs(&w_jlog64[idx]);
-                jl1 = __ldcs(&w_jlog64[(size_t)stride + idx]);
+                sa  = load_cold_u4(&w_hot128[idx]);
+                jl0 = load_cold_u2(&w_jlog64[idx]);
+                jl1 = load_cold_u2(&w_jlog64[(size_t)stride + idx]);
             }
 
             Fe256 inv_b = fe_mul_walk(inv_pair, dx_peer);
@@ -3350,8 +3958,8 @@ void k_walk_batch(
                     fe_neg_cond_norm_nz(ry, y_odd);
                     const uint32_t eps_neg = eps_in ^ y_odd;
 
-                    store_xy_ptr(cur_xy, rx);
-                    store_xy_ptr(cur_xy + 64, ry);
+                    store_wx_ptr(cur_xy, rx);
+                    store_wy_ptr(cur_xy + 64, ry);
 
                     bool died = false;
                     if (__builtin_expect(do_flush15, 0)) {
@@ -3392,7 +4000,7 @@ void k_walk_batch(
 
                     uint32_t code10 = 0u;
                     if (__builtin_expect(do_flush15 && !died, 0)) {
-                        __stwt(&w_hot128[idx], sa);
+                        store_cold_u4(&w_hot128[idx], sa);
                     } else if (__builtin_expect(!died, 1)) {
                         uint32_t j_store = j_idx;
                         if (__builtin_expect(j_idx >= 512u, 0)) {
@@ -3402,7 +4010,7 @@ void k_walk_batch(
                         code10 = j_store | (eps_in << 9u);
                         if (__builtin_expect(do_spill5, 0)) {
                             uint2 jl_out = make_uint2(hot.y, (hot.x >> 24u) | (code10 << 8u));
-                            __stwt(&w_jlog64[spill_off + idx], jl_out);
+                            store_cold_u2(&w_jlog64[spill_off + idx], jl_out);
                         }
                     }
 
@@ -3443,7 +4051,7 @@ void k_walk_batch(
                         }
                     }
                 }
-                __stwt(cur_hot, hot_out);
+                store_hot_ptr(cur_hot, hot_out);
             }
 
             /* Issue step s+1's hot + wx + p BEFORE nj/LDS/ndx/SHFL/MUL #5/#6 (keeps wy smoothly at top!) */
@@ -3454,8 +4062,8 @@ void k_walk_batch(
                     "add.s64 %2, %2, %5;\n\t"
                     : "+l"(ptr_hot), "+l"(ptr_pref), "+l"(ptr_xy)
                     : "l"(bstep_hot), "l"(bstep_pref), "l"(bstep_xy));
-                hot = __ldcs(ptr_hot);
-                wx  = load_xy_ptr(ptr_xy);
+                hot = load_hot_ptr(ptr_hot);
+                wx  = load_wx_ptr(ptr_xy);
                 if (__builtin_expect(s + 2u < b_th, 1)) {
                     if (!odd) {
                         p = load_pref_ptr(ptr_pref);
@@ -3539,9 +4147,14 @@ void k_walk_batch_sm61(
     __shared__ uint4    s_jx_hi[KNG_LUT_TOT];
     __shared__ uint4    s_jy_lo[KNG_LUT_TOT];
     __shared__ uint4    s_jy_hi[KNG_LUT_TOT];
-    __shared__ uint32_t s_jm[3u * KNG_LUT_TOT];
+    __shared__ uint2    s_jm_lo[KNG_LUT_TOT];
+    __shared__ uint32_t s_jm_hi[KNG_LUT_TOT];
     __shared__ uint8_t  s_jm3_br[32u];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
+#else
     __shared__ Fe256    s_warp_roots[NUM_WARPS];
+#endif
 
     const uint32_t tid            = threadIdx.x;
     const uint32_t stride         = params.num_walkers;
@@ -3568,6 +4181,12 @@ void k_walk_batch_sm61(
             lm = load_lut_u128(lut, 12032u + (size_t)br * 4u);
             s_jm3_br[br] = (uint8_t)lm.w[3];
         }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        s_jx_lo[k] = make_uint4(lx.d[0], lx.d[1], lx.d[2], lx.d[3]);
+        s_jx_hi[k] = make_uint4(lx.d[4], lx.d[5], lx.d[6], lx.d[7]);
+        s_jy_lo[k] = make_uint4(ly.d[0], ly.d[1], ly.d[2], ly.d[3]);
+        s_jy_hi[k] = make_uint4(ly.d[4], ly.d[5], ly.d[6], ly.d[7]);
+#else
         /* Pre-store two's-complement (2^256 - jx) and (2^256 - jy) in SMEM so all 4 LUT
          * subtractions become 19-inst fe_add_neg256_sm61 additions (ZERO LOP.PASS_B)! */
         Fe256 nlx = fe_neg256_sm61(lx);
@@ -3576,9 +4195,9 @@ void k_walk_batch_sm61(
         s_jx_hi[k] = make_uint4(nlx.d[4], nlx.d[5], nlx.d[6], nlx.d[7]);
         s_jy_lo[k] = make_uint4(nly.d[0], nly.d[1], nly.d[2], nly.d[3]);
         s_jy_hi[k] = make_uint4(nly.d[4], nly.d[5], nly.d[6], nly.d[7]);
-        s_jm[0u * KNG_LUT_TOT + k] = lm.w[0];
-        s_jm[1u * KNG_LUT_TOT + k] = lm.w[1];
-        s_jm[2u * KNG_LUT_TOT + k] = lm.w[2];
+#endif
+        s_jm_lo[k] = make_uint2(lm.w[0], lm.w[1]);
+        s_jm_hi[k] = lm.w[2];
     }
     __syncthreads();
 
@@ -3634,7 +4253,11 @@ void k_walk_batch_sm61(
             Fe256 dx = fe_one_dev();
             if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
                 uint32_t j = compute_j_idx(wx, mode, kng_hot_esc2(hw), idx);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                dx = fe_sub_opt(ld_smem_jx(j), wx);
+#else
                 dx = fe_add_neg256_sm61(wx, ld_smem_jx(j));
+#endif
                 if (fe_is_zero_dev(dx)) dx = fe_one_dev();
             }
             if (b == 0u) {
@@ -3651,25 +4274,98 @@ void k_walk_batch_sm61(
         ? params.micro_dp_hi : params.dp_thresh_hi;
     const size_t wy_base_off   = (size_t)KNG_PTS_WY   * stride;
     const size_t pref_base_off = (size_t)KNG_PTS_PREF * stride;
-    auto load_pts_off = [&](size_t off) -> Fe256 {
-        uint4 lo = __ldcs(&w_pts[off]);
-        uint4 hi = __ldcs(&w_pts[off + (size_t)stride]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /* Blackwell sm_120 m=1 exact block-granular persisting + normal L2 bin-packing (0 hot-loop cost!):
+     * - WX + WY go into L2::evict_last (persisting L2).
+     * - Any remaining persisting L2 budget packs contiguous blocks of hot128 (and then PREF) via L2::evict_last!
+     * - Remaining hot128/PREF blocks use L2::evict_normal. */
+    uint64_t pol_last = 0ULL, pol_norm = 0ULL;
+    asm("createpolicy.fractional.L2::evict_last.b64   %0, 1.0;" : "=l"(pol_last));
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_norm));
+    uint64_t pol_hot  = pol_norm;
+    uint64_t pol_pref = pol_norm;
+    {
+        const uint64_t wx_wy_bytes = (uint64_t)stride * 64ULL;
+        if ((uint64_t)params.persist_l2_bytes > wx_wy_bytes) {
+            const uint64_t spare_bytes = (uint64_t)params.persist_l2_bytes - wx_wy_bytes;
+            const uint64_t hot_per_blk = (uint64_t)b_th * (uint64_t)BLOCK_THREADS * 16ULL;
+            const uint64_t hot_total   = (uint64_t)stride * 16ULL;
+            if (spare_bytes >= hot_total) {
+                pol_hot = pol_last;
+                const uint64_t pref_per_blk = (uint64_t)b_th * (uint64_t)BLOCK_THREADS * 32ULL;
+                if (((uint64_t)blockIdx.x + 1ULL) * pref_per_blk <= (spare_bytes - hot_total)) {
+                    pol_pref = pol_last;
+                }
+            } else if (((uint64_t)blockIdx.x + 1ULL) * hot_per_blk <= spare_bytes) {
+                pol_hot = pol_last;
+            }
+        }
+    }
+    auto ld_u4_pol = [](const uint4 *ptr, uint64_t pol) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "l"(pol));
+        return v;
+    };
+    auto st_u4_pol = [](uint4 *ptr, uint4 v, uint64_t pol) {
+        asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
+    };
+#endif
+    auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,                  pol_pref);
+        uint4 hi = ld_u4_pol(ptr + (size_t)stride, pol_pref);
+#else
+        uint4 lo = __ldcs(ptr);
+        uint4 hi = __ldcs(ptr + (size_t)stride);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_pts_off = [&](size_t off, const Fe256 &v) {
-        __stwt(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stwt(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+    auto store_pts_off_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_pref);
+        st_u4_pol(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_pref);
+#else
+        __stwt(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     };
-    auto load_pts_cs = [&](size_t off) -> Fe256 {
-        uint4 lo = __ldcs(&w_pts[off]);
-        uint4 hi = __ldcs(&w_pts[off + (size_t)stride]);
+    auto load_pts_cs_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,                  pol_last);
+        uint4 hi = ld_u4_pol(ptr + (size_t)stride, pol_last);
+#else
+        uint4 lo = __ldcs(ptr);
+        uint4 hi = __ldcs(ptr + (size_t)stride);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_pts_wt = [&](size_t off, const Fe256 &v) {
-        __stwt(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stwt(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+    auto store_pts_wt_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_last);
+        st_u4_pol(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_last);
+#else
+        __stwt(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
+    };
+    auto load_hot128_ptr = [&](const uint4 *ptr) -> uint4 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u4_pol(ptr, pol_hot);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_hot128_ptr = [&](uint4 *ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr, v, pol_hot);
+#else
+        __stwt(ptr, v);
+#endif
     };
 
     #pragma unroll 1
@@ -3678,21 +4374,46 @@ void k_walk_batch_sm61(
         const bool dir_down = (((params.pref_parity + batch) & 1u) == 0u);
         const uint32_t b_start  = dir_down ? (b_th - 1u) : 0u;
         uint32_t idx_step = dir_down ? (0u - n_threads_grid) : n_threads_grid;
-        asm("" : "+r"(idx_step));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        int64_t  bstep_u4 = dir_down ? -((int64_t)n_threads_grid * 16LL) : ((int64_t)n_threads_grid * 16LL);
+        asm("" : "+r"(idx_step), "+l"(bstep_u4));
 
         uint32_t idx_cur = b_start * n_threads_grid + idx_base;
-        uint4 hot = __ldcs(&w_hot128[idx_cur]);
-        Fe256 wx  = load_pts_cs((size_t)idx_cur);
+        uint4 *ptr_wx   = w_pts + (size_t)idx_cur;
+        uint4 *ptr_wy   = w_pts + wy_base_off + (size_t)idx_cur;
+        uint4 *ptr_pref = w_pts + pref_base_off + (size_t)idx_cur;
+        uint4 *ptr_hot  = w_hot128 + (size_t)idx_cur;
+
+        uint4 hot = load_hot128_ptr(ptr_hot);
+        Fe256 wx  = load_pts_cs_ptr(ptr_wx);
+        Fe256 p   = (b_th > 1u) ? load_pts_off_ptr(ptr_pref) : fe_one_dev();
+#else
+        asm("" : "+r"(idx_step));
+        uint32_t idx_cur = b_start * n_threads_grid + idx_base;
+        uint4 hot = load_hot128_ptr(w_hot128 + (size_t)idx_cur);
+        Fe256 wx  = load_pts_cs_ptr(w_pts + (size_t)idx_cur);
+#endif
         Fe256 acc_next = fe_one_dev();
 
         #pragma unroll 1
         for (uint32_t s = 0u; s < b_th; ++s) {
             const uint32_t idx = idx_cur;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            uint4 *const cur_wx   = ptr_wx;
+            uint4 *const cur_wy   = ptr_wy;
+            uint4 *const cur_pref = ptr_pref;
+            uint4 *const cur_hot  = ptr_hot;
+#else
+            uint4 *const cur_wx   = w_pts + (size_t)idx;
+            uint4 *const cur_wy   = w_pts + wy_base_off + (size_t)idx;
+            uint4 *const cur_pref = w_pts + pref_base_off + (size_t)idx;
+            uint4 *const cur_hot  = w_hot128 + (size_t)idx;
             Fe256 p;
             if (__builtin_expect(s + 1u < b_th, 1)) {
-                p = load_pts_off(pref_base_off + (size_t)idx);
+                p = load_pts_off_ptr(cur_pref);
             }
-            Fe256 wy = load_pts_cs(wy_base_off + (size_t)idx);
+#endif
+            Fe256 wy = load_pts_cs_ptr(cur_wy);
 
             uint32_t mode  = kng_hot_mode(hot.w);
             uint32_t alive = (mode != KNG_MODE_DEAD) ? 1u : 0u;
@@ -3705,13 +4426,18 @@ void k_walk_batch_sm61(
                 if (__builtin_expect((hot.w & 0x600u) != 0u, 0)) {
                     j_idx = compute_j_idx(wx, mode, esc2, idx);
                 }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                dx    = fe_sub_opt(ld_smem_jx(j_idx), wx);
+                was_z = fe_is_zero_dev(dx) ? 1u : 0u;
+                dx.d[0] |= was_z;
+#else
                 dx    = fe_add_neg256_sm61(wx, ld_smem_jx(j_idx));
                 was_z = fe_is_zero_dev(dx) ? 1u : 0u;
                 if (__builtin_expect(was_z != 0u, 0)) dx = fe_one_dev();
+#endif
             }
 
-            /* Issue inv_next = inv_all*dx FIRST (dx already in regs!) so p's ~350-cycle GDDR5 load
-             * is 100% hidden behind MUL #1 (~600 cycles) before MUL #2 consumes p! */
+            /* Issue inv_next = inv_all*dx FIRST (dx already in regs!) so p's latency is 100% hidden! */
             Fe256 inv_b;
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 Fe256 inv_next = fe_mul_walk(inv_all, dx);
@@ -3728,6 +4454,15 @@ void k_walk_batch_sm61(
             if (__builtin_expect((alive & (was_z ^ 1u)) != 0u, 1)) {
                 uint32_t old_x0 = wx.d[0];
                 uint32_t old_x1 = wx.d[1];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                Fe256 dy   = fe_sub_opt(ld_smem_jy(j_idx), wy);
+                Fe256 lam  = fe_mul_walk(dy, inv_b);
+                Fe256 lam2 = fe_sqr_walk(lam);
+                rx         = fe_sub2_norm(lam2, wx, ld_smem_jx(j_idx));
+                store_pts_wt_ptr(cur_wx, rx);
+                Fe256 ry   = fe_sub_opt(fe_mul_walk(lam, fe_sub_opt(wx, rx)), wy);
+                fe_norm_inplace(ry);
+#else
                 Fe256 njy  = ld_smem_jy(j_idx);
                 Fe256 dy   = fe_add_neg256_sm61(wy, njy);
                 Fe256 lam  = fe_mul_walk(dy, inv_b);
@@ -3736,13 +4471,15 @@ void k_walk_batch_sm61(
                 rx         = fe_add_neg256_sm61(fe_sub_opt_sm61(lam2, wx), njx);
                 fe_norm_inplace(rx);
                 /* Drain 32B WX write during MUL#4 (591 insts) instead of slamming GDDR5 at loop bottom! */
-                store_pts_wt((size_t)idx, rx);
+                store_pts_wt_ptr(cur_wx, rx);
                 Fe256 ry   = fe_sub_opt_sm61(fe_mul_walk(lam, fe_sub_opt_sm61(wx, rx)), wy);
                 fe_norm_inplace(ry);
+#endif
 
-                uint32_t jm0 = s_jm[0u * KNG_LUT_TOT + j_idx];
-                uint32_t jm1 = s_jm[1u * KNG_LUT_TOT + j_idx];
-                uint32_t jm2 = s_jm[2u * KNG_LUT_TOT + j_idx];
+                uint2 jmlo   = s_jm_lo[j_idx];
+                uint32_t jm0 = jmlo.x;
+                uint32_t jm1 = jmlo.y;
+                uint32_t jm2 = s_jm_hi[j_idx];
                 uint32_t jm3 = (__builtin_expect(j_idx >= 576u, 0)) ? (uint32_t)s_jm3_br[j_idx - 576u] : 0u;
                 loc_tot++;
                 if (__builtin_expect(j_idx >= 512u, 0)) {
@@ -3755,7 +4492,7 @@ void k_walk_batch_sm61(
                 uint32_t smask   = 0u - eps_neg;
                 uint32_t x0 = jm0 ^ smask, x1 = jm1 ^ smask, x2 = jm2 ^ smask, x3 = jm3 ^ smask;
                 uint32_t n0, n1, n2, n3;
-                asm volatile(
+                asm(
                     "{\n\t"
                     ".reg .u32 _cf;\n\t"
                     "add.cc.u32  _cf, %12, 1;\n\t"
@@ -3772,10 +4509,14 @@ void k_walk_batch_sm61(
                 int32_t  cy  = ((int32_t)n3) >> 7;
 
                 uint32_t y_odd = ry.d[0] & 1u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                fe_neg_cond_norm_nz(ry, y_odd);
+#else
                 fe_neg_cond_sm61(ry, y_odd);
+#endif
                 eps_neg ^= y_odd;
 
-                store_pts_wt(wy_base_off + (size_t)idx, ry);
+                store_pts_wt_ptr(cur_wy, ry);
 
                 uint32_t died = 0u;
                 if (__builtin_expect(cy != 0, 0)) {
@@ -3811,6 +4552,12 @@ void k_walk_batch_sm61(
                     }
 
                     next_mode = mode;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    if (__builtin_expect(mode != KNG_MODE_NORM || do_rare != 0u, 0)) {
+                        next_mode = step_canon_or_rare_cold(
+                            params.max_trail_ticks, w_meta, w_rare, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
+                    }
+#else
                     if (__builtin_expect(mode != KNG_MODE_NORM, 0)) {
                         next_mode = step_canon_or_rare_cold(
                             params.max_trail_ticks, w_meta, w_rare, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
@@ -3846,40 +4593,60 @@ void k_walk_batch_sm61(
                             }
                         }
                     }
+#endif
 
                     if (__builtin_expect(next_mode == KNG_MODE_DEAD, 0)) {
                         died = 1u;
                     } else {
-                        __stwt(&w_hot128[idx], make_uint4(n0, n1, n2, kng_hot_pack_w(nl3, next_mode, next_esc2, eps_neg, next_p1)));
+                        store_hot128_ptr(cur_hot, make_uint4(n0, n1, n2, kng_hot_pack_w(nl3, next_mode, next_esc2, eps_neg, next_p1)));
                     }
                 }
 
                 if (__builtin_expect(died != 0u, 0)) {
-                    __stwt(&w_hot128[idx], kng_hot_dead_u4());
+                    store_hot128_ptr(cur_hot, kng_hot_dead_u4());
                 } else {
                     keep_next = 1u;
                 }
             } else if (alive != 0u) {
-                __stwt(&w_hot128[idx], kng_hot_dead_u4());
+                store_hot128_ptr(cur_hot, kng_hot_dead_u4());
             }
 
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 idx_cur += idx_step;
-                hot = __ldcs(&w_hot128[idx_cur]);
-                wx  = load_pts_cs((size_t)idx_cur);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm("add.s64 %0, %0, %4;\n\t"
+                    "add.s64 %1, %1, %4;\n\t"
+                    "add.s64 %2, %2, %4;\n\t"
+                    "add.s64 %3, %3, %4;\n\t"
+                    : "+l"(ptr_wx), "+l"(ptr_wy), "+l"(ptr_pref), "+l"(ptr_hot)
+                    : "l"(bstep_u4));
+                hot = load_hot128_ptr(ptr_hot);
+                wx  = load_pts_cs_ptr(ptr_wx);
+                if (__builtin_expect(s + 2u < b_th, 1)) {
+                    p = load_pts_off_ptr(ptr_pref);
+                }
+#else
+                hot = load_hot128_ptr(w_hot128 + (size_t)idx_cur);
+                wx  = load_pts_cs_ptr(w_pts + (size_t)idx_cur);
+#endif
             }
 
             Fe256 ndx = fe_one_dev();
             if (__builtin_expect(keep_next != 0u, 1)) {
                 uint32_t nj = compute_j_idx(rx, next_mode, next_esc2, idx);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                ndx = fe_sub_opt(ld_smem_jx(nj), rx);
+                ndx.d[0] |= (fe_is_zero_dev(ndx) ? 1u : 0u);
+#else
                 ndx = fe_add_neg256_sm61(rx, ld_smem_jx(nj));
                 if (fe_is_zero_dev(ndx)) ndx = fe_one_dev();
+#endif
             }
 
             if (__builtin_expect(s == 0u, 0)) {
                 acc_next = ndx;
             } else {
-                store_pts_off(pref_base_off + (size_t)idx, acc_next);
+                store_pts_off_ptr(cur_pref, acc_next);
                 acc_next = fe_mul_walk_inl(acc_next, ndx);
             }
         }
@@ -3924,6 +4691,7 @@ struct CudaBackendCtx {
     bool                  pref_valid;
     uint32_t              pref_parity;
     uint32_t              jlog_phase;
+    uint32_t              persist_l2_bytes;
     kng_puzzle_config_t   puzzle;
     kng_sched_meta_t      sched_meta;
 
@@ -4058,9 +4826,46 @@ typedef struct {
     bool        env_overridden;
 } CudaArchProfile;
 
+static uint32_t cuda_l2_b_th_m1(uint32_t sm_count, uint64_t l2_cache_bytes) {
+    if (sm_count == 0u || l2_cache_bytes == 0ULL) return 14u;
+    /* m=1 hot state = 112 B/walker (WX 32 + WY 32 + PREF 32 + hot128 16, 0 cold arrays).
+     * Target ~100% L2 footprint (101/100 rounds 13.93 -> 14 on RTX 5080 64 MiB/84 SMs,
+     * 14 on RTX PRO 4500 64 MiB/82 SMs, 10 on RTX 5090 96 MiB/170 SMs, 12 on 5070 Ti). */
+    uint64_t denom = (uint64_t)sm_count * 512ULL * 112ULL;
+    uint32_t b = (uint32_t)(((l2_cache_bytes * 101ULL) / 100ULL) / denom);
+    if (b < 6u)  b = 6u;
+    if (b > 64u) b = 64u;
+    return b;
+}
+
+static uint32_t cuda_l2_b_th_m2_large(uint32_t sm_count, uint64_t l2_cache_bytes) {
+    if (sm_count == 0u || l2_cache_bytes == 0ULL) return 12u;
+    /* m=2 hot state = 88 B/walker (WX 32 + WY 32 + PREF 16 + hot64 8).
+     * Target 95% L2 footprint, floor-even (12 on RTX 4090 72 MiB/128 SMs, 18 on 4080, 8 on A100/H100). */
+    uint64_t denom = (uint64_t)sm_count * 512ULL * 88ULL;
+    uint32_t b = (uint32_t)(((l2_cache_bytes * 95ULL) / 100ULL) / denom);
+    b = (b / 2u) * 2u;
+    if (b < 4u)  b = 4u;
+    if (b > 64u) b = 64u;
+    return b;
+}
+
+static uint32_t cuda_l2_b_th_m2_small(uint32_t sm_count, uint64_t l2_cache_bytes) {
+    if (sm_count == 0u || l2_cache_bytes == 0ULL) return 6u;
+    /* Small-L2 Ampere (sm_86, 4-6 MiB L2): fit PREF + hot64 (24 B/walker) in L2 (6 on A40/3090/3080). */
+    uint64_t denom = (uint64_t)sm_count * 512ULL * 24ULL;
+    uint32_t b = (uint32_t)(l2_cache_bytes / denom);
+    b = (b / 2u) * 2u;
+    if (b < 6u)  b = 6u;
+    if (b > 32u) b = 32u;
+    return b;
+}
+
 static CudaArchProfile cuda_select_arch_profile(
     uint32_t cc_major,
     uint32_t cc_minor,
+    uint32_t sm_count,
+    uint64_t l2_cache_bytes,
     KngLayoutMode layout_mode,
     bool apply_env_overrides
 ) {
@@ -4073,7 +4878,15 @@ static CudaArchProfile cuda_select_arch_profile(
     p.is_tuned       = false;
     p.env_overridden = false;
 
-    if (layout_mode == KNG_LAYOUT_M1_LINEAR || cc_major < 7u) {
+    const bool has_large_l2 = (l2_cache_bytes >= 24ULL * 1024ULL * 1024ULL);
+
+    if (cc_major >= 12u) {
+        p.block_threads = 512u;
+        p.default_b_th  = cuda_l2_b_th_m1(sm_count, l2_cache_bytes);
+        p.blocks_per_sm = 1u;
+        p.profile_name  = "sm_120-blackwell";
+        p.is_tuned      = (cc_major == 12u && cc_minor == 0u);
+    } else if (layout_mode == KNG_LAYOUT_M1_LINEAR || cc_major < 7u) {
         p.block_threads = 512u;
         p.default_b_th  = CUDA_DEFAULT_B_TH_M1;
         p.blocks_per_sm = 1u;
@@ -4086,17 +4899,32 @@ static CudaArchProfile cuda_select_arch_profile(
         p.profile_name  = "sm_75-turing";
         p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 0u) {
+        p.block_threads = 512u;
+        p.default_b_th  = has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
+                                       : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes);
         p.profile_name  = "sm_80-ampere-provisional";
     } else if (cc_major == 8u && cc_minor == 6u) {
-        p.profile_name  = "sm_86-ampere-provisional";
+        p.block_threads = 512u;
+        p.default_b_th  = has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
+                                       : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes);
+        p.profile_name  = "sm_86-ampere";
+        p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 9u) {
-        p.profile_name  = "sm_89-ada-provisional";
+        p.block_threads = 512u;
+        p.default_b_th  = has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
+                                       : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes);
+        p.profile_name  = "sm_89-ada";
+        p.is_tuned      = true;
     } else if (cc_major == 9u) {
+        p.block_threads = 512u;
+        p.default_b_th  = has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
+                                       : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes);
         p.profile_name  = "sm_90-hopper-provisional";
     } else if (cc_major == 10u) {
+        p.block_threads = 512u;
+        p.default_b_th  = has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
+                                       : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes);
         p.profile_name  = "sm_100-blackwell-dc-provisional";
-    } else if (cc_major >= 12u) {
-        p.profile_name  = "sm_120-blackwell-provisional";
     }
 
     if (apply_env_overrides) {
@@ -4277,8 +5105,10 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
         d->sm_count      = (uint32_t)prop.multiProcessorCount;
         d->vram_bytes    = (uint64_t)prop.totalGlobalMem;
 
-        KngLayoutMode layout = (prop.major < 7) ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
-        CudaArchProfile arch = cuda_select_arch_profile(d->compute_major, d->compute_minor, layout, true);
+        KngLayoutMode layout = (prop.major < 7 || prop.major >= 12) ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
+        uint64_t l2_bytes = (prop.l2CacheSize > 0) ? (uint64_t)prop.l2CacheSize : 0ULL;
+        CudaArchProfile arch = cuda_select_arch_profile(
+            d->compute_major, d->compute_minor, d->sm_count, l2_bytes, layout, true);
         uint64_t budget = cuda_vram_budget_auto((uint64_t)prop.totalGlobalMem, (uint64_t)prop.totalGlobalMem);
         uint32_t gb = 0u, b_th = 0u, rec = 0u;
         if (cuda_choose_auto_shape(layout, d->sm_count, arch.block_threads,
@@ -4365,10 +5195,13 @@ static void *cuda_create(
     CudaBackendCtx *ctx = (CudaBackendCtx *)calloc(1, sizeof(CudaBackendCtx));
     if (!ctx) return NULL;
 
-    KngLayoutMode layout_mode = (sel->compute_major < 7u)
+    KngLayoutMode layout_mode = (sel->compute_major < 7u || sel->compute_major >= 12u)
         ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
+    int l2_bytes_attr = 0;
+    (void)cudaDeviceGetAttribute(&l2_bytes_attr, cudaDevAttrL2CacheSize, sel->device_index);
+    uint64_t l2_bytes = (l2_bytes_attr > 0) ? (uint64_t)l2_bytes_attr : 0ULL;
     CudaArchProfile arch = cuda_select_arch_profile(
-        sel->compute_major, sel->compute_minor, layout_mode, true);
+        sel->compute_major, sel->compute_minor, sel->sm_count, l2_bytes, layout_mode, true);
     const uint32_t block_threads = arch.block_threads;
     size_t free_vram_sz = 0u, total_vram_sz = 0u;
     uint64_t free_vram = sel->vram_bytes, total_vram = sel->vram_bytes;
@@ -4388,6 +5221,15 @@ static void *cuda_create(
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
+    if (sel->compute_major >= 8u) {
+        int persist_l2 = 0;
+        if (cudaDeviceGetAttribute(&persist_l2, cudaDevAttrMaxPersistingL2CacheSize, ctx->device_index) == cudaSuccess &&
+            persist_l2 > 0) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, (size_t)persist_l2) == cudaSuccess) {
+                ctx->persist_l2_bytes = (uint32_t)persist_l2;
+            }
+        }
+    }
     CUDA_CHECK_PTR(cudaStreamCreate(&ctx->stream));
     CUDA_CHECK_PTR(cudaEventCreate(&ctx->ev_start));
     CUDA_CHECK_PTR(cudaEventCreate(&ctx->ev_stop));
@@ -5029,6 +5871,7 @@ static CudaWalkParams make_cuda_params(const CudaBackendCtx *ctx, uint32_t steps
     p.pref_valid         = ctx->pref_valid ? 1u : 0u;
     p.pref_parity        = ctx->pref_parity;
     p.jlog_phase         = ctx->jlog_phase;
+    p.persist_l2_bytes   = ctx->persist_l2_bytes;
     p.batch_base         = ctx->batch_base;
     p.max_trail_ticks    = max_ticks;
     return p;
