@@ -59,7 +59,7 @@ cmake --build build --config Release
 ./kangaroo-native --list-devices
 
 # Multi-GPU workstation (pin GPU by substring match) in offline 15s benchmark:
-./kangaroo-native --device-name 2070 --profile balanced --schedule ../stack1-poc/public/sched_xiii_bal_7200_nb128.k13 --offline-bench 15
+./kangaroo-native --device-name 2070 --profile balanced --schedule ../web/public/sched_xiii_bal_7200_nb128.k13 --offline-bench 15
 
 # Production pool run (defaults to --pool https://api.btcroo.io):
 ./kangaroo-native \
@@ -67,7 +67,7 @@ cmake --build build --config Release
   --device-name 2070 \
   --profile balanced \
   --pool https://api.btcroo.io \
-  --schedule ../stack1-poc/public/sched_xiii_bal_7200_nb128.k13
+  --schedule ../web/public/sched_xiii_bal_7200_nb128.k13
 ```
 
 ## Pluggable AMD RX 9070 XT (Vulkan Compute) Architecture

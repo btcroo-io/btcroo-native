@@ -981,7 +981,7 @@ static int test_ed25519_vectors(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *k13_path = "../stack1-poc/public/sched_xiii_bal_7200_nb128.k13";
+    const char *k13_path = "../web/public/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-json") == 0) {
