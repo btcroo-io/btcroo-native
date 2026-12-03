@@ -259,7 +259,7 @@ __device__ __forceinline__ Fe256 fe_sub_opt(const Fe256 &a, const Fe256 &b) {
           "r"(b.d[4]), "r"(b.d[5]), "r"(b.d[6]), "r"(b.d[7])
     );
     if (__builtin_expect(b2 != 0u, 0)) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
         asm volatile(
 #else
         asm(
@@ -406,7 +406,7 @@ __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, co
     );
     if (__builtin_expect(b2 != 0u, 0)) {
         uint32_t br_top;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
         asm volatile(
 #else
         asm(
@@ -421,7 +421,7 @@ __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, co
             : "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7), "=r"(br_top)
         );
         if (__builtin_expect(br_top != 0u, 0)) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
             asm volatile(
 #else
             asm(
@@ -530,7 +530,11 @@ __device__ __forceinline__ void fe_neg_cond_norm_nz(Fe256 &a, uint32_t do_neg) {
         : "r"(do_neg)
     );
     if (__builtin_expect(b2 != 0u, 0)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        asm volatile(
+#else
         asm(
+#endif
             "sub.cc.u32  %0, %0, 1;\n\t"
             "subc.cc.u32 %1, %1, 0;\n\t"
             "subc.cc.u32 %2, %2, 0;\n\t"
@@ -2524,13 +2528,34 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
 
 /* ==================== Coalesced Streaming SoA Memory Helpers ==================== */
 
+__device__ __forceinline__ uint4 *hot128_slot_m1(uint4 *base_ptr, uint32_t idx) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+    return base_ptr + ((size_t)(idx >> 5u) << 8u) + 192u + (size_t)(idx & 31u);
+#else
+    return base_ptr + (size_t)idx;
+#endif
+}
+
 template <KngLayoutMode LAYOUT>
 __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx) {
     uint4 lo, hi;
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        if (base != KNG_PTS_WZ) {
+            uint32_t slot = (base == KNG_PTS_PREF) ? 4u : base;
+            size_t off = ((size_t)(idx >> 5u) << 8u) + ((size_t)slot << 5u) + (size_t)(idx & 31u);
+            lo = __ldcg(&w_pts[off]);
+            hi = __ldcg(&w_pts[off + 32u]);
+        } else {
+            size_t off = (size_t)8u * stride + (size_t)idx;
+            lo = __ldcg(&w_pts[off]);
+            hi = __ldcg(&w_pts[off + (size_t)stride]);
+        }
+#else
         size_t off = (size_t)base * stride + (size_t)idx;
         lo = __ldcg(&w_pts[off]);
         hi = __ldcg(&w_pts[off + (size_t)stride]);
+#endif
     } else {
         if (base < 4u) {
             size_t off = ((size_t)(idx >> 5u) << 7u) + ((size_t)base << 5u) + (size_t)(idx & 31u);
@@ -2551,9 +2576,22 @@ __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint3
 template <KngLayoutMode LAYOUT>
 __device__ __forceinline__ void store_pts(uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx, const Fe256 &v) {
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        if (base != KNG_PTS_WZ) {
+            uint32_t slot = (base == KNG_PTS_PREF) ? 4u : base;
+            size_t off = ((size_t)(idx >> 5u) << 8u) + ((size_t)slot << 5u) + (size_t)(idx & 31u);
+            __stcg(&w_pts[off],       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+            __stcg(&w_pts[off + 32u], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+        } else {
+            size_t off = (size_t)8u * stride + (size_t)idx;
+            __stcg(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+            __stcg(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+        }
+#else
         size_t off = (size_t)base * stride + (size_t)idx;
         __stcg(&w_pts[off],                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stcg(&w_pts[off + (size_t)stride], make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     } else {
         if (base < 4u) {
             size_t off = ((size_t)(idx >> 5u) << 7u) + ((size_t)base << 5u) + (size_t)(idx & 31u);
@@ -3107,7 +3145,11 @@ void k_spawn_and_project(
             uint32_t idx = w_off + lidx;
             uint32_t mode;
             if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                mode = kng_hot_mode(hot128_slot_m1(w_pts, idx)->w);
+#else
                 mode = kng_hot_mode(w_hot128[idx].w);
+#endif
             } else {
                 mode = kng_hot64_mode(w_hot64[idx].x);
             }
@@ -3127,7 +3169,11 @@ void k_spawn_and_project(
             uint32_t idx = w_off + lidx;
             uint32_t mode;
             if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                mode = kng_hot_mode(hot128_slot_m1(w_pts, idx)->w);
+#else
                 mode = kng_hot_mode(w_hot128[idx].w);
+#endif
             } else {
                 mode = kng_hot64_mode(w_hot64[idx].x);
             }
@@ -3190,7 +3236,11 @@ void k_spawn_and_project(
             if (was_z) {
                 if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
                     (void)w_hot64;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                    *hot128_slot_m1(w_pts, idx) = kng_hot_dead_u4();
+#else
                     w_hot128[idx] = kng_hot_dead_u4();
+#endif
                     if (w_shi32) w_shi32[idx] = 0;
                 } else {
                     (void)w_shi32;
@@ -3214,7 +3264,11 @@ void k_spawn_and_project(
 
                 uint32_t x0 = wx.d[0], x1 = wx.d[1];
                 if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                    *hot128_slot_m1(w_pts, idx) = make_uint4(0u, 0u, 0u, kng_hot_pack_w(KNG_HOT_LO7_BIAS, KNG_MODE_NORM, 0u, eps_neg, x0 & 0xfffffu));
+#else
                     w_hot128[idx] = make_uint4(0u, 0u, 0u, kng_hot_pack_w(KNG_HOT_LO7_BIAS, KNG_MODE_NORM, 0u, eps_neg, x0 & 0xfffffu));
+#endif
                     if (w_shi32) w_shi32[idx] = 0;
                 } else {
                     if (w_hot128) w_hot128[idx] = make_uint4(0u, 0u, 0u, 0u);
@@ -3255,7 +3309,7 @@ __global__ void k_mark_range_dead(
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
         (void)w_hot64;
         (void)w_jlog64;
-        w_hot128[idx] = kng_hot_dead_u4();
+        *hot128_slot_m1(w_hot128, idx) = kng_hot_dead_u4();
         if (w_shi32) w_shi32[idx] = 0;
     } else {
         (void)w_shi32;
@@ -4394,7 +4448,11 @@ void k_walk_batch_sm61(
         return;
     }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+    const size_t inv_tail_base = (size_t)10u * stride;
+#else
     const size_t inv_tail_base = (size_t)8u * stride;
+#endif
     Fe256 inv_all;
     if (__builtin_expect(params.pref_valid != 0u, 1)) {
         uint4 lo = w_pts[inv_tail_base + (size_t)idx_base];
@@ -4406,7 +4464,11 @@ void k_walk_batch_sm61(
         uint32_t idx = idx_base;
         #pragma unroll 1
         for (uint32_t b = 0u; b < b_th; ++b, idx += n_threads_grid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+            uint32_t hw   = __ldcs(hot128_slot_m1(w_pts, idx)).w;
+#else
             uint32_t hw   = __ldcs(&w_hot128[idx]).w;
+#endif
             Fe256    wx   = load_pts<KNG_LAYOUT_M1_LINEAR>(w_pts, KNG_PTS_WX, stride, idx);
             uint32_t mode = kng_hot_mode(hw);
             Fe256 dx = fe_one_dev();
@@ -4433,12 +4495,16 @@ void k_walk_batch_sm61(
         ? params.micro_dp_hi : params.dp_thresh_hi;
     const size_t wy_base_off   = (size_t)KNG_PTS_WY   * stride;
     const size_t pref_base_off = (size_t)KNG_PTS_PREF * stride;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
-    /* Blackwell DC sm_100 (8 TB/s HBM3e) & Ampere DC sm_80 (2 TB/s HBM2e): plain streaming .cs/.wt without persisting-L2 thrash! */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
+    /* Blackwell DC sm_100 (8 TB/s HBM3e), Hopper sm_90 (3.35 TB/s HBM3), & Ampere DC sm_80 (2 TB/s HBM2e): streaming without persisting-L2 thrash! */
     auto ld_u4_stream = [](const uint4 *ptr) -> uint4 {
         uint4 v;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
         asm("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
             : "l"(ptr));
 #else
@@ -4453,6 +4519,9 @@ void k_walk_batch_sm61(
         asm volatile("st.global.cg.v4.u32 [%0], {%1,%2,%3,%4};"
             :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
             : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 #else
         asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
             :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
@@ -4499,7 +4568,10 @@ void k_walk_batch_sm61(
     };
 #endif
     auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        uint4 lo = ld_u4_stream(ptr);
+        uint4 hi = ld_u4_stream(ptr + 32u);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + (size_t)stride);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4513,7 +4585,10 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_off_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        st_u4_stream(ptr,       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        st_u4_stream(ptr + 32u, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4525,7 +4600,10 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_pts_cs_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        uint4 lo = ld_u4_stream(ptr);
+        uint4 hi = ld_u4_stream(ptr + 32u);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + (size_t)stride);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4539,7 +4617,10 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_wt_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        st_u4_stream(ptr,       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        st_u4_stream(ptr + 32u, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4551,7 +4632,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_hot128_ptr = [&](const uint4 *ptr) -> uint4 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
         return ld_u4_stream(ptr);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         return ld_u4_pol(ptr, pol_hot);
@@ -4560,7 +4641,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto store_hot128_ptr = [&](uint4 *ptr, uint4 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr, v);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         st_u4_pol(ptr, v, pol_hot);
@@ -4578,7 +4659,17 @@ void k_walk_batch_sm61(
         const bool dir_down = (((params.pref_parity + batch) & 1u) == 0u);
         const uint32_t b_start  = dir_down ? (b_th - 1u) : 0u;
         uint32_t idx_step = dir_down ? (0u - n_threads_grid) : n_threads_grid;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+        int64_t  bstep_pts = dir_down ? -((int64_t)(n_threads_grid >> 5u) * 4096LL) : ((int64_t)(n_threads_grid >> 5u) * 4096LL);
+        asm("" : "+r"(idx_step), "+l"(bstep_pts));
+
+        uint32_t idx_cur = b_start * n_threads_grid + idx_base;
+        uint4 *ptr_pts   = w_pts + ((size_t)(idx_cur >> 5u) << 8u) + (size_t)(idx_cur & 31u);
+
+        uint4 hot = load_hot128_ptr(ptr_pts + 192u);
+        Fe256 wx  = load_pts_cs_ptr(ptr_pts);
+        Fe256 p   = (b_th > 1u) ? load_pts_off_ptr(ptr_pts + 128u) : fe_one_dev();
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         int64_t  bstep_u4 = dir_down ? -((int64_t)n_threads_grid * 16LL) : ((int64_t)n_threads_grid * 16LL);
         asm("" : "+r"(idx_step), "+l"(bstep_u4));
 
@@ -4601,7 +4692,12 @@ void k_walk_batch_sm61(
         #pragma unroll 1
         for (uint32_t s = 0u; s < b_th; ++s) {
             const uint32_t idx = idx_cur;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+            uint4 *const cur_wx   = ptr_pts;
+            uint4 *const cur_wy   = ptr_pts + 64u;
+            uint4 *const cur_pref = ptr_pts + 128u;
+            uint4 *const cur_hot  = ptr_pts + 192u;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
             uint4 *const cur_wx   = ptr_wx;
             uint4 *cur_wy;
             asm("add.u64 %0, %1, %2;" : "=l"(cur_wy) : "l"(cur_wx), "l"(wy_bytes));
@@ -4644,7 +4740,7 @@ void k_walk_batch_sm61(
             }
 
             /* Issue inv_next = inv_all*dx FIRST (dx already in regs!) so p's latency is 100% hidden! */
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
             Fe256 inv_next = fe_mul_walk(inv_all, dx);
             Fe256 inv_b    = fe_mul_walk(inv_all, p);
             inv_all        = inv_next;
@@ -4672,6 +4768,21 @@ void k_walk_batch_sm61(
                 Fe256 lam2 = fe_sqr_walk(lam);
                 rx         = fe_sub2_norm(lam2, wx, ld_smem_jx(j_idx));
                 store_pts_wt_ptr(cur_wx, rx);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                if (__builtin_expect(s + 1u < b_th, 1)) {
+                    const uint4 *nxt;
+                    asm("add.s64 %0, %1, %2;" : "=l"(nxt) : "l"(ptr_pts), "l"(bstep_pts));
+                    asm volatile(
+                        "prefetch.global.L2 [%0];\n\t"
+                        "prefetch.global.L2 [%0+512];\n\t"
+                        "prefetch.global.L2 [%0+1024];\n\t"
+                        "prefetch.global.L2 [%0+1536];\n\t"
+                        "prefetch.global.L2 [%0+2048];\n\t"
+                        "prefetch.global.L2 [%0+2560];\n\t"
+                        "prefetch.global.L2 [%0+3072];\n\t"
+                        :: "l"(nxt));
+                }
+#endif
                 Fe256 ry   = fe_sub_opt(fe_mul_walk(lam, fe_sub_opt(wx, rx)), wy);
                 fe_norm_inplace(ry);
                 uint32_t y_odd = ry.d[0] & 1u;
@@ -4828,7 +4939,18 @@ void k_walk_batch_sm61(
 
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 idx_cur += idx_step;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+                asm("add.s64 %0, %0, %1;\n\t"
+                    : "+l"(ptr_pts)
+                    : "l"(bstep_pts));
+                hot = load_hot128_ptr(ptr_pts + 192u);
+                wx  = load_pts_cs_ptr(ptr_pts);
+                if (__builtin_expect(s + 2u < b_th, 1)) {
+                    p = load_pts_off_ptr(ptr_pts + 128u);
+                } else {
+                    p = fe_one_dev();
+                }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                 asm("add.s64 %0, %0, %3;\n\t"
                     "add.s64 %1, %1, %3;\n\t"
                     "add.s64 %2, %2, %3;\n\t"
@@ -4839,7 +4961,7 @@ void k_walk_batch_sm61(
                 if (__builtin_expect(s + 2u < b_th, 1)) {
                     p = load_pts_off_ptr(ptr_pref);
                 }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
                 else {
                     p = fe_one_dev();
                 }
@@ -4851,7 +4973,7 @@ void k_walk_batch_sm61(
             }
 
             Fe256 ndx;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
             {
                 uint32_t nj = (rx.d[2] ^ (rx.d[3] * 0x9e3779b9u)) & 511u;
                 if (__builtin_expect((next_mode == KNG_MODE_CANON_ESC || next_esc2 != 0u) && keep_next != 0u, 0)) {
@@ -4878,7 +5000,7 @@ void k_walk_batch_sm61(
             }
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
             if (__builtin_expect(s != 0u, 1)) {
                 store_pts_off_ptr(cur_pref, acc_next);
             }
@@ -4930,6 +5052,7 @@ struct CudaBackendCtx {
     size_t                meta_words;
     uint64_t              batch_base;
     bool                  enable_micro_dp;
+    bool                  m1_warp_tiled_pts;
     bool                  pref_valid;
     uint32_t              pref_parity;
     uint32_t              jlog_phase;
@@ -4979,7 +5102,7 @@ __global__ void k_init_dead_walkers(
     w_meta[(size_t)KNG_META_RNG_HI * nw + idx] = rhi;
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
         (void)w_hot64;
-        w_hot128[idx] = kng_hot_dead_u4();
+        *hot128_slot_m1(w_hot128, idx) = kng_hot_dead_u4();
     } else {
         w_hot128[idx] = make_uint4(0u, 0u, 0u, 0u);
         w_hot64[idx]  = kng_hot64_dead();
@@ -5089,7 +5212,7 @@ static KngLayoutMode cuda_select_layout_mode(
      *   - sm_90 Hopper H100/H200 HBM3 (10.52 Gops/s at b_th=22 vs 9.18 on m=1) */
     const bool has_large_l2 = (l2_cache_bytes >= 24ULL * 1024ULL * 1024ULL);
     const bool prefer_m1 = (cc_major < 7u) ||
-                           (cc_major >= 10u) ||
+                           (cc_major >= 9u) ||
                            (cc_major == 8u && cc_minor == 0u) ||
                            (cc_major == 8u && cc_minor == 9u && has_large_l2);
     KngLayoutMode mode = prefer_m1 ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
@@ -5225,9 +5348,10 @@ static CudaArchProfile cuda_select_arch_profile(
         p.profile_name  = "sm_89-ada";
         p.is_tuned      = true;
     } else if (cc_major == 9u) {
+        /* Hopper H100/H200 (sm_90, 3.35+ TB/s HBM3, 50 MiB L2): m=1 HBM3 streaming (5.0M+1S, 0 SHFL/jlog). */
         p.block_threads = 512u;
         p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL)
+            ? 1024u
             : (has_large_l2 ? cuda_l2_b_th_m2_hopper(sm_count, l2_cache_bytes)
                             : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes));
         p.profile_name  = "sm_90-hopper";
@@ -5534,12 +5658,15 @@ static void *cuda_create(
     ctx->layout_mode     = layout_mode;
     ctx->block_threads   = block_threads;
     ctx->batch_base      = 0ULL;
-    ctx->enable_micro_dp = opts->enable_micro_dp;
+    ctx->enable_micro_dp   = opts->enable_micro_dp;
+    ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR &&
+                              sel->compute_major == 9u && sel->compute_minor == 0u);
     ctx->puzzle          = *puzzle;
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
     if (sel->compute_major >= 8u && sel->compute_major != 10u &&
+        sel->compute_major != 9u &&
         !(sel->compute_major == 8u && sel->compute_minor == 0u)) {
         int persist_l2 = 0;
         if (cudaDeviceGetAttribute(&persist_l2, cudaDevAttrMaxPersistingL2CacheSize, ctx->device_index) == cudaSuccess &&
@@ -5630,7 +5757,8 @@ static void *cuda_create(
     ctx->grid_blocks = grid_blocks;
     ctx->pts_words   = (size_t)nw * KNG_WALKER_PTS_WORDS_PER_WALKER;
     ctx->meta_words  = (size_t)nw * KNG_WALKER_META_WORDS;
-    pts_alloc_words  = ctx->pts_words + (size_t)ctx->grid_blocks * block_threads * 8u;
+    pts_alloc_words  = (ctx->m1_warp_tiled_pts ? ((size_t)nw * 40u) : ctx->pts_words)
+                     + (size_t)ctx->grid_blocks * block_threads * 8u;
 
     if (out_selected_dev) {
         *out_selected_dev = *sel;
@@ -5643,7 +5771,9 @@ static void *cuda_create(
     CUDA_CHECK_PTR(cudaMalloc(&ctx->d_sched, tables->sched_word_count * sizeof(uint32_t)));
     CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_pts, pts_alloc_words * sizeof(uint32_t)));
     CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_meta, ctx->meta_words * sizeof(uint32_t)));
-    CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_hot128, (size_t)nw * sizeof(uint4)));
+    if (!ctx->m1_warp_tiled_pts) {
+        CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_hot128, (size_t)nw * sizeof(uint4)));
+    }
     if (is_m1) {
         CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_shi32, (size_t)nw * sizeof(int32_t)));
         CUDA_CHECK_PTR(cudaMemset(ctx->d_w_shi32, 0, (size_t)nw * sizeof(int32_t)));
@@ -5666,8 +5796,9 @@ static void *cuda_create(
     CUDA_CHECK_PTR(cudaMemset(ctx->d_dp_out, 0, 32u));
 
     if (is_m1) {
+        uint4 *hot_dst = ctx->m1_warp_tiled_pts ? ctx->d_w_pts : ctx->d_w_hot128;
         k_init_dead_walkers<KNG_LAYOUT_M1_LINEAR><<<(nw + 255u) / 256u, 256u, 0, ctx->stream>>>(
-            nw, seed, dead_flags, ctx->d_w_meta, ctx->d_w_hot128, NULL);
+            nw, seed, dead_flags, ctx->d_w_meta, hot_dst, NULL);
     } else {
         k_init_dead_walkers<KNG_LAYOUT_M2_TILED_JLOG><<<(nw + 255u) / 256u, 256u, 0, ctx->stream>>>(
             nw, seed, dead_flags, ctx->d_w_meta, ctx->d_w_hot128, ctx->d_w_hot64);
@@ -5681,6 +5812,52 @@ fail:
     return NULL;
 }
 
+static bool cuda_copy_hot128_tiled(
+    CudaBackendCtx *ctx,
+    uint32_t dev_off,
+    uint32_t cnt,
+    uint4 *h_hot,
+    bool is_upload
+) {
+    uint32_t pos = dev_off;
+    uint32_t end = dev_off + cnt;
+    uint32_t head_rem = pos & 31u;
+    if (head_rem != 0u) {
+        uint32_t take = 32u - head_rem;
+        if (take > end - pos) take = end - pos;
+        uint4 *dev_p = ctx->d_w_pts + ((size_t)(pos >> 5u) << 8u) + 192u + head_rem;
+        if (is_upload) {
+            CUDA_CHECK(cudaMemcpy(dev_p, h_hot + (pos - dev_off), (size_t)take * sizeof(uint4), cudaMemcpyHostToDevice));
+        } else {
+            CUDA_CHECK(cudaMemcpy(h_hot + (pos - dev_off), dev_p, (size_t)take * sizeof(uint4), cudaMemcpyDeviceToHost));
+        }
+        pos += take;
+    }
+    uint32_t full_warps = (end - pos) >> 5u;
+    if (full_warps > 0u) {
+        uint4 *dev_p = ctx->d_w_pts + ((size_t)(pos >> 5u) << 8u) + 192u;
+        uint4 *hst_p = h_hot + (pos - dev_off);
+        if (is_upload) {
+            CUDA_CHECK(cudaMemcpy2D(dev_p, 256u * sizeof(uint4), hst_p, 32u * sizeof(uint4),
+                                    32u * sizeof(uint4), full_warps, cudaMemcpyHostToDevice));
+        } else {
+            CUDA_CHECK(cudaMemcpy2D(hst_p, 32u * sizeof(uint4), dev_p, 256u * sizeof(uint4),
+                                    32u * sizeof(uint4), full_warps, cudaMemcpyDeviceToHost));
+        }
+        pos += full_warps * 32u;
+    }
+    if (pos < end) {
+        uint32_t take = end - pos;
+        uint4 *dev_p = ctx->d_w_pts + ((size_t)(pos >> 5u) << 8u) + 192u;
+        if (is_upload) {
+            CUDA_CHECK(cudaMemcpy(dev_p, h_hot + (pos - dev_off), (size_t)take * sizeof(uint4), cudaMemcpyHostToDevice));
+        } else {
+            CUDA_CHECK(cudaMemcpy(h_hot + (pos - dev_off), dev_p, (size_t)take * sizeof(uint4), cudaMemcpyDeviceToHost));
+        }
+    }
+    return true;
+}
+
 static bool cuda_upload_pts_range(
     CudaBackendCtx *ctx,
     uint32_t walker_offset,
@@ -5689,7 +5866,7 @@ static bool cuda_upload_pts_range(
 ) {
     const uint32_t nw = ctx->num_walkers;
     const uint4 *src_u4 = (const uint4 *)pts_words;
-    if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
+    if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR && !ctx->m1_warp_tiled_pts) {
         for (uint32_t pl = 0u; pl < 8u; ++pl) {
             CUDA_CHECK(cudaMemcpy(
                 ctx->d_w_pts + (size_t)pl * nw + walker_offset,
@@ -5700,32 +5877,44 @@ static bool cuda_upload_pts_range(
         return true;
     }
 
+    const uint32_t tile_planes = ctx->m1_warp_tiled_pts ? 8u : 4u;
+    const uint32_t copy_planes = ctx->m1_warp_tiled_pts ? 6u : 4u;
+    const uint32_t warp_u4     = tile_planes * 32u;
+    static const uint32_t m1_tile_src[6] = { 0u, 1u, 2u, 3u, 6u, 7u };
     uint32_t tile_w0 = walker_offset & ~31u;
     uint32_t tile_w1 = (walker_offset + walker_count + 31u) & ~31u;
     uint32_t max_span = (tile_w1 - tile_w0 < CUDA_XFER_CHUNK_WALKERS)
         ? (tile_w1 - tile_w0) : CUDA_XFER_CHUNK_WALKERS;
-    uint4 *h_tile = (uint4 *)malloc((size_t)max_span * 4u * sizeof(uint4));
+    uint4 *h_tile = (uint4 *)malloc((size_t)max_span * tile_planes * sizeof(uint4));
     if (!h_tile) return false;
 
     for (uint32_t c0 = tile_w0; c0 < tile_w1; c0 += CUDA_XFER_CHUNK_WALKERS) {
         uint32_t c1 = (tile_w1 - c0 < CUDA_XFER_CHUNK_WALKERS)
             ? tile_w1 : (c0 + CUDA_XFER_CHUNK_WALKERS);
         uint32_t span = c1 - c0;
-        if (c0 < walker_offset) {
-            if (cudaMemcpy(h_tile, ctx->d_w_pts + (size_t)c0 * 4u,
-                           128u * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (ctx->m1_warp_tiled_pts) {
+            if (cudaMemcpy(h_tile, ctx->d_w_pts + (size_t)c0 * tile_planes,
+                           (size_t)span * tile_planes * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 free(h_tile);
                 return false;
             }
-        }
-        if (c1 > walker_offset + walker_count) {
-            uint32_t tail_tile_w = c1 - 32u;
-            if (!(c0 < walker_offset && tail_tile_w == c0)) {
-                if (cudaMemcpy(h_tile + (size_t)(tail_tile_w - c0) * 4u,
-                               ctx->d_w_pts + (size_t)tail_tile_w * 4u,
-                               128u * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        } else {
+            if (c0 < walker_offset) {
+                if (cudaMemcpy(h_tile, ctx->d_w_pts + (size_t)c0 * tile_planes,
+                               (size_t)warp_u4 * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
                     free(h_tile);
                     return false;
+                }
+            }
+            if (c1 > walker_offset + walker_count) {
+                uint32_t tail_tile_w = c1 - 32u;
+                if (!(c0 < walker_offset && tail_tile_w == c0)) {
+                    if (cudaMemcpy(h_tile + (size_t)(tail_tile_w - c0) * tile_planes,
+                                   ctx->d_w_pts + (size_t)tail_tile_w * tile_planes,
+                                   (size_t)warp_u4 * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        free(h_tile);
+                        return false;
+                    }
                 }
             }
         }
@@ -5734,18 +5923,30 @@ static bool cuda_upload_pts_range(
         for (uint32_t w = fill_lo; w < fill_hi; ++w) {
             uint32_t j_tile = w - c0;
             uint32_t src_i  = w - walker_offset;
-            size_t dst_base = ((size_t)(j_tile >> 5u) << 7u) + (size_t)(j_tile & 31u);
-            for (uint32_t pl = 0u; pl < 4u; ++pl) {
-                h_tile[dst_base + ((size_t)pl << 5u)] = src_u4[(size_t)pl * walker_count + src_i];
+            size_t dst_base = (size_t)(j_tile >> 5u) * warp_u4 + (size_t)(j_tile & 31u);
+            for (uint32_t pl = 0u; pl < copy_planes; ++pl) {
+                uint32_t src_pl = ctx->m1_warp_tiled_pts ? m1_tile_src[pl] : pl;
+                h_tile[dst_base + ((size_t)pl << 5u)] = src_u4[(size_t)src_pl * walker_count + src_i];
             }
         }
-        if (cudaMemcpy(ctx->d_w_pts + (size_t)c0 * 4u, h_tile,
-                       (size_t)span * 4u * sizeof(uint4), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(ctx->d_w_pts + (size_t)c0 * tile_planes, h_tile,
+                       (size_t)span * tile_planes * sizeof(uint4), cudaMemcpyHostToDevice) != cudaSuccess) {
             free(h_tile);
             return false;
         }
     }
     free(h_tile);
+
+    if (ctx->m1_warp_tiled_pts) {
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            CUDA_CHECK(cudaMemcpy(
+                ctx->d_w_pts + (size_t)(8u + i) * nw + walker_offset,
+                src_u4 + (size_t)(4u + i) * walker_count,
+                (size_t)walker_count * sizeof(uint4),
+                cudaMemcpyHostToDevice));
+        }
+        return true;
+    }
 
     for (uint32_t pl = 4u; pl < 8u; ++pl) {
         CUDA_CHECK(cudaMemcpy(
@@ -5827,8 +6028,15 @@ static bool cuda_upload_meta_range(
                 0u);
         }
 
-        CUDA_CHECK_PTR(cudaMemcpy(ctx->d_w_hot128 + dev_off, h_hot,
-                                  (size_t)cnt * sizeof(uint4), cudaMemcpyHostToDevice));
+        if (ctx->m1_warp_tiled_pts) {
+            if (!cuda_copy_hot128_tiled(ctx, dev_off, cnt, h_hot, true)) {
+                free(h_hot); free(h_hot64); free(h_shi); free(h_rare);
+                return false;
+            }
+        } else {
+            CUDA_CHECK_PTR(cudaMemcpy(ctx->d_w_hot128 + dev_off, h_hot,
+                                      (size_t)cnt * sizeof(uint4), cudaMemcpyHostToDevice));
+        }
         if (is_m1) {
             CUDA_CHECK_PTR(cudaMemcpy(ctx->d_w_shi32 + dev_off, h_shi,
                                       (size_t)cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -5897,7 +6105,7 @@ static bool cuda_download_pts_range(
 ) {
     const uint32_t nw = ctx->num_walkers;
     uint4 *dst_u4 = (uint4 *)pts_words;
-    if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
+    if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR && !ctx->m1_warp_tiled_pts) {
         for (uint32_t pl = 0u; pl < 8u; ++pl) {
             CUDA_CHECK(cudaMemcpy(
                 dst_u4 + (size_t)pl * walker_count,
@@ -5908,19 +6116,23 @@ static bool cuda_download_pts_range(
         return true;
     }
 
+    const uint32_t tile_planes = ctx->m1_warp_tiled_pts ? 8u : 4u;
+    const uint32_t copy_planes = ctx->m1_warp_tiled_pts ? 6u : 4u;
+    const uint32_t warp_u4     = tile_planes * 32u;
+    static const uint32_t m1_tile_dst[6] = { 0u, 1u, 2u, 3u, 6u, 7u };
     uint32_t tile_w0 = walker_offset & ~31u;
     uint32_t tile_w1 = (walker_offset + walker_count + 31u) & ~31u;
     uint32_t max_span = (tile_w1 - tile_w0 < CUDA_XFER_CHUNK_WALKERS)
         ? (tile_w1 - tile_w0) : CUDA_XFER_CHUNK_WALKERS;
-    uint4 *h_tile = (uint4 *)malloc((size_t)max_span * 4u * sizeof(uint4));
+    uint4 *h_tile = (uint4 *)malloc((size_t)max_span * tile_planes * sizeof(uint4));
     if (!h_tile) return false;
 
     for (uint32_t c0 = tile_w0; c0 < tile_w1; c0 += CUDA_XFER_CHUNK_WALKERS) {
         uint32_t c1 = (tile_w1 - c0 < CUDA_XFER_CHUNK_WALKERS)
             ? tile_w1 : (c0 + CUDA_XFER_CHUNK_WALKERS);
         uint32_t span = c1 - c0;
-        if (cudaMemcpy(h_tile, ctx->d_w_pts + (size_t)c0 * 4u,
-                       (size_t)span * 4u * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpy(h_tile, ctx->d_w_pts + (size_t)c0 * tile_planes,
+                       (size_t)span * tile_planes * sizeof(uint4), cudaMemcpyDeviceToHost) != cudaSuccess) {
             free(h_tile);
             return false;
         }
@@ -5929,13 +6141,25 @@ static bool cuda_download_pts_range(
         for (uint32_t w = fill_lo; w < fill_hi; ++w) {
             uint32_t j_tile = w - c0;
             uint32_t dst_i  = w - walker_offset;
-            size_t src_base = ((size_t)(j_tile >> 5u) << 7u) + (size_t)(j_tile & 31u);
-            for (uint32_t pl = 0u; pl < 4u; ++pl) {
-                dst_u4[(size_t)pl * walker_count + dst_i] = h_tile[src_base + ((size_t)pl << 5u)];
+            size_t src_base = (size_t)(j_tile >> 5u) * warp_u4 + (size_t)(j_tile & 31u);
+            for (uint32_t pl = 0u; pl < copy_planes; ++pl) {
+                uint32_t dst_pl = ctx->m1_warp_tiled_pts ? m1_tile_dst[pl] : pl;
+                dst_u4[(size_t)dst_pl * walker_count + dst_i] = h_tile[src_base + ((size_t)pl << 5u)];
             }
         }
     }
     free(h_tile);
+
+    if (ctx->m1_warp_tiled_pts) {
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            CUDA_CHECK(cudaMemcpy(
+                dst_u4 + (size_t)(4u + i) * walker_count,
+                ctx->d_w_pts + (size_t)(8u + i) * nw + walker_offset,
+                (size_t)walker_count * sizeof(uint4),
+                cudaMemcpyDeviceToHost));
+        }
+        return true;
+    }
 
     for (uint32_t pl = 4u; pl < 8u; ++pl) {
         CUDA_CHECK(cudaMemcpy(
@@ -5980,8 +6204,15 @@ static bool cuda_download_meta_range(
             ? (walker_count - rel) : CUDA_XFER_CHUNK_WALKERS;
         uint32_t dev_off = walker_offset + rel;
 
-        CUDA_CHECK_PTR(cudaMemcpy(h_hot, ctx->d_w_hot128 + dev_off,
-                                  (size_t)cnt * sizeof(uint4), cudaMemcpyDeviceToHost));
+        if (ctx->m1_warp_tiled_pts) {
+            if (!cuda_copy_hot128_tiled(ctx, dev_off, cnt, h_hot, false)) {
+                free(h_hot); free(h_hot64); free(h_shi); free(h_rare);
+                return false;
+            }
+        } else {
+            CUDA_CHECK_PTR(cudaMemcpy(h_hot, ctx->d_w_hot128 + dev_off,
+                                      (size_t)cnt * sizeof(uint4), cudaMemcpyDeviceToHost));
+        }
         if (is_m1) {
             CUDA_CHECK_PTR(cudaMemcpy(h_shi, ctx->d_w_shi32 + dev_off,
                                       (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -6120,9 +6351,10 @@ static bool cuda_mark_range_dead(
     }
     uint32_t blocks = (walker_count + 255u) / 256u;
     if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
+        uint4 *hot_dst = ctx->m1_warp_tiled_pts ? ctx->d_w_pts : ctx->d_w_hot128;
         k_mark_range_dead<KNG_LAYOUT_M1_LINEAR><<<blocks, 256u, 0, ctx->stream>>>(
             ctx->num_walkers, walker_offset, walker_count,
-            ctx->d_w_meta, ctx->d_w_hot128, NULL, NULL, ctx->d_w_shi32, ctx->d_w_rare);
+            ctx->d_w_meta, hot_dst, NULL, NULL, ctx->d_w_shi32, ctx->d_w_rare);
     } else {
         k_mark_range_dead<KNG_LAYOUT_M2_TILED_JLOG><<<blocks, 256u, 0, ctx->stream>>>(
             ctx->num_walkers, walker_offset, walker_count,
