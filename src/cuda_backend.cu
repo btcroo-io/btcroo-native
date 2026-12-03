@@ -4421,7 +4421,21 @@ void k_walk_batch_sm61(
         ? params.micro_dp_hi : params.dp_thresh_hi;
     const size_t wy_base_off   = (size_t)KNG_PTS_WY   * stride;
     const size_t pref_base_off = (size_t)KNG_PTS_PREF * stride;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+    /* Blackwell DC sm_100 (8 TB/s HBM3e, 17.4 GiB >> 126.5 MiB L2): plain streaming .cs without L2::256B overfetch or persisting-L2 thrash! */
+    auto ld_u4_stream = [](const uint4 *ptr) -> uint4 {
+        uint4 v;
+        asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr));
+        return v;
+    };
+    auto st_u4_stream = [](uint4 *ptr, uint4 v) {
+        asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+            : "memory");
+    };
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     /* Blackwell sm_120 m=1 exact block-granular persisting + normal L2 bin-packing (0 hot-loop cost!):
      * - WX + WY go into L2::evict_last (persisting L2).
      * - Any remaining persisting L2 budget packs contiguous blocks of hot128 (and then PREF) via L2::evict_last!
@@ -4461,7 +4475,10 @@ void k_walk_batch_sm61(
     };
 #endif
     auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        uint4 lo = ld_u4_stream(ptr);
+        uint4 hi = ld_u4_stream(ptr + (size_t)stride);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         uint4 lo = ld_u4_pol(ptr,                  pol_pref);
         uint4 hi = ld_u4_pol(ptr + (size_t)stride, pol_pref);
 #else
@@ -4472,7 +4489,10 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_off_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         st_u4_pol(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_pref);
         st_u4_pol(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_pref);
 #else
@@ -4481,7 +4501,10 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_pts_cs_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        uint4 lo = ld_u4_stream(ptr);
+        uint4 hi = ld_u4_stream(ptr + (size_t)stride);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         uint4 lo = ld_u4_pol(ptr,                  pol_last);
         uint4 hi = ld_u4_pol(ptr + (size_t)stride, pol_last);
 #else
@@ -4492,7 +4515,10 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_wt_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         st_u4_pol(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_last);
         st_u4_pol(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_last);
 #else
@@ -4501,14 +4527,18 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_hot128_ptr = [&](const uint4 *ptr) -> uint4 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        return ld_u4_stream(ptr);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         return ld_u4_pol(ptr, pol_hot);
 #else
         return __ldcs(ptr);
 #endif
     };
     auto store_hot128_ptr = [&](uint4 *ptr, uint4 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+        st_u4_stream(ptr, v);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         st_u4_pol(ptr, v, pol_hot);
 #else
         __stwt(ptr, v);
@@ -4590,6 +4620,11 @@ void k_walk_batch_sm61(
             }
 
             /* Issue inv_next = inv_all*dx FIRST (dx already in regs!) so p's latency is 100% hidden! */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+            Fe256 inv_next = fe_mul_walk(inv_all, dx);
+            Fe256 inv_b    = fe_mul_walk(inv_all, p);
+            inv_all        = inv_next;
+#else
             Fe256 inv_b;
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 Fe256 inv_next = fe_mul_walk(inv_all, dx);
@@ -4598,6 +4633,7 @@ void k_walk_batch_sm61(
             } else {
                 inv_b          = inv_all;
             }
+#endif
 
             Fe256    rx;
             uint32_t next_mode = KNG_MODE_DEAD;
@@ -4779,6 +4815,11 @@ void k_walk_batch_sm61(
                 if (__builtin_expect(s + 2u < b_th, 1)) {
                     p = load_pts_off_ptr(ptr_pref);
                 }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+                else {
+                    p = fe_one_dev();
+                }
+#endif
 #else
                 hot = load_hot128_ptr(w_hot128 + (size_t)idx_cur);
                 wx  = load_pts_cs_ptr(w_pts + (size_t)idx_cur);
@@ -4786,6 +4827,19 @@ void k_walk_batch_sm61(
             }
 
             Fe256 ndx;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+            {
+                uint32_t nj = (rx.d[2] ^ (rx.d[3] * 0x9e3779b9u)) & 511u;
+                if (__builtin_expect((next_mode == KNG_MODE_CANON_ESC || next_esc2 != 0u) && keep_next != 0u, 0)) {
+                    nj = compute_j_idx(rx, next_mode, next_esc2, idx);
+                }
+                ndx = fe_sub_opt(ld_smem_jx(nj), rx);
+                ndx.d[0] |= (fe_is_zero_dev(ndx) ? 1u : 0u);
+                if (__builtin_expect(keep_next == 0u, 0)) {
+                    ndx = fe_one_dev();
+                }
+            }
+#else
             if (__builtin_expect(keep_next != 0u, 1)) {
                 uint32_t nj = compute_j_idx(rx, next_mode, next_esc2, idx);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4798,13 +4852,21 @@ void k_walk_batch_sm61(
             } else {
                 ndx = fe_one_dev();
             }
+#endif
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+            if (__builtin_expect(s != 0u, 1)) {
+                store_pts_off_ptr(cur_pref, acc_next);
+            }
+            acc_next = fe_mul_walk_inl(acc_next, ndx);
+#else
             if (__builtin_expect(s == 0u, 0)) {
                 acc_next = ndx;
             } else {
                 store_pts_off_ptr(cur_pref, acc_next);
                 acc_next = fe_mul_walk_inl(acc_next, ndx);
             }
+#endif
         }
 
         inv_all = block_batch_inv_walk<BLOCK_THREADS>(acc_next, s_warp_roots);
@@ -5147,11 +5209,10 @@ static CudaArchProfile cuda_select_arch_profile(
         p.profile_name  = "sm_90-hopper";
         p.is_tuned      = (cc_minor == 0u);
     } else if (cc_major == 10u) {
-        /* B200/GB200 (sm_100, 8 TB/s HBM3e): m=1 linear streams HBM3e compute-bound (~52% mem util)
-         * at 15.10 Gops/s (25.9 ms max slice, 0 B spills); VRAM budget auto-clamps on smaller parts. */
+        /* B200/GB200 (sm_100, 8 TB/s HBM3e): test b_th=2048 (155M walkers, 17.4 GiB / 180 GiB HBM3e). */
         p.block_threads = 512u;
         p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? 512u
+            ? 2048u
             : 256u;
         p.profile_name  = "sm_100-blackwell-dc";
         p.is_tuned      = (cc_minor == 0u);
@@ -5454,7 +5515,7 @@ static void *cuda_create(
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
-    if (sel->compute_major >= 8u) {
+    if (sel->compute_major >= 8u && sel->compute_major != 10u) {
         int persist_l2 = 0;
         if (cudaDeviceGetAttribute(&persist_l2, cudaDevAttrMaxPersistingL2CacheSize, ctx->device_index) == cudaSuccess &&
             persist_l2 > 0) {
