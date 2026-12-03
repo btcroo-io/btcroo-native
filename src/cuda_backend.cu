@@ -4937,6 +4937,11 @@ void k_walk_batch_sm61(
                 store_hot128_ptr(cur_hot, kng_hot_dead_u4());
             }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+            if (__builtin_expect(s != 0u, 1)) {
+                store_pts_off_ptr(cur_pref, acc_next);
+            }
+#endif
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 idx_cur += idx_step;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
@@ -5000,7 +5005,9 @@ void k_walk_batch_sm61(
             }
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+            acc_next = fe_mul_walk_inl(acc_next, ndx);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
             if (__builtin_expect(s != 0u, 1)) {
                 store_pts_off_ptr(cur_pref, acc_next);
             }
