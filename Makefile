@@ -95,7 +95,7 @@ verify: $(VERIFY_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h inc
 	./verify_parity
 
 host: $(CLIENT_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
-	$(CC) $(CFLAGS) $(NET_CFLAGS) $(CLIENT_SRCS) -o kangaroo-native-host $(NET_LIBS) $(SYS_LIBS)
+	$(CC) $(CFLAGS) $(NET_CFLAGS) $(CLIENT_SRCS) -o btcroo-native-host $(NET_LIBS) $(SYS_LIBS)
 
 cuda: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/secp256k1_host.c  -o build_secp256k1_host.o
@@ -110,7 +110,7 @@ cuda: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h include
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/main.c            -o build_main.o
 	$(NVCC) $(NVCC_FLAGS) -c src/cuda_backend.cu -o build_cuda_backend.o
 	$(NVCC) -arch=$(ARCH) $(NVCC_LINK_EXTRA) $(CUDA_HOST_OBJS) build_cuda_backend.o \
-		-o kangaroo-native $(NET_LIBS) $(SYS_LIBS)
+		-o btcroo-native $(NET_LIBS) $(SYS_LIBS)
 
 cuda-fatbin: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/secp256k1_host.c  -o build_secp256k1_host.o
@@ -125,7 +125,7 @@ cuda-fatbin: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h 
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/main.c            -o build_main.o
 	$(NVCC) $(NVCC_FATBIN_FLAGS) -c src/cuda_backend.cu -o build_cuda_backend.o
 	$(NVCC) $(FATBIN_GENCODE) $(NVCC_LINK_EXTRA) $(CUDA_HOST_OBJS) build_cuda_backend.o \
-		-o kangaroo-native $(NET_LIBS) $(SYS_LIBS)
+		-o btcroo-native $(NET_LIBS) $(SYS_LIBS)
 
 clean:
-	rm -f verify_parity kangaroo-native-host kangaroo-native build_*.o
+	rm -f verify_parity btcroo-native-host btcroo-native kangaroo-native-host kangaroo-native build_*.o

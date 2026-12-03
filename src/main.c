@@ -39,7 +39,7 @@ static double monotonic_sec(void) {
 #endif
 
 /* ============================================================================
- * Kangaroo Native GPU Client CLI (Puzzle #140)
+ * BTCroo Native GPU Client CLI (Puzzle #140)
  *   - Pluggable GPU backend (`cuda` for NVIDIA sm_61..sm_120, `vulkan` AMD stub)
  *   - Ironclad read-only NVML thermal watchdog + WDDM TDR <= 28ms slice cap
  *   - Streaming atomic local checkpoint every 600s (0 cloud trail bandwidth)
@@ -132,7 +132,7 @@ typedef struct {
 
 static void print_usage(const char *prog) {
     printf(
-        "Kangaroo Native Client v%s\n"
+        "BTCroo Native Client v%s\n"
         "Usage: %s [options]\n"
         "\n"
         "Options:\n"
@@ -267,7 +267,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             print_usage(argv[0]);
             exit(0);
         } else if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
-            printf("kangaroo-native v%s\n", KNG_NATIVE_CLIENT_VERSION);
+            printf("btcroo-native v%s\n", KNG_NATIVE_CLIENT_VERSION);
             exit(0);
         } else if (strcmp(arg, "--address") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->address, sizeof(o->address), argv[++i], "--address")) return false;
@@ -1238,7 +1238,7 @@ int main(int argc, char **argv) {
     kng_puzzle_config_t puzzle;
     kng_puzzle_default_140(&puzzle);
 
-    printf("[init] Kangaroo Native Client v%s (epoch=%s, puzzle=%s)\n",
+    printf("[init] BTCroo Native Client v%s (epoch=%s, puzzle=%s)\n",
            KNG_NATIVE_CLIENT_VERSION, puzzle.epoch, puzzle.puzzle_id);
     printf("[init] Payout address: %s (%s)\n", owner_norm, opts.dry_run ? "DRY-RUN" : opts.pool_url);
 

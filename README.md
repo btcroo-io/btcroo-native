@@ -1,4 +1,4 @@
-# Kangaroo Native GPU Client (`native-client/`)
+# BTCroo Native GPU Client (`native-solver/`)
 
 Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (public-key-known interval DLP, epoch `p140-v3`), targeting **NVIDIA CUDA (`sm_61..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)** *(Phase 2, parked)*.
 
@@ -60,16 +60,16 @@ The canonical Design XIII schedule (`sched_xiii_bal_7200_nb128.k13`) is embedded
 
 ```bash
 # List detected GPUs (verify PCI bus ID & index):
-./kangaroo-native --list-devices
+./btcroo-native --list-devices
 
 # Single-GPU 15s offline benchmark (default balanced profile):
-./kangaroo-native --device 0 --profile balanced --offline-bench 15
+./btcroo-native --device 0 --profile balanced --offline-bench 15
 
 # Production pool run (single GPU, defaults to --pool https://api.btcroo.io):
-./kangaroo-native --address bc1q... --profile balanced
+./btcroo-native --address bc1q... --profile balanced
 
 # Multi-GPU rig (runs all NVIDIA GPUs under one supervisor with per-PCI checkpoints):
-./kangaroo-native --devices all --address bc1q... --profile rig --i-accept-rig-mode
+./btcroo-native --devices all --address bc1q... --profile rig --i-accept-rig-mode
 ```
 
 ## Pluggable AMD RX 9070 XT (Vulkan Compute) Architecture

@@ -7,7 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(awk -F'"' '/#define KNG_NATIVE_CLIENT_VERSION/ {print $2; exit}' "$ROOT_DIR/include/protocol.h")"
 BASE_IMAGE="${BASE_IMAGE:-nvidia/cuda:12.8.1-devel-ubuntu22.04}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
-PKG_NAME="kangaroo-native-v${VERSION}-linux-x86_64"
+PKG_NAME="btcroo-native-v${VERSION}-linux-x86_64"
 
 mkdir -p "$OUT_DIR"
 
@@ -20,7 +20,7 @@ docker run --rm \
   bash -euo pipefail -c '
     cp -a /src /tmp/build-src
     cd /tmp/build-src
-    rm -rf dist .git .auto build_*.o kangaroo-native kangaroo-native-host verify_parity
+    rm -rf dist .git .auto build_*.o btcroo-native btcroo-native-host kangaroo-native kangaroo-native-host verify_parity
     export PATH="/usr/local/cuda/bin:$PATH"
     nvcc --version | tail -n 2
     ldd --version | head -n 1
@@ -108,20 +108,20 @@ docker run --rm \
       }
     '\'' /tmp/ptxas_fatbin.log
 
-    strip --strip-unneeded ./kangaroo-native
-    echo "=== ldd ./kangaroo-native ==="
-    ldd ./kangaroo-native
+    strip --strip-unneeded ./btcroo-native
+    echo "=== ldd ./btcroo-native ==="
+    ldd ./btcroo-native
     echo "=== Max GLIBC symbol version ==="
-    readelf -V ./kangaroo-native | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 5
-    ./kangaroo-native --version
-    ./kangaroo-native --selftest
+    readelf -V ./btcroo-native | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 5
+    ./btcroo-native --version
+    ./btcroo-native --selftest
 
     # 4. Package release archive + SHA256SUMS.txt
-    PKG_NAME="kangaroo-native-v${RELEASE_VERSION}-linux-x86_64"
+    PKG_NAME="btcroo-native-v${RELEASE_VERSION}-linux-x86_64"
     mkdir -p "/tmp/${PKG_NAME}"
-    cp -a ./kangaroo-native ./README.md ./GPU_OPTIMIZATION_MATRIX.md "/tmp/${PKG_NAME}/"
+    cp -a ./btcroo-native ./README.md ./GPU_OPTIMIZATION_MATRIX.md "/tmp/${PKG_NAME}/"
     tar -C /tmp -czf "/out/${PKG_NAME}.tar.gz" "${PKG_NAME}"
-    cp -a ./kangaroo-native "/out/${PKG_NAME}"
+    cp -a ./btcroo-native "/out/${PKG_NAME}"
     (cd /out && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
     ls -lh "/out/${PKG_NAME}" "/out/${PKG_NAME}.tar.gz" "/out/SHA256SUMS.txt"
     cat /out/SHA256SUMS.txt

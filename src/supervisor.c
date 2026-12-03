@@ -511,7 +511,7 @@ void kng_sup_print_update_notice(const kng_client_version_info_t *vi) {
     } else {
         fprintf(stderr,
                 "\n------------------------------------------------------------------------\n"
-                "[update] A newer Kangaroo Native Client is available: v%s -> v%s\n"
+                "[update] A newer BTCroo Native Client is available: v%s -> v%s\n"
                 "[update] Download URL   : %s\n",
                 KNG_NATIVE_CLIENT_VERSION, latest, url);
         if (vi->release_notes[0]) {
@@ -559,7 +559,7 @@ static void resolve_self_exe(const char *argv0, char *out, size_t out_cap) {
     }
     (void)sz;
 #endif
-    snprintf(out, out_cap, "%s", (argv0 && argv0[0]) ? argv0 : "kangaroo-native");
+    snprintf(out, out_cap, "%s", (argv0 && argv0[0]) ? argv0 : "btcroo-native");
 }
 
 typedef enum {
@@ -1122,9 +1122,9 @@ int kng_supervisor_run(
     }
 
     char self_exe[4096];
-    resolve_self_exe((argc > 0) ? argv[0] : "kangaroo-native", self_exe, sizeof(self_exe));
+    resolve_self_exe((argc > 0) ? argv[0] : "btcroo-native", self_exe, sizeof(self_exe));
 
-    printf("[supervisor] Kangaroo Native Client v%s — managing %d '%s' GPU worker(s)\n",
+    printf("[supervisor] BTCroo Native Client v%s — managing %d '%s' GPU worker(s)\n",
            KNG_NATIVE_CLIENT_VERSION, num_workers, vt->engine_name);
     fflush(stdout);
 

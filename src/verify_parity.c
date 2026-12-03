@@ -1404,7 +1404,7 @@ int main(int argc, char **argv) {
         return test_lut_and_k13b(k13_path, true);
     }
 
-    printf("=== KANGAROO NATIVE CLIENT PARITY & SAFETY VERIFICATION ===\n");
+    printf("=== BTCROO NATIVE CLIENT PARITY & SAFETY VERIFICATION ===\n");
     int fails = 0;
     fails += test_lut_and_k13b(k13_path, false);
     fails += test_btc_vectors();

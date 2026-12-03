@@ -24,9 +24,9 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kangaroo-native-linux-x86_64
+          name: btcroo-native-linux-x86_64
           path: |
-            dist/kangaroo-native-v*-linux-x86_64.tar.gz
+            dist/btcroo-native-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -34,6 +34,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/kangaroo-native-v*-linux-x86_64.tar.gz
+            dist/btcroo-native-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
           generate_release_notes: true
