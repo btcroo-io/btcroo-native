@@ -259,7 +259,11 @@ __device__ __forceinline__ Fe256 fe_sub_opt(const Fe256 &a, const Fe256 &b) {
           "r"(b.d[4]), "r"(b.d[5]), "r"(b.d[6]), "r"(b.d[7])
     );
     if (__builtin_expect(b2 != 0u, 0)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+        asm volatile(
+#else
         asm(
+#endif
             "sub.cc.u32  %0, %0, 1;\n\t"
             "subc.cc.u32 %1, %1, 0;\n\t"
             "subc.cc.u32 %2, %2, 0;\n\t"
@@ -402,7 +406,11 @@ __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, co
     );
     if (__builtin_expect(b2 != 0u, 0)) {
         uint32_t br_top;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+        asm volatile(
+#else
         asm(
+#endif
             "sub.cc.u32  %0, %0, 1;\n\t"
             "subc.cc.u32 %1, %1, 0;\n\t"
             "subc.cc.u32 %2, %2, 0;\n\t"
@@ -413,7 +421,11 @@ __device__ __forceinline__ Fe256 fe_sub2_norm(const Fe256 &a, const Fe256 &b, co
             : "+r"(t2), "+r"(t3), "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7), "=r"(br_top)
         );
         if (__builtin_expect(br_top != 0u, 0)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+            asm volatile(
+#else
             asm(
+#endif
                 "sub.cc.u32 %0, %0, 977;\n\t"
                 "subc.u32   %1, %1, 1;\n\t"
                 : "+r"(t0), "+r"(t1)
@@ -2381,7 +2393,7 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t warp_id = tid >> 5u;
-#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 890) || (__CUDA_ARCH__ >= 1200))
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 800) || (__CUDA_ARCH__ == 890) || (__CUDA_ARCH__ >= 1200))
     /* Ada sm_89 & Blackwell sm_120 active-lane-gated 32-thread full-warp butterfly + 2-warp 8-way SafeGCD30:
      * Halves SafeGCD30 roots/block (32 -> 16, 4 -> 2 warps) AND power-gates redundant odd lanes across
      * steps 1..6 (224 -> 127 active thread-muls/warp, -43% butterfly ALU/RF dynamic energy at TDP cap)! */
@@ -4421,19 +4433,31 @@ void k_walk_batch_sm61(
         ? params.micro_dp_hi : params.dp_thresh_hi;
     const size_t wy_base_off   = (size_t)KNG_PTS_WY   * stride;
     const size_t pref_base_off = (size_t)KNG_PTS_PREF * stride;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
-    /* Blackwell DC sm_100 (8 TB/s HBM3e, 17.4 GiB >> 126.5 MiB L2): plain streaming .cs without L2::256B overfetch or persisting-L2 thrash! */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
+    /* Blackwell DC sm_100 (8 TB/s HBM3e) & Ampere DC sm_80 (2 TB/s HBM2e): plain streaming .cs/.wt without persisting-L2 thrash! */
     auto ld_u4_stream = [](const uint4 *ptr) -> uint4 {
         uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+        asm("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr));
+#else
         asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
             : "l"(ptr));
+#endif
         return v;
     };
     auto st_u4_stream = [](uint4 *ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+        asm volatile("st.global.cg.v4.u32 [%0], {%1,%2,%3,%4};"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+            : "memory");
+#else
         asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
             :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
             : "memory");
+#endif
     };
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     /* Blackwell sm_120 m=1 exact block-granular persisting + normal L2 bin-packing (0 hot-loop cost!):
@@ -4475,7 +4499,7 @@ void k_walk_batch_sm61(
     };
 #endif
     auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + (size_t)stride);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4489,7 +4513,7 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_off_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4501,7 +4525,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_pts_cs_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + (size_t)stride);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4515,7 +4539,7 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_wt_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr,                  make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + (size_t)stride, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4527,7 +4551,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_hot128_ptr = [&](const uint4 *ptr) -> uint4 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         return ld_u4_stream(ptr);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         return ld_u4_pol(ptr, pol_hot);
@@ -4536,7 +4560,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto store_hot128_ptr = [&](uint4 *ptr, uint4 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
         st_u4_stream(ptr, v);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         st_u4_pol(ptr, v, pol_hot);
@@ -4620,7 +4644,7 @@ void k_walk_batch_sm61(
             }
 
             /* Issue inv_next = inv_all*dx FIRST (dx already in regs!) so p's latency is 100% hidden! */
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
             Fe256 inv_next = fe_mul_walk(inv_all, dx);
             Fe256 inv_b    = fe_mul_walk(inv_all, p);
             inv_all        = inv_next;
@@ -4815,7 +4839,7 @@ void k_walk_batch_sm61(
                 if (__builtin_expect(s + 2u < b_th, 1)) {
                     p = load_pts_off_ptr(ptr_pref);
                 }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
                 else {
                     p = fe_one_dev();
                 }
@@ -4827,7 +4851,7 @@ void k_walk_batch_sm61(
             }
 
             Fe256 ndx;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
             {
                 uint32_t nj = (rx.d[2] ^ (rx.d[3] * 0x9e3779b9u)) & 511u;
                 if (__builtin_expect((next_mode == KNG_MODE_CANON_ESC || next_esc2 != 0u) && keep_next != 0u, 0)) {
@@ -4854,7 +4878,7 @@ void k_walk_batch_sm61(
             }
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
             if (__builtin_expect(s != 0u, 1)) {
                 store_pts_off_ptr(cur_pref, acc_next);
             }
@@ -5066,6 +5090,7 @@ static KngLayoutMode cuda_select_layout_mode(
     const bool has_large_l2 = (l2_cache_bytes >= 24ULL * 1024ULL * 1024ULL);
     const bool prefer_m1 = (cc_major < 7u) ||
                            (cc_major >= 10u) ||
+                           (cc_major == 8u && cc_minor == 0u) ||
                            (cc_major == 8u && cc_minor == 9u && has_large_l2);
     KngLayoutMode mode = prefer_m1 ? KNG_LAYOUT_M1_LINEAR : KNG_LAYOUT_M2_TILED_JLOG;
     if (out_env_overridden) *out_env_overridden = false;
@@ -5176,11 +5201,10 @@ static CudaArchProfile cuda_select_arch_profile(
         p.profile_name  = "sm_75-turing";
         p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 0u) {
-        /* A100 (sm_80, 2 TB/s HBM2e, 40 MiB L2): HBM2e streaming wins (+18.3% vs L2-bound b=8),
-         * b_th=256 peaks at 5.74 Gops/s with 25.2 ms max slice (fixes 36.4 ms TDR at b=928). */
+        /* A100 (sm_80, 2 TB/s HBM2e, 40 MiB L2): m=1 HBM2e streaming (5.0M+1S, 0 SHFL/jlog). */
         p.block_threads = 512u;
         p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL)
+            ? 1024u
             : 256u;
         p.profile_name  = "sm_80-ampere";
         p.is_tuned      = true;
@@ -5515,7 +5539,8 @@ static void *cuda_create(
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
-    if (sel->compute_major >= 8u && sel->compute_major != 10u) {
+    if (sel->compute_major >= 8u && sel->compute_major != 10u &&
+        !(sel->compute_major == 8u && sel->compute_minor == 0u)) {
         int persist_l2 = 0;
         if (cudaDeviceGetAttribute(&persist_l2, cudaDevAttrMaxPersistingL2CacheSize, ctx->device_index) == cudaSuccess &&
             persist_l2 > 0) {
