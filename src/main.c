@@ -112,6 +112,7 @@ typedef struct {
     bool                    ignore_fan_zero;
     uint32_t                num_walkers;
     bool                    walkers_explicit;
+    bool                    schedule_explicit;
     bool                    checkpoint_explicit;
     bool                    receipts_explicit;
     bool                    reset_checkpoint;
@@ -151,7 +152,7 @@ static void print_usage(const char *prog) {
         "  --pool <url>          Pool HTTPS API base URL (default: %s)\n"
         "  --allow-insecure-http Allow http:// ONLY for loopback pools (localhost/127.0.0.1/[::1])\n"
         "  --no-update-check     Disable startup & periodic client version update checks\n"
-        "  --schedule <path>     Path to %s\n"
+        "  --schedule <path>     Optional external %s override (built-in by default)\n"
         "  --checkpoint <path>   Local atomic checkpoint path (default: checkpoint.bin, or checkpoint_<pci>.bin on multi-GPU)\n"
         "  --checkpoint-dir <d>  Directory for auto-scoped per-PCI checkpoint & receipts files\n"
         "  --reset-checkpoint    Explicitly discard an incompatible or corrupted existing checkpoint\n"
@@ -251,7 +252,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     memset(o, 0, sizeof(*o));
     snprintf(o->address, sizeof(o->address), "%s", KNG_DEMO_BTC_ADDRESS);
     snprintf(o->pool_url, sizeof(o->pool_url), "%s", KNG_DEFAULT_POOL_URL);
-    snprintf(o->schedule_path, sizeof(o->schedule_path), "%s", KNG_SCHEDULE_FILENAME);
+    o->schedule_path[0]  = '\0';
     snprintf(o->checkpoint_path, sizeof(o->checkpoint_path), "checkpoint.bin");
     snprintf(o->receipts_path, sizeof(o->receipts_path), "receipts.jsonl");
     snprintf(o->backend_name, sizeof(o->backend_name), "cuda");
@@ -278,6 +279,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             o->no_update_check = true;
         } else if (strcmp(arg, "--schedule") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->schedule_path, sizeof(o->schedule_path), argv[++i], "--schedule")) return false;
+            o->schedule_explicit = true;
         } else if (strcmp(arg, "--checkpoint") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->checkpoint_path, sizeof(o->checkpoint_path), argv[++i], "--checkpoint")) return false;
             o->checkpoint_explicit = true;
@@ -634,7 +636,15 @@ static int run_gpu_verify(const cli_opts_t *opts, const kng_gpu_vtable_t *vt) {
     kng_puzzle_default_140(&puzzle);
 
     kng_tables_t tables;
-    if (!kng_build_tables_from_file(&tables, &puzzle, opts->schedule_path)) {
+    if (opts->schedule_explicit) {
+        FILE *sfp = fopen(opts->schedule_path, "rb");
+        if (!sfp) {
+            fprintf(stderr, "[gpu-verify] FAIL: explicit --schedule \"%s\" cannot be opened.\n", opts->schedule_path);
+            return 1;
+        }
+        fclose(sfp);
+    }
+    if (!kng_build_tables_from_file(&tables, &puzzle, opts->schedule_explicit ? opts->schedule_path : NULL)) {
         fprintf(stderr, "[gpu-verify] FAIL: table build failed.\n");
         return 1;
     }
@@ -1256,12 +1266,22 @@ int main(int argc, char **argv) {
     }
 
     kng_tables_t tables;
-    if (!kng_build_tables_from_file_with_policy(&tables, &puzzle, opts.schedule_path, pool.species_policy)) {
+    if (opts.schedule_explicit) {
+        FILE *sfp = fopen(opts.schedule_path, "rb");
+        if (!sfp) {
+            fprintf(stderr, "[error] Explicit --schedule \"%s\" cannot be opened.\n", opts.schedule_path);
+            return 1;
+        }
+        fclose(sfp);
+    }
+    if (!kng_build_tables_from_file_with_policy(&tables, &puzzle,
+            opts.schedule_explicit ? opts.schedule_path : NULL, pool.species_policy)) {
         fprintf(stderr, "[error] Failed to construct Design XIII LUT/schedule.\n");
         return 1;
     }
-    printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (S=%u, NV=%u, barDiv=%.2f, policy=%s)\n",
+    printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (%s, S=%u, NV=%u, barDiv=%.2f, policy=%s)\n",
            tables.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat",
+           opts.schedule_explicit ? opts.schedule_path : "embedded",
            tables.meta.S, tables.meta.NV, tables.meta.bar_div, pool.species_policy);
 
     /* Resolve checkpoint path (auto-scoped per PCI ID on multi-GPU hosts) and acquire advisory lock */

@@ -6,4 +6,5 @@ build_*.o
 checkpoint.bin
 checkpoint.bin.tmp
 receipts.jsonl
+dist/
 .DS_Store

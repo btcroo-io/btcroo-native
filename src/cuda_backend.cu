@@ -5317,6 +5317,13 @@ static CudaArchProfile cuda_select_arch_profile(
         p.blocks_per_sm = 1u;
         p.profile_name  = "sm_61-pascal";
         p.is_tuned      = (cc_major == 6u && cc_minor == 1u);
+    } else if (cc_major == 7u && cc_minor == 0u) {
+        /* Volta V100 (sm_70, 900 GB/s HBM2, 6 MiB L2): provisional m=2 streaming profile (0 B spills). */
+        p.block_threads = 512u;
+        p.default_b_th  = CUDA_DEFAULT_B_TH_M2;
+        p.blocks_per_sm = 1u;
+        p.profile_name  = "sm_70-volta";
+        p.is_tuned      = false;
     } else if (cc_major == 7u && cc_minor == 5u) {
         p.block_threads = 512u;
         p.default_b_th  = CUDA_DEFAULT_B_TH_M2;

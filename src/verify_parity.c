@@ -65,6 +65,23 @@ static int test_lut_and_k13b(const char *k13_path, bool dump_json) {
     sha256_hex(lut_sha, (const uint8_t *)tables.lut_words, tables.lut_word_count * sizeof(uint32_t));
     sha256_hex(sched_sha, (const uint8_t *)tables.sched_words, tables.sched_word_count * sizeof(uint32_t));
 
+    /* Verify embedded K13B matches disk schedule bit-for-bit */
+    kng_tables_t emb_tables;
+    if (!kng_build_tables_from_file(&emb_tables, &puzzle, NULL) || !emb_tables.meta.from_k13b) {
+        fprintf(stderr, "[FAIL] embedded K13B schedule failed to load\n");
+        kng_free_tables(&tables);
+        return 1;
+    }
+    char emb_sched_sha[65];
+    sha256_hex(emb_sched_sha, (const uint8_t *)emb_tables.sched_words, emb_tables.sched_word_count * sizeof(uint32_t));
+    if (emb_tables.sched_word_count != tables.sched_word_count || strcmp(emb_sched_sha, sched_sha) != 0) {
+        fprintf(stderr, "[FAIL] embedded K13B SHA-256 mismatch (got %s vs disk %s)\n", emb_sched_sha, sched_sha);
+        kng_free_tables(&emb_tables);
+        kng_free_tables(&tables);
+        return 1;
+    }
+    kng_free_tables(&emb_tables);
+
     kng_fe256_t j0_x, j511_x, e0_x, e63_x, b0_x, b31_x;
     memcpy(j0_x.d,   tables.lut_words + 0u,             32);
     memcpy(j511_x.d, tables.lut_words + 511u * 8u,      32);
@@ -1373,7 +1390,7 @@ static int test_supervisor_helpers(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *k13_path = "../web/public/sched_xiii_bal_7200_nb128.k13";
+    const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-json") == 0) {

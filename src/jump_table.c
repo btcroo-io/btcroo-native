@@ -964,7 +964,17 @@ bool kng_build_tables_from_file_with_policy(
         }
 #endif
     }
-    bool ok = kng_build_tables_with_policy(out, puzzle, buf, len, species_policy);
+    const uint8_t *use_bytes = buf;
+    size_t use_len = len;
+    if (use_bytes == NULL) {
+        size_t emb_len = 0u;
+        const uint8_t *emb = kng_embedded_k13_bytes(&emb_len);
+        if (emb != NULL && emb_len > 0u) {
+            use_bytes = emb;
+            use_len   = emb_len;
+        }
+    }
+    bool ok = kng_build_tables_with_policy(out, puzzle, use_bytes, use_len, species_policy);
     free(buf);
     return ok;
 }

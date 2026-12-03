@@ -37,15 +37,15 @@ See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for the live tracke
 make verify
 ```
 
-### 2. NVIDIA CUDA Build (Linux — RTX 2070 `sm_75` through RTX 5090 `sm_120`)
+### 2. NVIDIA CUDA Build (Linux — GTX 1070 Ti `sm_61` through RTX 5090 `sm_120` / B200 `sm_100`)
 ```bash
-# Single-architecture RTX 2070 (CUDA 12.0+):
-make cuda ARCH=sm_75
+# Single multi-arch fatbin (CUDA 12.8+: sm_61 70 75 80 86 89 90 100 120 + compute_120 PTX):
+make cuda-fatbin
 
-# RTX 4090 (Ada):
-make cuda ARCH=sm_89
+# Portable Linux x86_64 release tarball + SHA256SUMS.txt (Docker, glibc 2.35, dlopen libcurl):
+./scripts/build_release_linux.sh
 
-# RTX 5090 (Blackwell, CUDA 12.8+):
+# Single-architecture build (e.g., RTX 2070 sm_75, RTX 4090 sm_89, RTX 5090 sm_120):
 make cuda ARCH=sm_120
 ```
 
@@ -56,20 +56,20 @@ cmake --build build --config Release
 ```
 
 ### 4. Example Usage
+The canonical Design XIII schedule (`sched_xiii_bal_7200_nb128.k13`) is embedded inside the Linux/macOS binary — no separate schedule download is required (`--schedule <path>` remains available as an optional override).
+
 ```bash
 # List detected GPUs (verify PCI bus ID & index):
 ./kangaroo-native --list-devices
 
-# Multi-GPU workstation (pin GPU by substring match) in offline 15s benchmark:
-./kangaroo-native --device-name 2070 --profile balanced --schedule ../web/public/sched_xiii_bal_7200_nb128.k13 --offline-bench 15
+# Single-GPU 15s offline benchmark (default balanced profile):
+./kangaroo-native --device 0 --profile balanced --offline-bench 15
 
-# Production pool run (defaults to --pool https://api.btcroo.io):
-./kangaroo-native \
-  --address bc1q... \
-  --device-name 2070 \
-  --profile balanced \
-  --pool https://api.btcroo.io \
-  --schedule ../web/public/sched_xiii_bal_7200_nb128.k13
+# Production pool run (single GPU, defaults to --pool https://api.btcroo.io):
+./kangaroo-native --address bc1q... --profile balanced
+
+# Multi-GPU rig (runs all NVIDIA GPUs under one supervisor with per-PCI checkpoints):
+./kangaroo-native --devices all --address bc1q... --profile rig --i-accept-rig-mode
 ```
 
 ## Pluggable AMD RX 9070 XT (Vulkan Compute) Architecture

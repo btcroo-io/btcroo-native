@@ -10,9 +10,13 @@ option(KNG_ENABLE_CURL "Use libcurl on POSIX hosts (Windows uses WinHTTP)" ON)
 set(KNG_CORE_SOURCES
     src/secp256k1_host.c
     src/btc_addr.c
+    src/embedded_k13.c
     src/jump_table.c
     src/safety_nvml.c
     src/checkpoint.c
+)
+set_source_files_properties(src/embedded_k13.c PROPERTIES
+    COMPILE_DEFINITIONS "KNG_EMBEDDED_K13_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/assets/sched_xiii_bal_7200_nb128.k13\""
 )
 
 set(KNG_CLIENT_SOURCES
