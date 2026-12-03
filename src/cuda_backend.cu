@@ -1913,33 +1913,36 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
         #pragma unroll
         for (int i = 0; i < 9; ++i) peer[i] = __shfl_xor_sync(0xFFFFFFFFu, x[i], 1);
 
-        int32_t t[10];
-        int64_t acc = 0;
+        int32_t lo[9], hi[9];
         #pragma unroll
         for (int i = 0; i < 9; ++i) {
-            acc += (int64_t)ca * x[i] + (int64_t)cb * peer[i];
-            t[i] = (int32_t)(acc & 0x3FFFFFFF);
-            acc >>= 30;
+            int64_t p = (int64_t)ca * x[i] + (int64_t)cb * peer[i];
+            lo[i] = (int32_t)p & 0x3FFFFFFF;
+            hi[i] = (int32_t)(p >> 30);
         }
-        t[9] = (int32_t)acc;
-
-        uint32_t m_pos = ((uint32_t)t[0] * KNG_P_INV30) & 0x3FFFFFFFu;
-        int32_t m = is_de ? ((t[9] >= 0 && m_pos != 0u) ? ((int32_t)m_pos - (1 << 30)) : (int32_t)m_pos) : 0;
-
-        int64_t acc2 = (int64_t)t[0] - (int64_t)m * 977;
-        acc2 >>= 30;
-        acc2 += (int64_t)t[1] - (int64_t)m * 4;
-        x[0] = (int32_t)(acc2 & 0x3FFFFFFF);
-        int32_t c2 = (int32_t)(acc2 >> 30);
+        /* Zero-sub_p hi[8]-signed fused single-chain /2^30 update:
+         * Picks m in (-2^30, 2^30) directly from lo[0] and hi[8]>=0 (both ready before any carry!),
+         * preserving |d|,|e| < (1 + 1/32768)*p across all 25 batches with ZERO per-batch sub_p fixup! */
+        int32_t m_raw = (int32_t)(((uint32_t)lo[0] * KNG_P_INV30) & 0x3FFFFFFFu);
+        int32_t m = is_de ? ((hi[8] >= 0 && m_raw != 0) ? (m_raw - (1 << 30)) : m_raw) : 0;
+        int64_t acc1 = (((int64_t)lo[0] - (int64_t)m * 977) >> 30)
+                     + (int64_t)(lo[1] + hi[0]) - (int64_t)m * 4;
+        x[0] = (int32_t)acc1 & 0x3FFFFFFF;
+        int32_t c = (int32_t)(acc1 >> 30);
+        {
+            int64_t s2 = (int64_t)(lo[2] + hi[1]) + (int64_t)c;
+            x[1] = (int32_t)s2 & 0x3FFFFFFF;
+            c = (int32_t)(s2 >> 30);
+        }
         #pragma unroll
-        for (int i = 2; i < 8; ++i) {
-            int32_t s = t[i] + c2;
+        for (int i = 3; i < 8; ++i) {
+            int32_t s = (lo[i] + hi[i - 1]) + c;
             x[i - 1] = s & 0x3FFFFFFF;
-            c2 = s >> 30;
+            c = s >> 30;
         }
-        int64_t acc8 = (int64_t)t[8] + (int64_t)c2 + ((int64_t)m << 16);
-        x[7] = (int32_t)(acc8 & 0x3FFFFFFF);
-        x[8] = (int32_t)((acc8 >> 30) + t[9]);
+        int64_t acc8 = (int64_t)(lo[8] + hi[7]) + (int64_t)c + ((int64_t)m << 16);
+        x[7] = (int32_t)acc8 & 0x3FFFFFFF;
+        x[8] = (int32_t)(acc8 >> 30) + hi[8];
     }
 
     int32_t f8 = __shfl_sync(0xFFFFFFFFu, x[8], 0);
@@ -1955,7 +1958,7 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
             }
             x[8] = (int32_t)(acc - x[8]);
         }
-        if (x[8] < 0) {
+        while (x[8] < 0) {
             int64_t acc = 0;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1965,6 +1968,16 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
             }
             x[8] = (int32_t)(acc + x[8] + P30[8]);
         }
+        if (x[8] >= 0x10000) {
+            int64_t acc = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc += (int64_t)x[i] - P30[i];
+                x[i] = (int32_t)(acc & 0x3FFFFFFF);
+                acc >>= 30;
+            }
+            x[8] = (int32_t)(acc + x[8] - P30[8]);
+        }
         out.d[0] = (uint32_t)x[0] | ((uint32_t)x[1] << 30);
         out.d[1] = ((uint32_t)x[1] >> 2)  | ((uint32_t)x[2] << 28);
         out.d[2] = ((uint32_t)x[2] >> 4)  | ((uint32_t)x[3] << 26);
@@ -1973,6 +1986,7 @@ __device__ __noinline__ Fe256 fe_inv_sg30_4L(Fe256 a_in, uint32_t lane) {
         out.d[5] = ((uint32_t)x[5] >> 10) | ((uint32_t)x[6] << 20);
         out.d[6] = ((uint32_t)x[6] >> 12) | ((uint32_t)x[7] << 18);
         out.d[7] = ((uint32_t)x[7] >> 14) | ((uint32_t)x[8] << 16);
+        fe_norm_inplace(out);
     }
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -2103,33 +2117,36 @@ __device__ __noinline__ void fe_inv_sg30_4L_8way_smem(
         #pragma unroll
         for (int i = 0; i < 9; ++i) peer[i] = __shfl_xor_sync(0xFFFFFFFFu, x[i], 1);
 
-        int32_t t[10];
-        int64_t acc = 0;
+        int32_t lo[9], hi[9];
         #pragma unroll
         for (int i = 0; i < 9; ++i) {
-            acc += (int64_t)ca * x[i] + (int64_t)cb * peer[i];
-            t[i] = (int32_t)(acc & 0x3FFFFFFF);
-            acc >>= 30;
+            int64_t p = (int64_t)ca * x[i] + (int64_t)cb * peer[i];
+            lo[i] = (int32_t)p & 0x3FFFFFFF;
+            hi[i] = (int32_t)(p >> 30);
         }
-        t[9] = (int32_t)acc;
-
-        uint32_t m_pos = ((uint32_t)t[0] * KNG_P_INV30) & 0x3FFFFFFFu;
-        int32_t m = is_de ? ((t[9] >= 0 && m_pos != 0u) ? ((int32_t)m_pos - (1 << 30)) : (int32_t)m_pos) : 0;
-
-        int64_t acc2 = (int64_t)t[0] - (int64_t)m * 977;
-        acc2 >>= 30;
-        acc2 += (int64_t)t[1] - (int64_t)m * 4;
-        x[0] = (int32_t)(acc2 & 0x3FFFFFFF);
-        int32_t c2 = (int32_t)(acc2 >> 30);
+        /* Zero-sub_p hi[8]-signed fused single-chain /2^30 update:
+         * Picks m in (-2^30, 2^30) directly from lo[0] and hi[8]>=0 (both ready before any carry!),
+         * preserving |d|,|e| < (1 + 1/32768)*p across all 25 batches with ZERO per-batch sub_p fixup! */
+        int32_t m_raw = (int32_t)(((uint32_t)lo[0] * KNG_P_INV30) & 0x3FFFFFFFu);
+        int32_t m = is_de ? ((hi[8] >= 0 && m_raw != 0) ? (m_raw - (1 << 30)) : m_raw) : 0;
+        int64_t acc1 = (((int64_t)lo[0] - (int64_t)m * 977) >> 30)
+                     + (int64_t)(lo[1] + hi[0]) - (int64_t)m * 4;
+        x[0] = (int32_t)acc1 & 0x3FFFFFFF;
+        int32_t c = (int32_t)(acc1 >> 30);
+        {
+            int64_t s2 = (int64_t)(lo[2] + hi[1]) + (int64_t)c;
+            x[1] = (int32_t)s2 & 0x3FFFFFFF;
+            c = (int32_t)(s2 >> 30);
+        }
         #pragma unroll
-        for (int i = 2; i < 8; ++i) {
-            int32_t s = t[i] + c2;
+        for (int i = 3; i < 8; ++i) {
+            int32_t s = (lo[i] + hi[i - 1]) + c;
             x[i - 1] = s & 0x3FFFFFFF;
-            c2 = s >> 30;
+            c = s >> 30;
         }
-        int64_t acc8 = (int64_t)t[8] + (int64_t)c2 + ((int64_t)m << 16);
-        x[7] = (int32_t)(acc8 & 0x3FFFFFFF);
-        x[8] = (int32_t)((acc8 >> 30) + t[9]);
+        int64_t acc8 = (int64_t)(lo[8] + hi[7]) + (int64_t)c + ((int64_t)m << 16);
+        x[7] = (int32_t)acc8 & 0x3FFFFFFF;
+        x[8] = (int32_t)(acc8 >> 30) + hi[8];
     }
 
     int32_t f8 = __shfl_sync(0xFFFFFFFFu, x[8], (int)base);
@@ -2145,7 +2162,7 @@ __device__ __noinline__ void fe_inv_sg30_4L_8way_smem(
             }
             x[8] = (int32_t)(acc - x[8]);
         }
-        if (x[8] < 0) {
+        while (x[8] < 0) {
             int64_t acc = 0;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -2155,6 +2172,16 @@ __device__ __noinline__ void fe_inv_sg30_4L_8way_smem(
             }
             x[8] = (int32_t)(acc + x[8] + P30[8]);
         }
+        if (x[8] >= 0x10000) {
+            int64_t acc = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc += (int64_t)x[i] - P30[i];
+                x[i] = (int32_t)(acc & 0x3FFFFFFF);
+                acc >>= 30;
+            }
+            x[8] = (int32_t)(acc + x[8] - P30[8]);
+        }
         out.d[0] = (uint32_t)x[0] | ((uint32_t)x[1] << 30);
         out.d[1] = ((uint32_t)x[1] >> 2)  | ((uint32_t)x[2] << 28);
         out.d[2] = ((uint32_t)x[2] >> 4)  | ((uint32_t)x[3] << 26);
@@ -2163,6 +2190,7 @@ __device__ __noinline__ void fe_inv_sg30_4L_8way_smem(
         out.d[5] = ((uint32_t)x[5] >> 10) | ((uint32_t)x[6] << 20);
         out.d[6] = ((uint32_t)x[6] >> 12) | ((uint32_t)x[7] << 18);
         out.d[7] = ((uint32_t)x[7] >> 14) | ((uint32_t)x[8] << 16);
+        fe_norm_inplace(out);
     }
     if (gl == 2u && root_idx < num_roots) {
         s_roots[root_idx] = out;
@@ -2353,32 +2381,42 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
     const uint32_t warp_id = tid >> 5u;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    /* Blackwell sm_120 7-mul 32-thread full-warp butterfly + 2-warp 8-way SafeGCD30:
-     * Halves SafeGCD30 roots/block (32 -> 16, 4 -> 2 warps), cutting ~24k warp-insts & power at 575W cap
-     * and tightening E[max of 16] vs E[max of 32] early-exit tail across __syncthreads()! */
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 890) || (__CUDA_ARCH__ >= 1200))
+    /* Ada sm_89 & Blackwell sm_120 active-lane-gated 32-thread full-warp butterfly + 2-warp 8-way SafeGCD30:
+     * Halves SafeGCD30 roots/block (32 -> 16, 4 -> 2 warps) AND power-gates redundant odd lanes across
+     * steps 1..6 (224 -> 127 active thread-muls/warp, -43% butterfly ALU/RF dynamic energy at TDP cap)! */
     constexpr uint32_t INV_WARPS = (NUM_WARPS + 7u) / 8u;
     const bool odd = ((lane & 1u) != 0u);
 
     Fe256 p1       = fe_shfl_xor(val, 1);
-    Fe256 pair_val = fe_mul_walk(val, p1);
+    Fe256 pair_val = p1;
+    if (!odd) {
+        pair_val = fe_mul_walk(val, p1);
+    }
 
-    Fe256 p2    = fe_shfl_xor(pair_val, 2);
-    Fe256 prod2 = fe_mul_walk(pair_val, p2);
-    Fe256 work;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) work.d[i] = odd ? prod2.d[i] : p2.d[i];
+    Fe256 p2   = fe_shfl_idx(pair_val, (int)((lane ^ 2u) & ~1u));
+    Fe256 work = p2;
+    pair_val   = fe_shfl_idx(pair_val, (int)(lane & ~1u));
+    if ((lane & 3u) == 3u) {
+        work = fe_mul_walk(pair_val, p2);
+    }
 
-    Fe256 peer4  = fe_shfl_idx(work, (int)((lane ^ 4u) | 1u));
-    work         = fe_mul_walk(work, peer4);
+    Fe256 peer4  = fe_shfl_idx(work, (int)((lane ^ 4u) | 3u));
+    if (!odd || ((lane & 7u) == 7u)) {
+        work = fe_mul_walk(work, peer4);
+    }
 
-    Fe256 peer8  = fe_shfl_idx(work, (int)((lane ^ 8u) | 1u));
-    work         = fe_mul_walk(work, peer8);
+    Fe256 peer8  = fe_shfl_idx(work, (int)((lane ^ 8u) | 7u));
+    if (!odd || ((lane & 15u) == 15u)) {
+        work = fe_mul_walk(work, peer8);
+    }
 
-    Fe256 peer16 = fe_shfl_idx(work, (int)((lane ^ 16u) | 1u));
-    work         = fe_mul_walk(work, peer16);
+    Fe256 peer16 = fe_shfl_idx(work, (int)((lane ^ 16u) | 15u));
+    if (!odd || (lane == 31u)) {
+        work = fe_mul_walk(work, peer16);
+    }
 
-    if (lane == 1u) {
+    if (lane == 31u) {
         s_warp_roots[warp_id] = work;
     }
     __syncthreads();
@@ -2389,8 +2427,10 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
     }
     __syncthreads();
 
-    Fe256 inv_pair_e = fe_mul_walk(s_warp_roots[warp_id], work);
-    Fe256 inv_pair   = fe_shfl_idx(inv_pair_e, (int)(lane & ~1u));
+    if (!odd) {
+        work = fe_mul_walk(s_warp_roots[warp_id], work);
+    }
+    Fe256 inv_pair = fe_shfl_idx(work, (int)(lane & ~1u));
     return fe_mul_walk(inv_pair, p1);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     /* Blackwell sm_120 6-mul 2-lane cooperative half-warp butterfly + 4-warp 8-way SafeGCD30:
