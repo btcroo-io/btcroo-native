@@ -5,13 +5,21 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_ghcr:
+        description: "Push container image to ghcr.io/btcroo-io/btcroo-native after smoke tests"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux-x86_64:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -38,3 +46,134 @@ jobs:
             dist/btcroo-native-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
           generate_release_notes: true
+
+  publish-ghcr:
+    needs: build-linux-x86_64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: btcroo-native-linux-x86_64
+          path: ${{ runner.temp }}/release-artifact
+
+      - name: Verify checksum and extract binary
+        id: artifact
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/release-artifact
+        run: |
+          set -euo pipefail
+          cd "${ARTIFACT_DIR}"
+          sha256sum -c SHA256SUMS.txt
+          set -- btcroo-native-v*-linux-x86_64.tar.gz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "Expected exactly 1 release tarball in ${ARTIFACT_DIR}, found $#" >&2
+            exit 1
+          fi
+          tarball="$1"
+          version="${tarball#btcroo-native-v}"
+          version="${version%-linux-x86_64.tar.gz}"
+          tar -xzf "${tarball}" --strip-components=1 -C "${GITHUB_WORKSPACE}" "btcroo-native-v${version}-linux-x86_64/btcroo-native"
+          chmod 0755 "${GITHUB_WORKSPACE}/btcroo-native"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/btcroo-io/btcroo-native
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=tag
+            type=raw,value=${{ steps.artifact.outputs.version }},enable=${{ !startsWith(github.ref, 'refs/tags/v') && inputs.publish_ghcr == true }}
+            type=raw,value=v${{ steps.artifact.outputs.version }},enable=${{ !startsWith(github.ref, 'refs/tags/v') && inputs.publish_ghcr == true }}
+            type=raw,value=latest,enable=${{ !startsWith(github.ref, 'refs/tags/v') && inputs.publish_ghcr == true }}
+            type=sha,prefix=sha-,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build local linux/amd64 image for smoke tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: btcroo-native:ci-test
+          build-args: |
+            BINARY_PATH=btcroo-native
+            VERSION=${{ steps.artifact.outputs.version }}
+            REVISION=${{ github.sha }}
+
+      - name: Smoke test container image
+        env:
+          EXPECTED_VERSION: ${{ steps.artifact.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual_version="$(docker run --rm btcroo-native:ci-test --version)"
+          echo "Container --version: ${actual_version}"
+          case "${actual_version}" in
+            *"${EXPECTED_VERSION}"*) ;;
+            *)
+              echo "Expected version '${EXPECTED_VERSION}' in output, got '${actual_version}'" >&2
+              exit 1
+              ;;
+          esac
+
+          docker run --rm btcroo-native:ci-test --selftest
+
+          set +e
+          docker run --rm btcroo-native:ci-test
+          rc=$?
+          set -e
+          if [ "${rc}" -eq 0 ]; then
+            echo "Expected non-zero exit when BTCROO_ADDRESS is unset" >&2
+            exit 1
+          fi
+          echo "Missing BTCROO_ADDRESS exited with code ${rc} as expected."
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ghcr == true
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push linux/amd64 image to GHCR
+        id: push
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ghcr == true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BINARY_PATH=btcroo-native
+            VERSION=${{ steps.artifact.outputs.version }}
+            REVISION=${{ github.sha }}
+
+      - name: Log pushed image digest
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_ghcr == true
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          echo "Published ghcr.io/btcroo-io/btcroo-native digest: ${IMAGE_DIGEST}"
+          echo "Tags:"
+          printf '%s\n' "${IMAGE_TAGS}"
