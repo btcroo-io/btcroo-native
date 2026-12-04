@@ -1,0 +1,12 @@
+verify_parity
+btcroo-native-host
+btcroo-native
+kangaroo-native-host
+kangaroo-native
+build_*.o
+*.o
+checkpoint.bin
+checkpoint.bin.tmp
+receipts.jsonl
+dist/
+.DS_Store
