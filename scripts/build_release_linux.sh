@@ -119,8 +119,11 @@ docker run --rm \
     # 4. Package release archive + SHA256SUMS.txt
     PKG_NAME="btcroo-native-v${RELEASE_VERSION}-linux-x86_64"
     mkdir -p "/tmp/${PKG_NAME}"
-    cp -a ./btcroo-native ./README.md ./GPU_OPTIMIZATION_MATRIX.md "/tmp/${PKG_NAME}/"
-    tar -C /tmp -czf "/out/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+    cp -a ./btcroo-native ./README.md ./GPU_OPTIMIZATION_MATRIX.md ./LICENSE ./SECURITY.md "/tmp/${PKG_NAME}/"
+    chmod 0755 "/tmp/${PKG_NAME}" "/tmp/${PKG_NAME}/btcroo-native"
+    chmod 0644 "/tmp/${PKG_NAME}/README.md" "/tmp/${PKG_NAME}/GPU_OPTIMIZATION_MATRIX.md" \
+               "/tmp/${PKG_NAME}/LICENSE" "/tmp/${PKG_NAME}/SECURITY.md"
+    tar --owner=0 --group=0 --numeric-owner -C /tmp -czf "/out/${PKG_NAME}.tar.gz" "${PKG_NAME}"
     cp -a ./btcroo-native "/out/${PKG_NAME}"
     (cd /out && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
     ls -lh "/out/${PKG_NAME}" "/out/${PKG_NAME}.tar.gz" "/out/SHA256SUMS.txt"

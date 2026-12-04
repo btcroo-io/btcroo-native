@@ -309,6 +309,74 @@ void kng_watchdog_set_ignore_fan_zero(kng_watchdog_t *wd, bool ignore) {
 
 /* ==================== Battery Guard ==================== */
 
+bool kng_watchdog_read_battery_sysfs(const char *sysfs_dir) {
+#if defined(_WIN32)
+    (void)sysfs_dir;
+    return false;
+#else
+    if (!sysfs_dir || !sysfs_dir[0]) return false;
+    DIR *dir = opendir(sysfs_dir);
+    if (!dir) return false;
+    bool has_battery             = false;
+    bool ac_online               = false;
+    bool any_battery_status_read = false;
+    bool any_battery_discharging = false;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char path[1024];
+        char buf[64];
+        int pn = snprintf(path, sizeof(path), "%s/%s/scope", sysfs_dir, ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
+        FILE *sfp = fopen(path, "r");
+        if (sfp) {
+            bool is_device = (fgets(buf, sizeof(buf), sfp) != NULL && strncmp(buf, "Device", 6) == 0);
+            fclose(sfp);
+            if (is_device) continue;
+        }
+        pn = snprintf(path, sizeof(path), "%s/%s/type", sysfs_dir, ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        if (fgets(buf, sizeof(buf), fp)) {
+            if (strncmp(buf, "Battery", 7) == 0) {
+                has_battery = true;
+                fclose(fp);
+                fp = NULL;
+                pn = snprintf(path, sizeof(path), "%s/%s/status", sysfs_dir, ent->d_name);
+                if (pn > 0 && (size_t)pn < sizeof(path)) {
+                    FILE *st_fp = fopen(path, "r");
+                    if (st_fp) {
+                        if (fgets(buf, sizeof(buf), st_fp)) {
+                            any_battery_status_read = true;
+                            if (strncmp(buf, "Discharging", 11) == 0) {
+                                any_battery_discharging = true;
+                            }
+                        }
+                        fclose(st_fp);
+                    }
+                }
+            } else if (strncmp(buf, "Mains", 5) == 0 || strncmp(buf, "USB", 3) == 0) {
+                fclose(fp);
+                fp = NULL;
+                pn = snprintf(path, sizeof(path), "%s/%s/online", sysfs_dir, ent->d_name);
+                if (pn > 0 && (size_t)pn < sizeof(path)) {
+                    fp = fopen(path, "r");
+                    if (fp && fgets(buf, sizeof(buf), fp)) {
+                        if (buf[0] == '1') ac_online = true;
+                    }
+                }
+            }
+        }
+        if (fp) fclose(fp);
+    }
+    closedir(dir);
+    if (!has_battery || ac_online) return false;
+    if (any_battery_status_read && !any_battery_discharging) return false;
+    return true;
+#endif
+}
+
 bool kng_watchdog_read_battery(void) {
 #if defined(_WIN32)
     SYSTEM_POWER_STATUS sps;
@@ -318,41 +386,7 @@ bool kng_watchdog_read_battery(void) {
     }
     return false;
 #elif defined(__linux__)
-    DIR *dir = opendir("/sys/class/power_supply");
-    if (!dir) return false;
-    bool has_battery = false;
-    bool ac_online = false;
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        char path[512];
-        char buf[64];
-        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/scope", ent->d_name);
-        FILE *sfp = fopen(path, "r");
-        if (sfp) {
-            bool is_device = (fgets(buf, sizeof(buf), sfp) != NULL && strncmp(buf, "Device", 6) == 0);
-            fclose(sfp);
-            if (is_device) continue;
-        }
-        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type", ent->d_name);
-        FILE *fp = fopen(path, "r");
-        if (!fp) continue;
-        if (fgets(buf, sizeof(buf), fp)) {
-            if (strncmp(buf, "Battery", 7) == 0) {
-                has_battery = true;
-            } else if (strncmp(buf, "Mains", 5) == 0) {
-                fclose(fp);
-                snprintf(path, sizeof(path), "/sys/class/power_supply/%s/online", ent->d_name);
-                fp = fopen(path, "r");
-                if (fp && fgets(buf, sizeof(buf), fp)) {
-                    if (buf[0] == '1') ac_online = true;
-                }
-            }
-        }
-        if (fp) fclose(fp);
-    }
-    closedir(dir);
-    return has_battery && !ac_online;
+    return kng_watchdog_read_battery_sysfs("/sys/class/power_supply");
 #else
     return false;
 #endif

@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOLVER_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN="${BIN:-${SOLVER_DIR}/btcroo-native}"
-SCHEDULE="${SCHEDULE:-${SOLVER_DIR}/../web/public/sched_xiii_bal_7200_nb128.k13}"
+SCHEDULE="${SCHEDULE:-${SOLVER_DIR}/assets/sched_xiii_bal_7200_nb128.k13}"
 BENCH_SECS="${BENCH_SECS:-12}"
 DEVICE_ARGS="${DEVICE_ARGS:-}"
 EXTRA_ARGS="${EXTRA_ARGS:---ignore-fan-zero}"

@@ -22,6 +22,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #else
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -1389,6 +1390,363 @@ static int test_supervisor_helpers(void) {
     return 0;
 }
 
+/* ==================== Test 10: Durable Pending-DPs, Win Quoting, IPC Auth, Log/URL Sanitization & USB-C Sysfs ==================== */
+
+static bool write_text_file_helper(const char *path, const char *content) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    size_t n = strlen(content);
+    bool ok = (fwrite(content, 1u, n, fp) == n);
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static int test_v031_hardening(void) {
+    /* 1. Windows CommandLineToArgvW argument quoting (backslash doubling ONLY before '"' or closing quote) */
+    {
+        char cmd[512];
+        size_t pos = 0u;
+        cmd[0] = '\0';
+        if (!kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "C:\\Tools\\btcroo-native.exe") ||
+            !kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "C:\\Program Files\\btcroo\\btcroo-native.exe") ||
+            !kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "C:\\Users\\First Last\\ckpt\\") ||
+            !kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "\\\\srv\\share\\my dir\\ckpt.bin") ||
+            !kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "a\"b\\\"c\\") ||
+            !kng_sup_append_win_quoted_arg(cmd, sizeof(cmd), &pos, "")) {
+            fprintf(stderr, "[FAIL] kng_sup_append_win_quoted_arg unexpectedly returned false\n");
+            return 1;
+        }
+        const char *expected_cmd =
+            "C:\\Tools\\btcroo-native.exe "
+            "\"C:\\Program Files\\btcroo\\btcroo-native.exe\" "
+            "\"C:\\Users\\First Last\\ckpt\\\\\" "
+            "\"\\\\srv\\share\\my dir\\ckpt.bin\" "
+            "\"a\\\"b\\\\\\\"c\\\\\" "
+            "\"\"";
+        if (strcmp(cmd, expected_cmd) != 0) {
+            fprintf(stderr, "[FAIL] win_quoted_arg mismatch:\n  got: %s\n  exp: %s\n", cmd, expected_cmd);
+            return 1;
+        }
+        /* Overflow rollback must preserve existing buffer */
+        size_t saved_pos = pos;
+        if (kng_sup_append_win_quoted_arg(cmd, pos + 4u, &pos, "too long arg") || pos != saved_pos ||
+            strcmp(cmd, expected_cmd) != 0) {
+            fprintf(stderr, "[FAIL] win_quoted_arg overflow rollback failed\n");
+            return 1;
+        }
+    }
+
+    /* 2. Strip --reset-checkpoint after initial worker launch */
+    {
+        int argc = 5;
+        char **argv = (char **)calloc(6u, sizeof(char *));
+        if (!argv) return 1;
+        argv[0] = strdup("btcroo-native");
+        argv[1] = strdup("--reset-checkpoint");
+        argv[2] = strdup("--device");
+        argv[3] = strdup("0");
+        argv[4] = strdup("--reset-checkpoint");
+        argv[5] = NULL;
+        kng_sup_strip_arg_flag(argv, &argc, "--reset-checkpoint");
+        if (argc != 3 || strcmp(argv[0], "btcroo-native") != 0 ||
+            strcmp(argv[1], "--device") != 0 || strcmp(argv[2], "0") != 0 || argv[3] != NULL) {
+            fprintf(stderr, "[FAIL] kng_sup_strip_arg_flag failed (argc=%d)\n", argc);
+            for (int i = 0; i < argc; ++i) free(argv[i]);
+            free(argv);
+            return 1;
+        }
+        for (int i = 0; i < argc; ++i) free(argv[i]);
+        free(argv);
+    }
+
+    /* 3. Authenticated [sup-metric:<token>] and [sup-halt:<token>] control-plane IPC */
+    {
+        const char *tok = "0123456789abcdef0123456789abcdef";
+        kng_sup_metric_t m;
+        const char *reason = NULL;
+        if (kng_sup_parse_metric_line_auth("[sup-metric] gops=99.0 state=spoofed", tok, &m) ||
+            kng_sup_parse_metric_line_auth("[sup-metric:wrong] gops=99.0 state=spoofed", tok, &m) ||
+            kng_sup_parse_halt_line_auth("[sup-halt] solved", tok, &reason) ||
+            kng_sup_parse_halt_line_auth("[sup-halt:wrong] solved", tok, &reason)) {
+            fprintf(stderr, "[FAIL] authenticated supervisor parser accepted unauthenticated/wrong-token IPC!\n");
+            return 1;
+        }
+        if (!kng_sup_parse_metric_line_auth(
+                "[sup-metric:0123456789abcdef0123456789abcdef] gops=12.3400 steps=100 session_steps=50 full_dp=1 micro_dp=4 temp=68 fan=55 power=210.5 vram_mib=4096 state=running",
+                tok, &m) ||
+            fabs(m.gops - 12.34) > 1e-6 || m.full_dps != 1ULL ||
+            !kng_sup_parse_halt_line_auth("[sup-halt:0123456789abcdef0123456789abcdef] epoch_conflict", tok, &reason) ||
+            !reason || strcmp(reason, "epoch_conflict") != 0) {
+            fprintf(stderr, "[FAIL] authenticated supervisor parser rejected valid token!\n");
+            return 1;
+        }
+    }
+
+    /* 4. Log & client-version sanitization + https:// enforcement + exponential backoff */
+    {
+        char san[64];
+        const char raw_bad[] = "err\n[sup-halt] solved\r\t\x1b" "[31mRED\x7f\xc2\x9b" "CSI";
+        kng_sanitize_log_ascii(san, sizeof(san), raw_bad, sizeof(raw_bad) - 1u);
+        for (size_t i = 0; san[i]; ++i) {
+            unsigned char c = (unsigned char)san[i];
+            if (c < 0x20u || c >= 0x7Fu) {
+                fprintf(stderr, "[FAIL] kng_sanitize_log_ascii left unsafe byte 0x%02x\n", (unsigned int)c);
+                return 1;
+            }
+        }
+        if (strchr(san, '\n') != NULL || strchr(san, '\r') != NULL || strchr(san, '\x1b') != NULL) {
+            fprintf(stderr, "[FAIL] kng_sanitize_log_ascii left control/ESC char\n");
+            return 1;
+        }
+
+        kng_client_version_info_t vi;
+        const char *json_insecure =
+            "{\"latestVersion\":\"9.9.9\",\"minVersion\":\"0.1.0\\u001b[31m\","
+            "\"downloadUrl\":\"http://evil.example.com/btcroo.tar.gz\","
+            "\"releaseNotes\":\"Line1\\nLine2\\u001b[2J\\u007f\xc2\x9bX\"}";
+        if (!kng_pool_parse_client_version_json(json_insecure, &vi) ||
+            !vi.available || !vi.update_available ||
+            vi.download_url[0] != '\0' ||
+            vi.min_version[0] != '\0') {
+            fprintf(stderr, "[FAIL] client-version parser did not strip http:// downloadUrl or bad minVersion\n");
+            return 1;
+        }
+        for (size_t i = 0; vi.release_notes[i]; ++i) {
+            unsigned char c = (unsigned char)vi.release_notes[i];
+            if (c < 0x20u || c >= 0x7Fu) {
+                fprintf(stderr, "[FAIL] release_notes left unsafe byte 0x%02x\n", (unsigned int)c);
+                return 1;
+            }
+        }
+
+        const char *json_https =
+            "{\"nativeClient\":{\"latestVersion\":\"9.9.9\",\"minVersion\":\"0.1.0\","
+            "\"downloadUrl\":\"https://github.com/btcroo-io/btcroo-native/releases\","
+            "\"releaseNotes\":\"Security & stability release\"}}";
+        if (!kng_pool_parse_client_version_json(json_https, &vi) ||
+            strcmp(vi.download_url, "https://github.com/btcroo-io/btcroo-native/releases") != 0 ||
+            strcmp(vi.min_version, "0.1.0") != 0 ||
+            vi.below_minimum) {
+            fprintf(stderr, "[FAIL] client-version parser rejected valid https:// downloadUrl\n");
+            return 1;
+        }
+
+        uint64_t b1 = kng_pool_retry_backoff_ms(1u, 0x1111ULL);
+        uint64_t b2 = kng_pool_retry_backoff_ms(2u, 0x1111ULL);
+        uint64_t b3 = kng_pool_retry_backoff_ms(3u, 0x1111ULL);
+        uint64_t b4 = kng_pool_retry_backoff_ms(4u, 0x1111ULL);
+        uint64_t b8a = kng_pool_retry_backoff_ms(8u, 0x1111ULL);
+        uint64_t b8b = kng_pool_retry_backoff_ms(8u, 0x2222ULL);
+        if (b1 < 5000ULL || b1 > 6250ULL ||
+            b2 < 10000ULL || b2 > 12500ULL ||
+            b3 < 20000ULL || b3 > 25000ULL ||
+            b4 < 40000ULL || b4 > 50000ULL ||
+            b8a < 50000ULL || b8a > 60000ULL ||
+            b8b < 50000ULL || b8b > 60000ULL ||
+            b8a == b8b) {
+            fprintf(stderr, "[FAIL] retry backoff bounds/jitter unexpected: %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 "/%" PRIu64 "\n",
+                    b1, b2, b3, b4, b8a, b8b);
+            return 1;
+        }
+    }
+
+    /* 5. Durable <checkpoint>.pending-dps save/reload/prune/epoch/CRC32C + POSIX USB-C PD battery sysfs */
+    char dir_tmpl[512];
+    char ckpt_path[600];
+    char pend_path[620];
+#if defined(_WIN32)
+    char tmp_root[256];
+    DWORD tlen = GetTempPathA((DWORD)sizeof(tmp_root), tmp_root);
+    if (tlen == 0 || tlen >= sizeof(tmp_root)) return 1;
+    snprintf(dir_tmpl, sizeof(dir_tmpl), "%s\\kng_pend_%lu_%llu",
+             tmp_root, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    if (!CreateDirectoryA(dir_tmpl, NULL)) return 1;
+    snprintf(ckpt_path, sizeof(ckpt_path), "%s\\ckpt.bin", dir_tmpl);
+#else
+    const char *tmp_env = getenv("TMPDIR");
+    if (!tmp_env || !tmp_env[0]) tmp_env = "/tmp";
+    size_t tlen = strlen(tmp_env);
+    while (tlen > 1u && tmp_env[tlen - 1u] == '/') tlen--;
+    if (tlen >= sizeof(dir_tmpl) - 32u) return 1;
+    memcpy(dir_tmpl, tmp_env, tlen);
+    dir_tmpl[tlen] = '\0';
+    snprintf(dir_tmpl + tlen, sizeof(dir_tmpl) - tlen, "/kng_pend_XXXXXX");
+    if (!mkdtemp(dir_tmpl)) return 1;
+    snprintf(ckpt_path, sizeof(ckpt_path), "%s/ckpt.bin", dir_tmpl);
+#endif
+    snprintf(pend_path, sizeof(pend_path), "%s.pending-dps", ckpt_path);
+
+    int rc = 0;
+    kng_dp_record_t recs_in[5], recs_out[8];
+    memset(recs_in, 0, sizeof(recs_in));
+    for (size_t i = 0; i < 5u; ++i) {
+        for (int k = 0; k < 8; ++k) recs_in[i].x.d[k] = (uint32_t)(0x1000u * (i + 1u) + (size_t)k);
+        for (int k = 0; k < 6; ++k) recs_in[i].s.w[k] = (uint32_t)(0x2000u * (i + 1u) + (size_t)k);
+        recs_in[i].a_cur     = (i % 2u == 0u) ? 1 : -3;
+        recs_in[i].walker_id = (uint32_t)(100u + i);
+        recs_in[i].steps_lo  = (uint32_t)(50000u + i);
+        recs_in[i].steps_hi  = 0u;
+        recs_in[i].is_micro  = 0u;
+    }
+
+    size_t got_cnt = 99u;
+    if (kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_OK ||
+        got_cnt != 0u) {
+        fprintf(stderr, "[FAIL] missing pending-dps did not return OK count=0\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+
+    if (!kng_pending_dps_save(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_in, 5u)) {
+        fprintf(stderr, "[FAIL] kng_pending_dps_save(5) failed\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+#if !defined(_WIN32)
+    {
+        struct stat pst;
+        if (stat(pend_path, &pst) != 0 || (pst.st_mode & 0777) != 0600) {
+            fprintf(stderr, "[FAIL] pending-dps mode is not 0600\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+    }
+#endif
+
+    memset(recs_out, 0, sizeof(recs_out));
+    if (kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_OK ||
+        got_cnt != 5u || memcmp(recs_in, recs_out, 5u * sizeof(kng_dp_record_t)) != 0) {
+        fprintf(stderr, "[FAIL] pending-dps reload(5) mismatch\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+
+    /* Epoch mismatch detection */
+    if (kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, "other-epoch", recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_EPOCH_MISMATCH) {
+        fprintf(stderr, "[FAIL] pending-dps did not report EPOCH_MISMATCH\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+
+    /* Partial prune to 2 records */
+    if (!kng_pending_dps_save(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_in + 3, 2u) ||
+        kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_OK ||
+        got_cnt != 2u || memcmp(recs_in + 3, recs_out, 2u * sizeof(kng_dp_record_t)) != 0) {
+        fprintf(stderr, "[FAIL] pending-dps partial prune(2) mismatch\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+
+    /* 1-bit flip -> CRC32C MUST detect corruption */
+    {
+        FILE *pfp = fopen(pend_path, "r+b");
+        if (!pfp || fseek(pfp, 140L, SEEK_SET) != 0) {
+            if (pfp) fclose(pfp);
+            rc = 1;
+            goto cleanup_pend;
+        }
+        int b = fgetc(pfp);
+        if (b == EOF || fseek(pfp, 140L, SEEK_SET) != 0 || fputc(b ^ 0x01, pfp) == EOF) {
+            fclose(pfp);
+            rc = 1;
+            goto cleanup_pend;
+        }
+        fclose(pfp);
+        if (kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_CORRUPT) {
+            fprintf(stderr, "[FAIL] pending-dps failed to detect 1-bit CRC32C corruption\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+    }
+
+    /* Save count=0 -> unlinks file cleanly */
+    if (!kng_pending_dps_save(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, NULL, 0u) ||
+        fopen(pend_path, "rb") != NULL ||
+        kng_pending_dps_load(ckpt_path, KNG_PUZZLE_ID, KNG_EPOCH, recs_out, 8u, &got_cnt) != KNG_PENDING_DPS_OK ||
+        got_cnt != 0u) {
+        fprintf(stderr, "[FAIL] pending-dps count=0 did not unlink cleanly\n");
+        rc = 1;
+        goto cleanup_pend;
+    }
+
+#if !defined(_WIN32)
+    /* 6. Linux /sys/class/power_supply USB-C PD & battery discharging matrix */
+    {
+        char ps_root[560], bat_dir[580], usb_dir[580], dev_dir[580], fpath[620];
+        snprintf(ps_root, sizeof(ps_root), "%s/ps", dir_tmpl);
+        snprintf(bat_dir, sizeof(bat_dir), "%s/BAT0", ps_root);
+        snprintf(usb_dir, sizeof(usb_dir), "%s/ucsi-source-psy", ps_root);
+        snprintf(dev_dir, sizeof(dev_dir), "%s/hidpp_battery_0", ps_root);
+        if (!kng_sup_ensure_dir(bat_dir) || !kng_sup_ensure_dir(usb_dir) || !kng_sup_ensure_dir(dev_dir)) {
+            fprintf(stderr, "[FAIL] failed creating synthetic power_supply dirs\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+        /* Peripheral battery discharging must be ignored */
+        snprintf(fpath, sizeof(fpath), "%s/scope", dev_dir);  (void)write_text_file_helper(fpath, "Device\n");
+        snprintf(fpath, sizeof(fpath), "%s/type", dev_dir);   (void)write_text_file_helper(fpath, "Battery\n");
+        snprintf(fpath, sizeof(fpath), "%s/status", dev_dir); (void)write_text_file_helper(fpath, "Discharging\n");
+        if (kng_watchdog_read_battery_sysfs(ps_root)) {
+            fprintf(stderr, "[FAIL] Device-scoped battery triggered false ON BATTERY\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+
+        /* Laptop on USB-C PD (USB_PD online=1, BAT0 Charging) -> NOT on battery */
+        snprintf(fpath, sizeof(fpath), "%s/type", bat_dir);   (void)write_text_file_helper(fpath, "Battery\n");
+        snprintf(fpath, sizeof(fpath), "%s/status", bat_dir); (void)write_text_file_helper(fpath, "Charging\n");
+        snprintf(fpath, sizeof(fpath), "%s/type", usb_dir);   (void)write_text_file_helper(fpath, "USB_PD\n");
+        snprintf(fpath, sizeof(fpath), "%s/online", usb_dir); (void)write_text_file_helper(fpath, "1\n");
+        if (kng_watchdog_read_battery_sysfs(ps_root)) {
+            fprintf(stderr, "[FAIL] USB-C PD online=1 triggered false ON BATTERY\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+
+        /* Laptop at charge threshold (online=0, BAT0 Not charging) -> NOT on battery */
+        snprintf(fpath, sizeof(fpath), "%s/online", usb_dir); (void)write_text_file_helper(fpath, "0\n");
+        snprintf(fpath, sizeof(fpath), "%s/status", bat_dir); (void)write_text_file_helper(fpath, "Not charging\n");
+        if (kng_watchdog_read_battery_sysfs(ps_root)) {
+            fprintf(stderr, "[FAIL] BAT0 'Not charging' triggered false ON BATTERY\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+
+        /* Unplugged laptop (online=0, BAT0 Discharging) -> MUST report ON BATTERY */
+        snprintf(fpath, sizeof(fpath), "%s/status", bat_dir); (void)write_text_file_helper(fpath, "Discharging\n");
+        if (!kng_watchdog_read_battery_sysfs(ps_root)) {
+            fprintf(stderr, "[FAIL] Unplugged BAT0 Discharging failed to report ON BATTERY\n");
+            rc = 1;
+            goto cleanup_pend;
+        }
+
+        snprintf(fpath, sizeof(fpath), "%s/scope", dev_dir);  remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/type", dev_dir);   remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/status", dev_dir); remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/type", usb_dir);   remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/online", usb_dir); remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/type", bat_dir);   remove(fpath);
+        snprintf(fpath, sizeof(fpath), "%s/status", bat_dir); remove(fpath);
+        rmdir(dev_dir);
+        rmdir(usb_dir);
+        rmdir(bat_dir);
+        rmdir(ps_root);
+    }
+#endif
+
+    printf("[PASS] Test 10: v0.3.1 hardening (durable .pending-dps CRC32C, Win quoting, KNG_SUP_TOKEN IPC auth, log/https sanitization, backoff, USB-C sysfs)\n");
+
+cleanup_pend:
+    remove(pend_path);
+    remove(ckpt_path);
+#if defined(_WIN32)
+    RemoveDirectoryA(dir_tmpl);
+#else
+    rmdir(dir_tmpl);
+#endif
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -1416,9 +1774,10 @@ int main(int argc, char **argv) {
     fails += test_ed25519_vectors();
     fails += test_semver_compare();
     fails += test_supervisor_helpers();
+    fails += test_v031_hardening();
 
     if (fails == 0) {
-        printf("=== ALL 10 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 11 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

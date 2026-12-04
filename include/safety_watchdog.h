@@ -112,6 +112,7 @@ void kng_watchdog_set_ignore_fan_zero(kng_watchdog_t *wd, bool ignore);
 
 /* Live Hardware Read-Only Polling (NVML + OS Battery Check) */
 bool kng_watchdog_read_battery(void);
+bool kng_watchdog_read_battery_sysfs(const char *sysfs_dir);
 void kng_watchdog_poll_hw(kng_watchdog_t *wd, kng_telemetry_t *out_tel);
 
 /* Pure Deterministic PI Governor Step (used both live AND by unit self-tests!) */
