@@ -3398,6 +3398,7 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
     uint64_t max_trail_ticks,
     uint32_t *__restrict__ w_meta,
     uint4 *__restrict__ w_rare,
+    kng_output_ring_t *__restrict__ dp_out,
     uint32_t stride,
     uint32_t idx,
     uint32_t mode,
@@ -3434,6 +3435,7 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
         if (do_rare) {
             uint64_t trl = (((uint64_t)r1.z << 32) | (uint64_t)r1.y) + 1ULL;
             if (trl >= max_trail_ticks) {
+                atomicAdd(&dp_out->ovf_respawns, 1u);
                 return KNG_MODE_DEAD;
             }
             r1.y = (uint32_t)trl;
@@ -3493,6 +3495,7 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
             if (trl >= max_trail_ticks) {
                 st_rare(&w_rare[idx],                  r0);
                 st_rare(&w_rare[(size_t)stride + idx], r1);
+                atomicAdd(&dp_out->ovf_respawns, 1u);
                 return KNG_MODE_DEAD;
             }
             r1.y = (uint32_t)trl;
@@ -3522,6 +3525,7 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
             if (trl >= max_trail_ticks) {
                 st_rare(&w_rare[idx],                  r0);
                 st_rare(&w_rare[(size_t)stride + idx], r1);
+                atomicAdd(&dp_out->ovf_respawns, 1u);
                 return KNG_MODE_DEAD;
             }
             r1.y = (uint32_t)trl;
@@ -3535,6 +3539,7 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
     if (do_rare) {
         uint64_t trl = (((uint64_t)r1.z << 32) | (uint64_t)r1.y) + 1ULL;
         if (__builtin_expect(trl >= max_trail_ticks, 0)) {
+            atomicAdd(&dp_out->ovf_respawns, 1u);
             return KNG_MODE_DEAD;
         }
         uint32_t blam     = (r1.x & 0xffffu) + 1u;
@@ -4123,6 +4128,7 @@ void k_walk_batch(
                 }
                 dx    = fe_sub_opt(ld_smem_jx(j_idx), wx);
                 was_z = fe_is_zero_dev(dx);
+                loc_ovf += (was_z ? 1u : 0u);
                 dx.d[0] |= (was_z ? 1u : 0u);
             }
 
@@ -4247,7 +4253,7 @@ void k_walk_batch(
                         next_mode = mode;
                         if (__builtin_expect(mode != KNG_MODE_NORM || do_rare, 0)) {
                             next_mode = step_canon_or_rare_cold(
-                                params.max_trail_ticks, w_meta, w_rare, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare);
+                                params.max_trail_ticks, w_meta, w_rare, dp_out, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare);
                         }
 
                         if (__builtin_expect(next_mode != KNG_MODE_DEAD, 1)) {
@@ -4264,12 +4270,8 @@ void k_walk_batch(
                             }
                             hot_out   = make_uint2(out_x, out_y);
                             keep_next = true;
-                        } else {
-                            loc_ovf++;
                         }
                     }
-                } else {
-                    loc_ovf++;
                 }
                 store_hot_ptr(cur_hot, hot_out);
             }
@@ -4893,16 +4895,17 @@ void k_walk_batch_sm61(
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                     if (__builtin_expect(mode != KNG_MODE_NORM || do_rare != 0u, 0)) {
                         next_mode = step_canon_or_rare_cold(
-                            params.max_trail_ticks, w_meta, w_rare, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
+                            params.max_trail_ticks, w_meta, w_rare, dp_out, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
                     }
 #else
                     if (__builtin_expect(mode != KNG_MODE_NORM, 0)) {
                         next_mode = step_canon_or_rare_cold(
-                            params.max_trail_ticks, w_meta, w_rare, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
+                            params.max_trail_ticks, w_meta, w_rare, dp_out, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
                     } else if (__builtin_expect(do_rare != 0u, 0)) {
                         uint4 rr1 = __ldcg(&w_rare[(size_t)stride + idx]);
                         uint64_t trl = (((uint64_t)rr1.z << 32) | (uint64_t)rr1.y) + 1ULL;
                         if (__builtin_expect(trl >= params.max_trail_ticks, 0)) {
+                            loc_ovf++;
                             next_mode = KNG_MODE_DEAD;
                         } else {
                             uint4 rr0 = __ldcg(&w_rare[idx]);
@@ -4934,7 +4937,6 @@ void k_walk_batch_sm61(
 #endif
 
                     if (__builtin_expect(next_mode == KNG_MODE_DEAD, 0)) {
-                        loc_ovf++;
                         died = 1u;
                     } else {
                         store_hot128_ptr(cur_hot, make_uint4(n0, n1, n2, kng_hot_pack_w(nl3, next_mode, next_esc2, eps_neg, next_p1)));
