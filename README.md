@@ -57,6 +57,45 @@ Press **`Ctrl+C`** at any time to stop cleanly — the client finishes the curre
 
 ---
 
+## Docker & Cloud GPUs (Vast.ai / Runpod)
+
+Requires an NVIDIA GPU host with the **NVIDIA Container Toolkit** (`--gpus all`).
+
+```bash
+docker run --rm --gpus all \
+  -e BTCROO_ADDRESS=YOUR_BTC_ADDRESS \
+  -v btcroo-data:/data \
+  ghcr.io/btcroo-io/btcroo-native:latest
+```
+
+For dedicated cloud rentals (such as Vast.ai or Runpod) with passive or liquid-cooled datacenter GPUs (`H100`, `B200`, `A100`, `A40`) that report `0%` fan speed:
+
+```bash
+docker run --rm --gpus all \
+  -e BTCROO_ADDRESS=YOUR_BTC_ADDRESS \
+  -e BTCROO_PROFILE=rig \
+  -e BTCROO_ACCEPT_RIG_MODE=1 \
+  -e BTCROO_IGNORE_FAN_ZERO=1 \
+  -v btcroo-data:/data \
+  ghcr.io/btcroo-io/btcroo-native:latest
+```
+
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `BTCROO_ADDRESS` | *(required)* | Mainnet Bitcoin payout address (`bc1...`, `1...`, or `3...`). |
+| `BTCROO_DEVICES` | `all` | Multi-GPU selector (`all` or comma-separated indices/names, e.g. `0,1`). |
+| `BTCROO_PROFILE` | `balanced` | Safety profile: `eco`, `balanced`, `high`, or `rig`. |
+| `BTCROO_ACCEPT_RIG_MODE` | `0` | Set to `1` or `true` when `BTCROO_PROFILE=rig` (`--i-accept-rig-mode`). |
+| `BTCROO_IGNORE_FAN_ZERO` | `0` | Set to `1` or `true` for passive/liquid-cooled GPUs (`--ignore-fan-zero`). |
+| `BTCROO_ALLOW_BATTERY` | `0` | Set to `1` or `true` to allow running on battery power (`--allow-battery`). |
+| `BTCROO_POOL` | *(built-in)* | Optional pool HTTPS API URL override (`--pool`). |
+| `BTCROO_DATA_DIR` | `/data` | Directory passed via `--checkpoint-dir` for checkpoints, `.pending-dps`, and `receipts.jsonl`. |
+
+- **Ephemeral cloud containers:** Cloud GPU containers are ephemeral and lose their local filesystem when stopped or destroyed. Mount `/data` with a named volume (`-v btcroo-data:/data`, which inherits `10001:10001` ownership automatically) or a host bind mount (`mkdir -p "$PWD/btcroo-data"` with `--user "$(id -u):$(id -g)" -v "$PWD/btcroo-data:/data"`, or `chown 10001:10001`) if you want to keep local copies of your signed Ed25519 receipts (`receipts*.jsonl`) and checkpoints across restarts — the pool still credits accepted Distinguished Points to your submitted `BTCROO_ADDRESS` even if the container is destroyed.
+- **Direct CLI flags & graceful stop:** Passing arguments starting with `-` (e.g. `--list-devices`, `--offline-bench 15`, `--selftest`, `--version`, `--help`) invokes `btcroo-native` directly without requiring `BTCROO_ADDRESS`. `docker stop` sends `SIGTERM` to PID 1, which finishes the current `<= 28 ms` slice, saves checkpoints, and flushes staged points before exiting.
+
+---
+
 ## Hardware Safety & Thermal Profiles
 
 `btcroo-native` loads NVML (`libnvidia-ml.so.1`) strictly **read-only** to monitor GPU temperature, fan speed, and power draw. It never modifies clocks, voltages, fan curves, or power limits, keeps kernel slices short (`<= 28 ms` target), and auto-pauses on battery power unless `--allow-battery` is passed.
