@@ -429,11 +429,42 @@ static bool flush_and_sync_file(FILE *fp) {
 #endif
 }
 
+static void sync_parent_dir_best_effort(const char *file_path) {
+#if !defined(_WIN32)
+    if (!file_path || !file_path[0]) return;
+    char dir_buf[1024];
+    const char *slash = strrchr(file_path, '/');
+    if (!slash) {
+        snprintf(dir_buf, sizeof(dir_buf), ".");
+    } else if (slash == file_path) {
+        snprintf(dir_buf, sizeof(dir_buf), "/");
+    } else {
+        size_t dlen = (size_t)(slash - file_path);
+        if (dlen >= sizeof(dir_buf)) return;
+        memcpy(dir_buf, file_path, dlen);
+        dir_buf[dlen] = '\0';
+    }
+#  ifdef O_DIRECTORY
+    int dfd = open(dir_buf, O_RDONLY | O_DIRECTORY);
+#  else
+    int dfd = open(dir_buf, O_RDONLY);
+#  endif
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+#else
+    (void)file_path;
+#endif
+}
+
 static bool atomic_rename_file(const char *tmp_path, const char *dst_path) {
 #if defined(_WIN32)
     return MoveFileExA(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
-    return rename(tmp_path, dst_path) == 0;
+    if (rename(tmp_path, dst_path) != 0) return false;
+    sync_parent_dir_best_effort(dst_path);
+    return true;
 #endif
 }
 
@@ -1035,4 +1066,228 @@ void kng_file_lock_release(kng_file_lock_t *lock) {
 #endif
     lock->handle = (intptr_t)-1;
     lock->locked = false;
+}
+
+/* ==================== Durable Pending Full-DP Journal (<checkpoint>.pending-dps) ==================== */
+
+#define KNG_PENDING_DPS_MAGIC   0x5044474bu /* "KGDP" little-endian */
+#define KNG_PENDING_DPS_VERSION 1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    char     puzzle_id[32];
+    char     epoch[64];
+    uint32_t dp_count;
+    uint32_t record_bytes;
+    uint64_t payload_bytes;
+    uint32_t crc32c;
+    uint32_t reserved;
+} kng_pending_dps_header_t;
+
+static bool derive_pending_dps_path(char *out, size_t out_cap, const char *ckpt_path) {
+    if (!out || out_cap == 0u || !ckpt_path || !ckpt_path[0]) return false;
+    int n = snprintf(out, out_cap, "%s.pending-dps", ckpt_path);
+    return (n > 0 && (size_t)n < out_cap);
+}
+
+bool kng_pending_dps_save(
+    const char *ckpt_path,
+    const char *puzzle_id,
+    const char *epoch,
+    const kng_dp_record_t *dps,
+    size_t dp_count
+) {
+    if (!ckpt_path || !ckpt_path[0] || !puzzle_id || !epoch) return false;
+    if (dp_count > KNG_MAX_PENDING_DPS) return false;
+    if (dp_count > 0u && !dps) return false;
+
+    char pending_path[1024];
+    if (!derive_pending_dps_path(pending_path, sizeof(pending_path), ckpt_path)) {
+        return false;
+    }
+
+    if (dp_count == 0u) {
+#if defined(_WIN32)
+        if (!DeleteFileA(pending_path)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND) return false;
+        }
+        return true;
+#else
+        if (unlink(pending_path) != 0) {
+            if (errno != ENOENT) return false;
+            return true;
+        }
+        sync_parent_dir_best_effort(pending_path);
+        return true;
+#endif
+    }
+
+    kng_pending_dps_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = KNG_PENDING_DPS_MAGIC;
+    hdr.version       = KNG_PENDING_DPS_VERSION;
+    snprintf(hdr.puzzle_id, sizeof(hdr.puzzle_id), "%s", puzzle_id);
+    snprintf(hdr.epoch, sizeof(hdr.epoch), "%s", epoch);
+    hdr.dp_count      = (uint32_t)dp_count;
+    hdr.record_bytes  = (uint32_t)sizeof(kng_dp_record_t);
+    hdr.payload_bytes = (uint64_t)dp_count * (uint64_t)sizeof(kng_dp_record_t);
+
+    uint32_t crc = 0u;
+    crc = kng_crc32c(crc, (const uint8_t *)&hdr, sizeof(hdr));
+    crc = kng_crc32c(crc, (const uint8_t *)dps, dp_count * sizeof(kng_dp_record_t));
+    hdr.crc32c = crc;
+
+    char tmp_path[1064];
+    FILE *fp = create_temp_ckpt_file(pending_path, tmp_path, sizeof(tmp_path));
+    if (!fp) return false;
+
+    bool ok = true;
+    if (fwrite(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) ok = false;
+    if (ok && fwrite(dps, sizeof(kng_dp_record_t), dp_count, fp) != dp_count) ok = false;
+    if (ok && !flush_and_sync_file(fp)) ok = false;
+    if (fclose(fp) != 0) ok = false;
+
+    if (!ok) {
+        remove(tmp_path);
+        return false;
+    }
+    if (!atomic_rename_file(tmp_path, pending_path)) {
+        remove(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+kng_pending_dps_status_t kng_pending_dps_load(
+    const char *ckpt_path,
+    const char *expected_puzzle_id,
+    const char *expected_epoch,
+    kng_dp_record_t *out_dps,
+    size_t max_dps,
+    size_t *out_count
+) {
+    if (out_count) *out_count = 0u;
+    if (!ckpt_path || !ckpt_path[0] || !out_count) return KNG_PENDING_DPS_CORRUPT;
+
+    char pending_path[1024];
+    if (!derive_pending_dps_path(pending_path, sizeof(pending_path), ckpt_path)) {
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    FILE *fp = NULL;
+    uint64_t file_size = 0ULL;
+#if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(pending_path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return KNG_PENDING_DPS_OK;
+        }
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    fp = fopen(pending_path, "rb");
+    if (!fp) return KNG_PENDING_DPS_CORRUPT;
+    struct __stat64 st;
+    if (_fstat64(_fileno(fp), &st) != 0 || (st.st_mode & _S_IFREG) == 0 ||
+        st.st_size < (__int64)sizeof(kng_pending_dps_header_t)) {
+        fclose(fp);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    file_size = (uint64_t)st.st_size;
+#else
+    int fd = open(pending_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) return KNG_PENDING_DPS_OK;
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(kng_pending_dps_header_t)) {
+        close(fd);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    file_size = (uint64_t)st.st_size;
+    fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+#endif
+
+    kng_pending_dps_header_t hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+        fclose(fp);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+    hdr.puzzle_id[sizeof(hdr.puzzle_id) - 1] = '\0';
+    hdr.epoch[sizeof(hdr.epoch) - 1]         = '\0';
+
+    if (hdr.magic != KNG_PENDING_DPS_MAGIC ||
+        hdr.version != KNG_PENDING_DPS_VERSION ||
+        hdr.record_bytes != (uint32_t)sizeof(kng_dp_record_t) ||
+        hdr.dp_count > KNG_MAX_PENDING_DPS) {
+        fclose(fp);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    uint64_t expected_payload = (uint64_t)hdr.dp_count * (uint64_t)sizeof(kng_dp_record_t);
+    if (hdr.payload_bytes != expected_payload ||
+        file_size != (uint64_t)sizeof(kng_pending_dps_header_t) + expected_payload) {
+        fclose(fp);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    size_t cnt = (size_t)hdr.dp_count;
+    kng_dp_record_t *buf = (cnt > 0u)
+        ? (kng_dp_record_t *)malloc(cnt * sizeof(kng_dp_record_t))
+        : NULL;
+    if (cnt > 0u && !buf) {
+        fclose(fp);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    bool read_ok = (cnt == 0u) || (fread(buf, sizeof(kng_dp_record_t), cnt, fp) == cnt);
+    uint8_t extra = 0;
+    if (read_ok && fread(&extra, 1, 1, fp) != 0) {
+        read_ok = false;
+    }
+    fclose(fp);
+    if (!read_ok) {
+        free(buf);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    kng_pending_dps_header_t hdr_zero = hdr;
+    hdr_zero.crc32c = 0u;
+    uint32_t calc_crc = kng_crc32c(0u, (const uint8_t *)&hdr_zero, sizeof(hdr_zero));
+    if (cnt > 0u) {
+        calc_crc = kng_crc32c(calc_crc, (const uint8_t *)buf, cnt * sizeof(kng_dp_record_t));
+    }
+    if (calc_crc != hdr.crc32c) {
+        free(buf);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    if ((expected_puzzle_id && strcmp(hdr.puzzle_id, expected_puzzle_id) != 0) ||
+        (expected_epoch && strcmp(hdr.epoch, expected_epoch) != 0)) {
+        free(buf);
+        return KNG_PENDING_DPS_EPOCH_MISMATCH;
+    }
+
+    if (cnt > max_dps || (cnt > 0u && !out_dps)) {
+        free(buf);
+        return KNG_PENDING_DPS_CORRUPT;
+    }
+
+    if (cnt > 0u) {
+        memcpy(out_dps, buf, cnt * sizeof(kng_dp_record_t));
+    }
+    free(buf);
+    *out_count = cnt;
+    return KNG_PENDING_DPS_OK;
 }

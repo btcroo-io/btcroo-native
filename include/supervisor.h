@@ -24,6 +24,7 @@ extern "C" {
 #define KNG_SUP_MAX_RESTARTS_WINDOW  5u
 #define KNG_SUP_RESTART_WINDOW_MS    600000ULL /* 10 minutes */
 #define KNG_SUP_SUMMARY_INTERVAL_MS  30000ULL  /* 30 seconds */
+#define KNG_SUP_TOKEN_ENV            "KNG_SUP_TOKEN"
 
 typedef struct {
     uint64_t crash_timestamps_ms[KNG_SUP_MAX_RESTARTS_WINDOW];
@@ -101,8 +102,22 @@ bool kng_sup_backoff_record_crash(
     uint64_t *out_delay_ms
 );
 
-/* Parse `[sup-metric] ...` telemetry marker emitted by `--supervisor-child`. */
+/* Parse `[sup-metric] ...` / `[sup-metric:<token>] ...` telemetry marker emitted by `--supervisor-child`. */
 bool kng_sup_parse_metric_line(const char *line, kng_sup_metric_t *out);
+bool kng_sup_parse_metric_line_auth(
+    const char *line,
+    const char *expected_token,
+    kng_sup_metric_t *out
+);
+bool kng_sup_parse_halt_line_auth(
+    const char *line,
+    const char *expected_token,
+    const char **out_reason
+);
+
+/* Windows CommandLineToArgvW-compatible argument quoting & child argv flag stripping. */
+bool kng_sup_append_win_quoted_arg(char *dst, size_t cap, size_t *pos, const char *arg);
+void kng_sup_strip_arg_flag(char **argv, int *inout_argc, const char *flag);
 
 /* Create directory (recursively) if missing; returns false if path exists as non-directory or fails. */
 bool kng_sup_ensure_dir(const char *dir_path);

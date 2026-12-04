@@ -3420,7 +3420,8 @@ __device__ __noinline__ uint32_t step_canon_or_rare_cold(
     };
     auto st_rare = [pol_first](uint4 *ptr, uint4 v) {
         asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol_first));
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol_first)
+            : "memory");
     };
 #else
     auto ld_rare = [](const uint4 *ptr) -> uint4 { return __ldcg(ptr); };
@@ -3947,7 +3948,8 @@ void k_walk_batch(
     };
     auto st_u4_pol = [](uint4 *ptr, uint4 v, uint64_t pol) {
         asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol)
+            : "memory");
     };
     auto ld_u2_pol = [](const uint2 *ptr, uint64_t pol) -> uint2 {
         uint2 v;
@@ -3958,7 +3960,8 @@ void k_walk_batch(
     };
     auto st_u2_pol = [](uint2 *ptr, uint2 v, uint64_t pol) {
         asm volatile("st.global.cs.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
-            :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol));
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol)
+            : "memory");
     };
 #endif
     auto load_wx_ptr = [&](const uint4 *ptr) -> Fe256 {
@@ -4144,7 +4147,7 @@ void k_walk_batch(
 
             Fe256 inv_b = fe_mul_walk(inv_pair, dx_peer);
 
-            Fe256    rx;
+            Fe256    rx = fe_zero_dev();
             uint32_t next_mode = KNG_MODE_DEAD;
             uint32_t next_esc2 = 0u;
             bool     keep_next = false;
@@ -4261,8 +4264,12 @@ void k_walk_batch(
                             }
                             hot_out   = make_uint2(out_x, out_y);
                             keep_next = true;
+                        } else {
+                            loc_ovf++;
                         }
                     }
+                } else {
+                    loc_ovf++;
                 }
                 store_hot_ptr(cur_hot, hot_out);
             }
@@ -4500,17 +4507,20 @@ void k_walk_batch_sm61(
     auto ld_u4_stream = [](const uint4 *ptr) -> uint4 {
         uint4 v;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
-        asm("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-            : "l"(ptr));
+            : "l"(ptr)
+            : "memory");
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
-        asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-            : "l"(ptr));
+            : "l"(ptr)
+            : "memory");
 #else
-        asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-            : "l"(ptr));
+            : "l"(ptr)
+            : "memory");
 #endif
         return v;
     };
@@ -4521,7 +4531,8 @@ void k_walk_batch_sm61(
             : "memory");
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
         asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};"
-            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+            : "memory");
 #else
         asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
             :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
@@ -4564,7 +4575,8 @@ void k_walk_batch_sm61(
     };
     auto st_u4_pol = [](uint4 *ptr, uint4 v, uint64_t pol) {
         asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol)
+            : "memory");
     };
 #endif
     auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
@@ -4755,7 +4767,7 @@ void k_walk_batch_sm61(
             }
 #endif
 
-            Fe256    rx;
+            Fe256    rx = fe_zero_dev();
             uint32_t next_mode = KNG_MODE_DEAD;
             uint32_t next_esc2 = 0u;
             uint32_t keep_next = 0u;
@@ -4922,6 +4934,7 @@ void k_walk_batch_sm61(
 #endif
 
                     if (__builtin_expect(next_mode == KNG_MODE_DEAD, 0)) {
+                        loc_ovf++;
                         died = 1u;
                     } else {
                         store_hot128_ptr(cur_hot, make_uint4(n0, n1, n2, kng_hot_pack_w(nl3, next_mode, next_esc2, eps_neg, next_p1)));
@@ -4934,6 +4947,7 @@ void k_walk_batch_sm61(
                     keep_next = 1u;
                 }
             } else if (alive != 0u) {
+                loc_ovf++;
                 store_hot128_ptr(cur_hot, kng_hot_dead_u4());
             }
 
@@ -5155,11 +5169,14 @@ static uint64_t cuda_vram_budget_override(uint64_t free_vram, uint64_t total_vra
 
 static uint64_t cuda_estimate_vram_bytes(
     KngLayoutMode layout_mode,
+    bool m1_warp_tiled_pts,
     uint32_t nw,
     uint32_t grid_blocks,
     uint32_t block_threads
 ) {
-    uint64_t per_walker = (layout_mode == KNG_LAYOUT_M1_LINEAR) ? 268ULL : 288ULL;
+    uint64_t per_walker = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+        ? (m1_warp_tiled_pts ? 284ULL : 268ULL)
+        : 288ULL;
     uint64_t tail_bytes = (uint64_t)grid_blocks * (uint64_t)block_threads * 32ULL;
     uint64_t fixed_misc = 8ULL * 1024ULL * 1024ULL;
     return (uint64_t)nw * per_walker + tail_bytes + fixed_misc;
@@ -5208,15 +5225,15 @@ static KngLayoutMode cuda_select_layout_mode(
     /* Hardware-verified layout selection across 10 CUDA architectures:
      * - m=1 (linear, 5M+1S, 0 SHFL/SEL/jlog, 0 B spills):
      *   - sm_61 Pascal (cc < 7)
-     *   - sm_89 Ada large-L2 (>=24 MiB, e.g. RTX 4090: 11.78 vs 11.18 Gops/s on m=2)
-     *   - sm_100 Blackwell DC (8 TB/s HBM3e B200: 15.10 vs 12.89 Gops/s on m=2, +17.2%)
-     *   - sm_120 Blackwell Consumer/Workstation (RTX 5090 16.06, RTX 5080 9.31 Gops/s)
+     *   - sm_80 A100 HBM2e (6.91 Gops/s active, 6.62 Gops/s rig sustained at b_th=1024)
+     *   - sm_89 Ada large-L2 (>=24 MiB, e.g. RTX 4090: 12.60 Gops/s active)
+     *   - sm_90 Hopper H100/H200 HBM3 (12.33 Gops/s active, 11.81 Gops/s rig sustained at b_th=1024)
+     *   - sm_100 Blackwell DC (8 TB/s HBM3e B200: 15.70 Gops/s active)
+     *   - sm_120 Blackwell Consumer/Workstation (RTX 5090 17.42, RTX 5080 9.28 Gops/s)
      * - m=2 (2-KiB tiled + jlog, 20% less HBM/VRAM traffic, 0 B spills):
-     *   - sm_70/sm_75 Volta/Turing
-     *   - sm_80 A100 HBM2e (5.74 Gops/s at b_th=256)
+     *   - sm_70/sm_75 Volta/Turing (RTX 2070: 2.07 Gops/s active)
      *   - sm_86 Ampere small-L2 (A40/RTX 3090: 3.43 Gops/s at b_th=6)
-     *   - sm_89 Ada small-L2 (<24 MiB)
-     *   - sm_90 Hopper H100/H200 HBM3 (10.52 Gops/s at b_th=22 vs 9.18 on m=1) */
+     *   - sm_89 Ada small-L2 (<24 MiB) */
     const bool has_large_l2 = (l2_cache_bytes >= 24ULL * 1024ULL * 1024ULL);
     const bool prefer_m1 = (cc_major < 7u) ||
                            (cc_major >= 9u) ||
@@ -5408,6 +5425,7 @@ static CudaArchProfile cuda_select_arch_profile(
 
 static bool cuda_choose_auto_shape(
     KngLayoutMode layout_mode,
+    bool m1_warp_tiled_pts,
     uint32_t sm_count,
     uint32_t block_threads,
     uint32_t default_b_th,
@@ -5420,7 +5438,9 @@ static bool cuda_choose_auto_shape(
     if (sm_count == 0u || block_threads == 0u) return false;
     if (blocks_per_sm == 0u) blocks_per_sm = 1u;
     uint32_t min_b      = (layout_mode == KNG_LAYOUT_M2_TILED_JLOG) ? 2u : 1u;
-    uint64_t per_walker = (layout_mode == KNG_LAYOUT_M1_LINEAR) ? 268ULL : 288ULL;
+    uint64_t per_walker = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+        ? (m1_warp_tiled_pts ? 284ULL : 268ULL)
+        : 288ULL;
     uint64_t fixed_misc = 8ULL * 1024ULL * 1024ULL;
     uint64_t unit       = (uint64_t)block_threads * (uint64_t)min_b;
 
@@ -5471,6 +5491,7 @@ static bool cuda_choose_auto_shape(
 
 static bool cuda_choose_override_shape(
     KngLayoutMode layout_mode,
+    bool m1_warp_tiled_pts,
     uint32_t sm_count,
     uint32_t block_threads,
     uint32_t req_nw,
@@ -5525,7 +5546,7 @@ static bool cuda_choose_override_shape(
     }
 
     uint64_t budget = cuda_vram_budget_override(free_vram, total_vram);
-    uint64_t needed = cuda_estimate_vram_bytes(layout_mode, nw, grid_blocks, block_threads);
+    uint64_t needed = cuda_estimate_vram_bytes(layout_mode, m1_warp_tiled_pts, nw, grid_blocks, block_threads);
     if (needed > budget) {
         fprintf(stderr,
                 "[cuda] Out of VRAM for %u walkers: needs %.1f MiB, safe GPU budget is %.1f MiB "
@@ -5564,8 +5585,10 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
         CudaArchProfile arch = cuda_select_arch_profile(
             d->compute_major, d->compute_minor, d->sm_count, l2_bytes, layout, true);
         uint64_t budget = cuda_vram_budget_auto((uint64_t)prop.totalGlobalMem, (uint64_t)prop.totalGlobalMem);
+        bool est_m1_tiled = (layout == KNG_LAYOUT_M1_LINEAR &&
+                             d->compute_major == 9u && d->compute_minor == 0u);
         uint32_t gb = 0u, b_th = 0u, rec = 0u;
-        if (cuda_choose_auto_shape(layout, d->sm_count, arch.block_threads,
+        if (cuda_choose_auto_shape(layout, est_m1_tiled, d->sm_count, arch.block_threads,
                                    arch.default_b_th, arch.blocks_per_sm,
                                    budget, &gb, &b_th, &rec)) {
             d->block_threads       = arch.block_threads;
@@ -5600,6 +5623,26 @@ static void cuda_destroy(void *raw_ctx) {
     if (ctx->d_dp_out)   cudaFree(ctx->d_dp_out);
     if (ctx->h_dp_out)   cudaFreeHost(ctx->h_dp_out);
     free(ctx);
+}
+
+/* Query compiled kernel attributes on the active CUDA device so host buffer layout
+ * (`m1_warp_tiled_pts`: 40*nw words in `d_w_pts` with `d_w_hot128 == NULL`) matches
+ * the exact `#if __CUDA_ARCH__ == 900` branch baked into the loaded cubin / JIT'd PTX:
+ * - Native sm_90 cubin: `ptxVersion == 90 && binaryVersion == 90` -> true.
+ * - PTX JIT of `compute_89` on H100 (`sm_90`): `ptxVersion == 89` (`__CUDA_ARCH__ == 890`) -> false.
+ * - PTX JIT of `compute_90` on `sm_100`/`sm_120`: `ptxVersion == 90` (`__CUDA_ARCH__ == 900`) -> true. */
+static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads) {
+    cudaFuncAttributes attr;
+    memset(&attr, 0, sizeof(attr));
+    const void *fn = (block_threads == 128u) ? (const void *)k_walk_batch_sm61<128u>
+                   : (block_threads == 256u) ? (const void *)k_walk_batch_sm61<256u>
+                   : (const void *)k_walk_batch_sm61<512u>;
+    if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    int compiled_arch = (attr.ptxVersion > 0) ? attr.ptxVersion : attr.binaryVersion;
+    return compiled_arch == 90;
 }
 
 static void *cuda_create(
@@ -5672,13 +5715,13 @@ static void *cuda_create(
     ctx->layout_mode     = layout_mode;
     ctx->block_threads   = block_threads;
     ctx->batch_base      = 0ULL;
-    ctx->enable_micro_dp   = opts->enable_micro_dp;
-    ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR &&
-                              sel->compute_major == 9u && sel->compute_minor == 0u);
+    ctx->enable_micro_dp = opts->enable_micro_dp;
     ctx->puzzle          = *puzzle;
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
+    ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR) &&
+                             cuda_m1_kernel_uses_sm90_tiled_pts(block_threads);
     if (sel->compute_major >= 8u && sel->compute_major != 10u &&
         sel->compute_major != 9u &&
         !(sel->compute_major == 8u && sel->compute_minor == 0u)) {
@@ -5702,13 +5745,13 @@ static void *cuda_create(
     {
         uint64_t auto_budget = cuda_vram_budget_auto(free_vram, total_vram);
         bool have_auto = cuda_choose_auto_shape(
-            layout_mode, sel->sm_count, block_threads,
+            layout_mode, ctx->m1_warp_tiled_pts, sel->sm_count, block_threads,
             arch.default_b_th, arch.blocks_per_sm, auto_budget,
             &auto_gb, &auto_b_th, &auto_nw);
 
         if (opts->num_walkers > 0u) {
             if (!cuda_choose_override_shape(
-                    layout_mode, sel->sm_count, block_threads, opts->num_walkers,
+                    layout_mode, ctx->m1_warp_tiled_pts, sel->sm_count, block_threads, opts->num_walkers,
                     free_vram, total_vram, &grid_blocks, &b_th, &nw)) {
                 goto fail;
             }

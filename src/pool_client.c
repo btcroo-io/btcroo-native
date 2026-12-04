@@ -117,6 +117,49 @@ static bool buf_append_json_escaped(kng_buf_t *b, const char *s) {
     return buf_append(b, "\"", 1u);
 }
 
+void kng_sanitize_log_ascii(char *dst, size_t dst_cap, const char *src, size_t max_src_len) {
+    if (!dst || dst_cap == 0u) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t w = 0u;
+    for (size_t i = 0u; i < max_src_len && src[i] != '\0' && w + 1u < dst_cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\r' || c == '\n' || c == '\t') {
+            dst[w++] = ' ';
+        } else if (c < 0x20u || c >= 0x7Fu) {
+            dst[w++] = '?';
+        } else {
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+}
+
+uint64_t kng_pool_retry_backoff_ms(uint32_t consecutive_failures, uint64_t jitter_seed) {
+    uint32_t exp_step = (consecutive_failures == 0u) ? 0u
+                      : (consecutive_failures - 1u < 4u) ? (consecutive_failures - 1u)
+                      : 4u;
+    uint64_t base_ms = 5000ULL << exp_step;
+    if (base_ms > 60000ULL) base_ms = 60000ULL;
+
+    uint64_t z = jitter_seed + ((uint64_t)(consecutive_failures + 1u) * 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+
+    if (base_ms >= 60000ULL) {
+        /* At the 60s cap, jitter within [50000 ms .. 60000 ms] so multi-GPU rigs desynchronize. */
+        return 50000ULL + (z % 10001ULL);
+    }
+    uint64_t span = base_ms / 4ULL;
+    uint64_t out  = base_ms + (span > 0ULL ? (z % (span + 1ULL)) : 0ULL);
+    if (out < 5000ULL)  out = 5000ULL;
+    if (out > 60000ULL) out = 60000ULL;
+    return out;
+}
+
 /* ==================== Strict URL Scheme & Authority Validation ==================== */
 
 static bool is_loopback_host(const char *host) {
@@ -277,13 +320,14 @@ static bool load_dlcurl(void) {
         h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
     }
     if (!h) return false;
-    *(void **)(&g_dlcurl.easy_init)      = dlsym(h, "curl_easy_init");
-    *(void **)(&g_dlcurl.easy_setopt)    = dlsym(h, "curl_easy_setopt");
-    *(void **)(&g_dlcurl.easy_perform)   = dlsym(h, "curl_easy_perform");
-    *(void **)(&g_dlcurl.easy_getinfo)   = dlsym(h, "curl_easy_getinfo");
-    *(void **)(&g_dlcurl.easy_cleanup)   = dlsym(h, "curl_easy_cleanup");
-    *(void **)(&g_dlcurl.slist_append)   = dlsym(h, "curl_slist_append");
-    *(void **)(&g_dlcurl.slist_free_all) = dlsym(h, "curl_slist_free_all");
+    void *sym = NULL;
+    sym = dlsym(h, "curl_easy_init");      memcpy(&g_dlcurl.easy_init,      &sym, sizeof(sym));
+    sym = dlsym(h, "curl_easy_setopt");    memcpy(&g_dlcurl.easy_setopt,    &sym, sizeof(sym));
+    sym = dlsym(h, "curl_easy_perform");   memcpy(&g_dlcurl.easy_perform,   &sym, sizeof(sym));
+    sym = dlsym(h, "curl_easy_getinfo");   memcpy(&g_dlcurl.easy_getinfo,   &sym, sizeof(sym));
+    sym = dlsym(h, "curl_easy_cleanup");   memcpy(&g_dlcurl.easy_cleanup,   &sym, sizeof(sym));
+    sym = dlsym(h, "curl_slist_append");   memcpy(&g_dlcurl.slist_append,   &sym, sizeof(sym));
+    sym = dlsym(h, "curl_slist_free_all"); memcpy(&g_dlcurl.slist_free_all, &sym, sizeof(sym));
     g_dlcurl.ok = g_dlcurl.easy_init && g_dlcurl.easy_setopt && g_dlcurl.easy_perform &&
                   g_dlcurl.easy_getinfo && g_dlcurl.easy_cleanup &&
                   g_dlcurl.slist_append && g_dlcurl.slist_free_all;
@@ -323,13 +367,29 @@ static bool http_request_opts(
     CURL *curl = curl_easy_init();
     if (!curl) return false;
     struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: application/json");
+    struct curl_slist *h1 = curl_slist_append(headers, "Content-Type: application/json");
+    if (!h1) {
+        curl_easy_cleanup(curl);
+        return false;
+    }
+    headers = h1;
+    struct curl_slist *h2 = curl_slist_append(headers, "Accept: application/json");
+    if (!h2) {
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+        return false;
+    }
+    headers = h2;
     struct curl_slist *resolve_list = NULL;
     const char *env_resolve = getenv("KNG_CURL_RESOLVE");
     if (env_resolve && env_resolve[0]) {
         resolve_list = curl_slist_append(resolve_list, env_resolve);
-        curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve_list);
+        if (!resolve_list || curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve_list) != CURLE_OK) {
+            if (resolve_list) curl_slist_free_all(resolve_list);
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            return false;
+        }
     }
 
     bool proto_ok = false;
@@ -351,26 +411,29 @@ static bool http_request_opts(
         }
     }
 #  endif
-    if (!proto_ok) {
+    bool opts_ok = proto_ok
+        && (curl_easy_setopt(curl, CURLOPT_URL, url) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)KNG_HTTP_MAX_RESP_BYTES) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_resp) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_USERAGENT, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION) == CURLE_OK);
+    if (opts_ok && is_https) {
+        opts_ok = (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK)
+               && (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK);
+    }
+    if (opts_ok && strcmp(method, "POST") == 0) {
+        opts_ok = (curl_easy_setopt(curl, CURLOPT_POST, 1L) == CURLE_OK)
+               && (curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body ? json_body : "{}") == CURLE_OK);
+    }
+    if (!opts_ok) {
         if (resolve_list) curl_slist_free_all(resolve_list);
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         return false;
-    }
-
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)KNG_HTTP_MAX_RESP_BYTES);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_resp);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "btcroo-native/3.8");
-
-    if (strcmp(method, "POST") == 0) {
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body ? json_body : "{}");
     }
 
     CURLcode res = curl_easy_perform(curl);
@@ -416,7 +479,11 @@ static bool http_request_opts(
     (void)path_buf;
     (void)port;
 
-    HINTERNET hSession = WinHttpOpen(L"btcroo-native/3.8",
+    wchar_t w_ua[64];
+    if (MultiByteToWideChar(CP_UTF8, 0, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION, -1, w_ua, 64) <= 0) {
+        return false;
+    }
+    HINTERNET hSession = WinHttpOpen(w_ua,
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
@@ -526,13 +593,29 @@ static bool http_request_opts(
     kng_curl_t *curl = g_dlcurl.easy_init();
     if (!curl) return false;
     kng_curl_slist_t *headers = NULL;
-    headers = g_dlcurl.slist_append(headers, "Content-Type: application/json");
-    headers = g_dlcurl.slist_append(headers, "Accept: application/json");
+    kng_curl_slist_t *h1 = g_dlcurl.slist_append(headers, "Content-Type: application/json");
+    if (!h1) {
+        g_dlcurl.easy_cleanup(curl);
+        return false;
+    }
+    headers = h1;
+    kng_curl_slist_t *h2 = g_dlcurl.slist_append(headers, "Accept: application/json");
+    if (!h2) {
+        g_dlcurl.slist_free_all(headers);
+        g_dlcurl.easy_cleanup(curl);
+        return false;
+    }
+    headers = h2;
     kng_curl_slist_t *resolve_list = NULL;
     const char *env_resolve = getenv("KNG_CURL_RESOLVE");
     if (env_resolve && env_resolve[0]) {
         resolve_list = g_dlcurl.slist_append(resolve_list, env_resolve);
-        g_dlcurl.easy_setopt(curl, 10203 /* CURLOPT_RESOLVE */, resolve_list);
+        if (!resolve_list || g_dlcurl.easy_setopt(curl, 10203 /* CURLOPT_RESOLVE */, resolve_list) != 0) {
+            if (resolve_list) g_dlcurl.slist_free_all(resolve_list);
+            g_dlcurl.slist_free_all(headers);
+            g_dlcurl.easy_cleanup(curl);
+            return false;
+        }
     }
 
     const char *proto_str = is_https ? "https" : "http";
@@ -543,25 +626,29 @@ static bool http_request_opts(
         proto_ok = (g_dlcurl.easy_setopt(curl, 181 /* CURLOPT_PROTOCOLS */, proto_mask) == 0 &&
                     g_dlcurl.easy_setopt(curl, 182 /* CURLOPT_REDIR_PROTOCOLS */, proto_mask) == 0);
     }
-    if (!proto_ok) {
+    bool opts_ok = proto_ok
+        && (g_dlcurl.easy_setopt(curl, 10002 /* CURLOPT_URL */, url) == 0)
+        && (g_dlcurl.easy_setopt(curl, 10023 /* CURLOPT_HTTPHEADER */, headers) == 0)
+        && (g_dlcurl.easy_setopt(curl, 52    /* CURLOPT_FOLLOWLOCATION */, 0L) == 0)
+        && (g_dlcurl.easy_setopt(curl, 30117 /* CURLOPT_MAXFILESIZE_LARGE */, (int64_t)KNG_HTTP_MAX_RESP_BYTES) == 0)
+        && (g_dlcurl.easy_setopt(curl, 20011 /* CURLOPT_WRITEFUNCTION */, curl_write_cb) == 0)
+        && (g_dlcurl.easy_setopt(curl, 10001 /* CURLOPT_WRITEDATA */, out_resp) == 0)
+        && (g_dlcurl.easy_setopt(curl, 78    /* CURLOPT_CONNECTTIMEOUT */, 8L) == 0)
+        && (g_dlcurl.easy_setopt(curl, 13    /* CURLOPT_TIMEOUT */, 20L) == 0)
+        && (g_dlcurl.easy_setopt(curl, 10018 /* CURLOPT_USERAGENT */, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION) == 0);
+    if (opts_ok && is_https) {
+        opts_ok = (g_dlcurl.easy_setopt(curl, 64 /* CURLOPT_SSL_VERIFYPEER */, 1L) == 0)
+               && (g_dlcurl.easy_setopt(curl, 81 /* CURLOPT_SSL_VERIFYHOST */, 2L) == 0);
+    }
+    if (opts_ok && strcmp(method, "POST") == 0) {
+        opts_ok = (g_dlcurl.easy_setopt(curl, 47    /* CURLOPT_POST */, 1L) == 0)
+               && (g_dlcurl.easy_setopt(curl, 10015 /* CURLOPT_POSTFIELDS */, json_body ? json_body : "{}") == 0);
+    }
+    if (!opts_ok) {
         if (resolve_list) g_dlcurl.slist_free_all(resolve_list);
         g_dlcurl.slist_free_all(headers);
         g_dlcurl.easy_cleanup(curl);
         return false;
-    }
-
-    g_dlcurl.easy_setopt(curl, 10002 /* CURLOPT_URL */, url);
-    g_dlcurl.easy_setopt(curl, 10023 /* CURLOPT_HTTPHEADER */, headers);
-    g_dlcurl.easy_setopt(curl, 52    /* CURLOPT_FOLLOWLOCATION */, 0L);
-    g_dlcurl.easy_setopt(curl, 30117 /* CURLOPT_MAXFILESIZE_LARGE */, (int64_t)KNG_HTTP_MAX_RESP_BYTES);
-    g_dlcurl.easy_setopt(curl, 20011 /* CURLOPT_WRITEFUNCTION */, curl_write_cb);
-    g_dlcurl.easy_setopt(curl, 10001 /* CURLOPT_WRITEDATA */, out_resp);
-    g_dlcurl.easy_setopt(curl, 78    /* CURLOPT_CONNECTTIMEOUT */, 8L);
-    g_dlcurl.easy_setopt(curl, 13    /* CURLOPT_TIMEOUT */, 20L);
-    g_dlcurl.easy_setopt(curl, 10018 /* CURLOPT_USERAGENT */, "btcroo-native/3.8");
-    if (strcmp(method, "POST") == 0) {
-        g_dlcurl.easy_setopt(curl, 47    /* CURLOPT_POST */, 1L);
-        g_dlcurl.easy_setopt(curl, 10015 /* CURLOPT_POSTFIELDS */, json_body ? json_body : "{}");
     }
     int res = g_dlcurl.easy_perform(curl);
     if (res == 0) {
@@ -624,7 +711,7 @@ static bool json_parse_string(const char **pp, const char *end, char *out, size_
                     cp = (cp << 4) | nib;
                 }
                 p += 4;
-                if (cp < 0x20u || cp > 0x7Fu) {
+                if (cp < 0x20u || cp >= 0x7Fu) {
                     decoded = '?'; /* Non-ASCII / control escape marker for safe rejection by token checks */
                 } else {
                     decoded = (char)cp;
@@ -1072,6 +1159,8 @@ static size_t verify_and_persist_receipts(
     if (p < arr_end && *p == ']') return 0u;
 
     FILE *fp = NULL;
+    bool open_failed_logged = false;
+    bool write_failed       = false;
     size_t verified_count = 0u;
     uint64_t confirmed_mask = 0ULL;
 
@@ -1099,7 +1188,16 @@ static size_t verify_and_persist_receipts(
             }
             if (matched && path && path[0]) {
                 if (!require_submitted_match) verified_count++;
-                if (!fp) fp = open_receipts_append_safe(path);
+                if (!fp && !open_failed_logged) {
+                    fp = open_receipts_append_safe(path);
+                    if (!fp) {
+                        open_failed_logged = true;
+                        fprintf(stderr,
+                                "[pool] WARNING: Failed to open receipts log \"%s\" for append (errno=%d); "
+                                "verified Ed25519 receipt(s) could not be saved locally!\n",
+                                path, errno);
+                    }
+                }
                 if (fp) {
                     char line[512];
                     int ln = snprintf(
@@ -1109,7 +1207,11 @@ static size_t verify_and_persist_receipts(
                         rec.dp_hash, rec.owner_hash, rec.x_prefix, rec.epoch,
                         (long long)rec.issued_at, rec.sig_b64, rec.key_id);
                     if (ln > 0 && (size_t)ln < sizeof(line)) {
-                        fwrite(line, 1u, (size_t)ln, fp);
+                        if (fwrite(line, 1u, (size_t)ln, fp) != (size_t)ln) {
+                            write_failed = true;
+                        }
+                    } else {
+                        write_failed = true;
                     }
                 }
             }
@@ -1122,18 +1224,16 @@ static size_t verify_and_persist_receipts(
     }
 
     if (fp) {
-        fflush(fp);
-        fclose(fp);
+        if (fflush(fp) != 0) write_failed = true;
+        if (fclose(fp) != 0) write_failed = true;
+        if (write_failed) {
+            fprintf(stderr,
+                    "[pool] WARNING: Failed to write/flush verified Ed25519 receipt(s) to \"%s\" (errno=%d)!\n",
+                    path, errno);
+        }
     }
     if (out_confirmed_mask) *out_confirmed_mask = confirmed_mask;
     return verified_count;
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((unused))
-#endif
-static void persist_receipts_jsonl(const char *path, const char *resp_json) {
-    (void)verify_and_persist_receipts(path, resp_json, KNG_EPOCH, NULL, NULL, 0u, false, NULL);
 }
 
 /* ==================== Public Pool API & Semver Check ==================== */
@@ -1285,21 +1385,32 @@ static bool parse_client_version_obj(
         return false;
     }
 
-    (void)json_obj_extract_string(obj_start, obj_end, "minVersion",
-                                  info.min_version, sizeof(info.min_version));
-    (void)json_obj_extract_string(obj_start, obj_end, "downloadUrl",
-                                  info.download_url, sizeof(info.download_url));
+    char raw_min[sizeof(info.min_version)];
+    memset(raw_min, 0, sizeof(raw_min));
+    if (json_obj_extract_string(obj_start, obj_end, "minVersion", raw_min, sizeof(raw_min))) {
+        kng_semver_t parsed_min_chk;
+        if (parse_semver(raw_min, &parsed_min_chk)) {
+            snprintf(info.min_version, sizeof(info.min_version), "%s", raw_min);
+        }
+    }
+
+    char raw_dl[sizeof(info.download_url)];
+    memset(raw_dl, 0, sizeof(raw_dl));
+    if (json_obj_extract_string(obj_start, obj_end, "downloadUrl", raw_dl, sizeof(raw_dl))) {
+        char san_dl[sizeof(info.download_url)];
+        kng_sanitize_log_ascii(san_dl, sizeof(san_dl), raw_dl, sizeof(raw_dl));
+        bool dl_https = false;
+        if (parse_validate_http_url(san_dl, false, &dl_https, NULL, 0u, NULL, NULL, 0u) && dl_https) {
+            snprintf(info.download_url, sizeof(info.download_url), "%s", san_dl);
+        }
+    }
 
     const char *ns = NULL, *ne = NULL;
     if (json_obj_find_field(obj_start, obj_end, "releaseNotes", &ns, &ne) && ns < ne && *ns == '"') {
         char notes_tmp[512];
         if (json_parse_string(&ns, ne, notes_tmp, sizeof(notes_tmp))) {
-            size_t nlen = strlen(notes_tmp);
-            if (nlen >= sizeof(info.release_notes)) {
-                nlen = sizeof(info.release_notes) - 1u;
-            }
-            memcpy(info.release_notes, notes_tmp, nlen);
-            info.release_notes[nlen] = '\0';
+            kng_sanitize_log_ascii(info.release_notes, sizeof(info.release_notes),
+                                   notes_tmp, strlen(notes_tmp));
         }
     }
 
@@ -1307,14 +1418,27 @@ static bool parse_client_version_obj(
     kng_semver_t parsed_cur;
     if (parse_semver(KNG_NATIVE_CLIENT_VERSION, &parsed_cur)) {
         info.update_available = (kng_semver_compare(KNG_NATIVE_CLIENT_VERSION, info.latest_version) < 0);
-        kng_semver_t parsed_min;
-        if (info.min_version[0] != '\0' && parse_semver(info.min_version, &parsed_min)) {
+        if (info.min_version[0] != '\0') {
             info.below_minimum = (kng_semver_compare(KNG_NATIVE_CLIENT_VERSION, info.min_version) < 0);
         }
     }
 
     *out = info;
     return true;
+}
+
+bool kng_pool_parse_client_version_json(const char *json, kng_client_version_info_t *out) {
+    if (!json || !json[0] || !out) return false;
+    const char *root_start = json;
+    const char *root_end   = json + strlen(json);
+    if (parse_client_version_obj(root_start, root_end, out)) {
+        return true;
+    }
+    const char *vcs = NULL, *vce = NULL;
+    if (json_obj_find_field(root_start, root_end, "nativeClient", &vcs, &vce) && vcs < vce && *vcs == '{') {
+        return parse_client_version_obj(vcs, vce, out);
+    }
+    return false;
 }
 
 bool kng_pool_init_with_opts(
@@ -1450,8 +1574,10 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
                client->lease_id, client->species_policy);
         fflush(stdout);
     } else {
-        fprintf(stderr, "[pool] POST /api/lease failed (HTTP %ld): %.200s\n",
-                status, resp.data ? resp.data : "");
+        char err_preview[208];
+        kng_sanitize_log_ascii(err_preview, sizeof(err_preview), resp.data, 200u);
+        fprintf(stderr, "[pool] POST /api/lease failed (HTTP %ld): %s\n",
+                status, err_preview);
     }
     free(resp.data);
     return ok;
@@ -1560,10 +1686,14 @@ bool kng_pool_submit_checkpoint(
     if (out_accepted_micro_dps) *out_accepted_micro_dps = 0u;
     if (!client || !puzzle) return false;
     client->last_confirmed_dp_mask = 0ULL;
+    client->last_steps_accepted    = false;
+    client->last_http_status       = 0L;
 
     if (client->dry_run) {
         if (dp_count > KNG_API_MAX_DPS_PER_REQ) dp_count = KNG_API_MAX_DPS_PER_REQ;
         for (size_t i = 0; i < dp_count; ++i) client->last_confirmed_dp_mask |= (1ULL << i);
+        client->last_steps_accepted = true;
+        client->last_http_status    = 200L;
         if (out_accepted_dps)       *out_accepted_dps = dp_count;
         if (out_accepted_micro_dps) *out_accepted_micro_dps = micro_dp_count;
         return true;
@@ -1587,6 +1717,7 @@ bool kng_pool_submit_checkpoint(
         kng_buf_t resp;
         bool net_ok = http_request_opts("POST", url, body.data, client->allow_insecure_http, &status, &resp);
         free(body.data);
+        if (net_ok) client->last_http_status = status;
 
         if (net_ok && status >= 200 && status < 300) {
             bool resp_ok = false;
@@ -1596,6 +1727,7 @@ bool kng_pool_submit_checkpoint(
                 free(resp.data);
                 return false;
             }
+            client->last_steps_accepted = true;
             uint64_t acc_micro = 0u;
             (void)json_extract_u64(resp.data, "acceptedMicroDps", &acc_micro);
             if (acc_micro > (uint64_t)micro_dp_count) acc_micro = (uint64_t)micro_dp_count;
@@ -1649,9 +1781,11 @@ bool kng_pool_submit_checkpoint(
         }
 
         /* Retain DPs on non-2xx! Caller keeps staged queue intact. */
+        char err_preview[168];
+        kng_sanitize_log_ascii(err_preview, sizeof(err_preview), resp.data, 160u);
         fprintf(stderr,
-                "[pool] POST /api/checkpoint failed (HTTP %ld) — retaining %zu DP / %zu uDP for retry: %.160s\n",
-                status, dp_count, micro_dp_count, resp.data ? resp.data : "");
+                "[pool] POST /api/checkpoint failed (HTTP %ld) — retaining %zu DP / %zu uDP for retry: %s\n",
+                status, dp_count, micro_dp_count, err_preview);
         free(resp.data);
         return false;
     }
@@ -1747,16 +1881,8 @@ bool kng_pool_check_client_version(kng_pool_client_t *client) {
         return false;
     }
 
-    const char *root_start = resp.data;
-    const char *root_end   = resp.data + strlen(resp.data);
     kng_client_version_info_t info;
-    bool parsed = parse_client_version_obj(root_start, root_end, &info);
-    if (!parsed) {
-        const char *vcs = NULL, *vce = NULL;
-        if (json_obj_find_field(root_start, root_end, "nativeClient", &vcs, &vce) && vcs < vce && *vcs == '{') {
-            parsed = parse_client_version_obj(vcs, vce, &info);
-        }
-    }
+    bool parsed = kng_pool_parse_client_version_json(resp.data, &info);
     if (parsed) {
         client->version_info = info;
     }

@@ -31,6 +31,10 @@ static double monotonic_sec(void) {
 }
 #else
 #  include <time.h>
+#  include <unistd.h>
+#  if defined(__linux__)
+#    include <sys/prctl.h>
+#  endif
 static double monotonic_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -53,6 +57,16 @@ static void handle_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
 }
+
+#if defined(_WIN32)
+static BOOL WINAPI win_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_stop_requested = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 #ifndef KNG_ENABLE_CUDA
 static int cuda_stub_list(kng_gpu_device_info_t *out, int max_devs) { (void)out; (void)max_devs; return 0; }
@@ -939,21 +953,22 @@ static void interruptible_sleep(uint32_t ms) {
 }
 
 typedef struct {
-    kng_dp_record_t items[1024];
+    kng_dp_record_t items[KNG_MAX_PENDING_DPS];
     size_t          count;
 } dp_stage_queue_t;
 
 static void queue_push(dp_stage_queue_t *q, const kng_dp_record_t *recs, size_t n, const char *label) {
     size_t dropped = 0u;
     for (size_t i = 0; i < n; ++i) {
-        if (q->count < 1024u) {
+        if (q->count < KNG_MAX_PENDING_DPS) {
             q->items[q->count++] = recs[i];
         } else {
             dropped++;
         }
     }
     if (dropped > 0u && label) {
-        fprintf(stderr, "[pool] WARNING: %s stage queue full (1024); %zu record(s) dropped.\n", label, dropped);
+        fprintf(stderr, "[pool] WARNING: %s stage queue full (%u); %zu record(s) dropped.\n",
+                label, (unsigned int)KNG_MAX_PENDING_DPS, dropped);
     }
 }
 
@@ -1122,6 +1137,7 @@ static bool save_checkpoint_streaming(
 }
 
 static void emit_sup_metric(
+    const char *sup_token,
     double gops,
     uint64_t total_steps,
     uint64_t session_steps,
@@ -1134,15 +1150,38 @@ static void emit_sup_metric(
     int32_t temp = (tel && tel->temp_supported) ? tel->temp_c : -1;
     int32_t fan  = (tel && tel->fan_supported) ? tel->fan_pct : -1;
     double  pwr  = (tel && tel->power_supported) ? ((double)tel->power_mw / 1000.0) : -1.0;
-    printf("[sup-metric] gops=%.4f steps=%llu session_steps=%llu full_dp=%llu micro_dp=%llu "
-           "temp=%d fan=%d power=%.1f vram_mib=%.0f state=%s\n",
-           gops,
-           (unsigned long long)total_steps,
-           (unsigned long long)session_steps,
-           (unsigned long long)full_dps,
-           (unsigned long long)micro_dps,
-           (int)temp, (int)fan, pwr, vram_mib,
-           state ? state : "running");
+    if (sup_token && sup_token[0]) {
+        printf("[sup-metric:%s] gops=%.4f steps=%llu session_steps=%llu full_dp=%llu micro_dp=%llu "
+               "temp=%d fan=%d power=%.1f vram_mib=%.0f state=%s\n",
+               sup_token,
+               gops,
+               (unsigned long long)total_steps,
+               (unsigned long long)session_steps,
+               (unsigned long long)full_dps,
+               (unsigned long long)micro_dps,
+               (int)temp, (int)fan, pwr, vram_mib,
+               state ? state : "running");
+    } else {
+        printf("[sup-metric] gops=%.4f steps=%llu session_steps=%llu full_dp=%llu micro_dp=%llu "
+               "temp=%d fan=%d power=%.1f vram_mib=%.0f state=%s\n",
+               gops,
+               (unsigned long long)total_steps,
+               (unsigned long long)session_steps,
+               (unsigned long long)full_dps,
+               (unsigned long long)micro_dps,
+               (int)temp, (int)fan, pwr, vram_mib,
+               state ? state : "running");
+    }
+    fflush(stdout);
+}
+
+static void emit_sup_halt(const char *sup_token, const char *reason) {
+    const char *r = (reason && reason[0]) ? reason : "halt";
+    if (sup_token && sup_token[0]) {
+        printf("[sup-halt:%s] %s\n", sup_token, r);
+    } else {
+        printf("[sup-halt] %s\n", r);
+    }
     fflush(stdout);
 }
 
@@ -1232,8 +1271,23 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (opts.supervisor_child) {
+#if defined(__linux__)
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1) {
+            return 1;
+        }
+#endif
+    }
+
+    const char *sup_token = opts.supervisor_child ? getenv(KNG_SUP_TOKEN_ENV) : NULL;
+
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+#if defined(_WIN32)
+    (void)SetConsoleCtrlHandler(NULL, FALSE);
+    (void)SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE);
+#endif
 
     kng_puzzle_config_t puzzle;
     kng_puzzle_default_140(&puzzle);
@@ -1513,11 +1567,58 @@ int main(int argc, char **argv) {
                num_walkers, spawn_ms);
     }
 
-    dp_stage_queue_t staged_dps   = { .count = 0 };
-    dp_stage_queue_t staged_micro = { .count = 0 };
+    dp_stage_queue_t *staged_dps   = (dp_stage_queue_t *)calloc(1u, sizeof(dp_stage_queue_t));
+    dp_stage_queue_t *staged_micro = (dp_stage_queue_t *)calloc(1u, sizeof(dp_stage_queue_t));
+    if (!staged_dps || !staged_micro) {
+        fprintf(stderr, "[error] Out of host memory allocating DP stage queues.\n");
+        free(staged_dps);
+        free(staged_micro);
+        kng_watchdog_shutdown(&wd);
+        vt->destroy(gpu_ctx);
+        kng_file_lock_release(&ckpt_lock);
+        kng_free_tables(&tables);
+        return 1;
+    }
+
+    if (!opts.offline_bench) {
+        size_t restored_pending = 0u;
+        kng_pending_dps_status_t pstat = kng_pending_dps_load(
+            ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+            staged_dps->items, KNG_MAX_PENDING_DPS, &restored_pending);
+        if (pstat == KNG_PENDING_DPS_OK && restored_pending > 0u) {
+            staged_dps->count = restored_pending;
+            printf("[ckpt] Restored %zu unconfirmed Full DP(s) from %s.pending-dps for pool submission.\n",
+                   restored_pending, ckpt_path);
+            fflush(stdout);
+        } else if (pstat == KNG_PENDING_DPS_EPOCH_MISMATCH) {
+            printf("[ckpt] Ignoring %s.pending-dps from prior puzzle/epoch; clearing stale journal.\n",
+                   ckpt_path);
+            (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch, NULL, 0u);
+        } else if (pstat == KNG_PENDING_DPS_CORRUPT) {
+            if (opts.reset_checkpoint) {
+                fprintf(stderr,
+                        "[ckpt] WARNING: %s.pending-dps is corrupted; discarding due to --reset-checkpoint.\n",
+                        ckpt_path);
+                (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch, NULL, 0u);
+            } else {
+                fprintf(stderr,
+                        "[ckpt] ERROR: Pending Full-DP journal %s.pending-dps is unreadable or corrupted.\n"
+                        "[ckpt] Refusing to start without --reset-checkpoint so unconfirmed Full DPs are never silently lost.\n",
+                        ckpt_path);
+                free(staged_dps);
+                free(staged_micro);
+                kng_watchdog_shutdown(&wd);
+                vt->destroy(gpu_ctx);
+                kng_file_lock_release(&ckpt_lock);
+                kng_free_tables(&tables);
+                return 2;
+            }
+        }
+    }
 
     /* Start at 1 step/dispatch so weak/laptop GPUs ramp safely under the 28ms WDDM TDR cap */
-    uint32_t steps_per_dispatch = 1u;
+    uint32_t steps_per_dispatch  = 1u;
+    uint32_t pool_retry_failures = 0u;
     uint64_t start_ms           = kng_monotonic_ms();
     double   start_sec          = monotonic_sec();
     double   steady_start_sec   = 0.0;
@@ -1563,7 +1664,7 @@ int main(int argc, char **argv) {
                     reason, wd.last_telemetry.temp_c, wd.last_telemetry.fan_pct);
             if (opts.supervisor_child &&
                 (last_pause_met_ms == 0ULL || (now_ms - last_pause_met_ms >= 5000ULL))) {
-                emit_sup_metric(0.0, ckpt_meta.total_steps, session_steps,
+                emit_sup_metric(sup_token, 0.0, ckpt_meta.total_steps, session_steps,
                                 ckpt_meta.total_dps, ckpt_meta.total_micro_dps,
                                 &wd.last_telemetry, est_vram_mib, pstate);
                 last_pause_met_ms = now_ms;
@@ -1620,8 +1721,18 @@ int main(int argc, char **argv) {
             }
         }
 
-        queue_push(&staged_dps, slice_dps, st.dp_count, "Full DP");
-        queue_push(&staged_micro, slice_micro, st.micro_dp_count, NULL);
+        if (st.dp_count > 0u) {
+            queue_push(staged_dps, slice_dps, st.dp_count, "Full DP");
+            if (!opts.offline_bench && !opts.dry_run) {
+                if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                                          staged_dps->items, staged_dps->count)) {
+                    fprintf(stderr,
+                            "[ckpt] WARNING: Failed to persist %zu pending Full DP(s) to %s.pending-dps!\n",
+                            staged_dps->count, ckpt_path);
+                }
+            }
+        }
+        queue_push(staged_micro, slice_micro, st.micro_dp_count, NULL);
 
         /* Tune steps_per_dispatch to enforce <= 28ms WDDM TDR slice cap */
         steps_per_dispatch = kng_watchdog_tune_steps(&wd, steps_per_dispatch, st.slice_ms, 1u, 1024u);
@@ -1651,7 +1762,7 @@ int main(int argc, char **argv) {
                    (unsigned long long)ckpt_meta.total_micro_dps);
             fflush(stdout);
             if (opts.supervisor_child) {
-                emit_sup_metric(gops, ckpt_meta.total_steps, session_steps,
+                emit_sup_metric(sup_token, gops, ckpt_meta.total_steps, session_steps,
                                 ckpt_meta.total_dps, ckpt_meta.total_micro_dps,
                                 &wd.last_telemetry, est_vram_mib, "running");
             }
@@ -1660,24 +1771,36 @@ int main(int argc, char **argv) {
         }
 
         /* Pool checkpoint submission:
-         *   - Immediately on Full DPs (`staged_dps.count > 0`),
+         *   - Immediately on Full DPs (`staged_dps->count > 0`),
          *   - Batched when Micro-DPs reach KNG_API_MAX_MICRO_DPS_PER_REQ (16),
-         *   - Or on the normal 30s heartbeat interval (with 5s retry backoff). */
+         *   - Or on the normal 30s heartbeat interval (with 5s..60s exponential backoff + jitter). */
         if (!opts.dry_run && now_ms >= next_pool_retry_ms &&
-            (staged_dps.count > 0u ||
-             staged_micro.count >= KNG_API_MAX_MICRO_DPS_PER_REQ ||
+            (staged_dps->count > 0u ||
+             staged_micro->count >= KNG_API_MAX_MICRO_DPS_PER_REQ ||
              (now_ms - last_pool_sync_ms >= 30000ULL))) {
             double dt = (double)(now_ms - last_pool_sync_ms) / 1000.0;
             double ops_s = (dt > 0.0) ? ((double)steps_since_sync / dt) : 0.0;
-            size_t send_dp = (staged_dps.count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps.count;
-            size_t send_mu = (staged_micro.count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro.count;
+            size_t send_dp = (staged_dps->count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps->count;
+            size_t send_mu = (staged_micro->count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro->count;
             size_t acc_dp = 0, acc_mu = 0;
             bool ckpt_ok = kng_pool_submit_checkpoint(
                 &pool, &puzzle, steps_since_sync, ops_s, false,
-                staged_dps.items, send_dp, staged_micro.items, send_mu,
+                staged_dps->items, send_dp, staged_micro->items, send_mu,
                 &acc_dp, &acc_mu);
+            if (pool.last_steps_accepted) {
+                steps_since_sync  = 0ULL;
+                last_pool_sync_ms = now_ms;
+            }
             if (pool.last_confirmed_dp_mask != 0ULL) {
-                queue_drop_masked(&staged_dps, send_dp, pool.last_confirmed_dp_mask);
+                queue_drop_masked(staged_dps, send_dp, pool.last_confirmed_dp_mask);
+                if (!opts.offline_bench) {
+                    if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                                              staged_dps->items, staged_dps->count)) {
+                        fprintf(stderr,
+                                "[ckpt] WARNING: Failed to update %s.pending-dps (%zu unconfirmed remaining)!\n",
+                                ckpt_path, staged_dps->count);
+                    }
+                }
             }
             if (ckpt_ok) {
                 if (send_dp > 0 || send_mu > 0) {
@@ -1685,23 +1808,26 @@ int main(int argc, char **argv) {
                            send_dp, send_mu, acc_dp, acc_mu);
                     fflush(stdout);
                 }
-                queue_drop_front(&staged_micro, send_mu);
-                steps_since_sync = 0ULL;
-                last_pool_sync_ms = now_ms;
-                next_pool_retry_ms = 0ULL;
+                queue_drop_front(staged_micro, send_mu);
+                steps_since_sync    = 0ULL;
+                last_pool_sync_ms   = now_ms;
+                next_pool_retry_ms  = 0ULL;
+                pool_retry_failures = 0u;
             } else if (pool.solved_on_chain || pool.epoch_conflict) {
                 printf("[pool] %s — halting cleanly!\n",
                        pool.epoch_conflict
                            ? "Target parameters updated (HTTP 409)"
                            : "Puzzle #140 reported SOLVED/HALTED");
                 if (opts.supervisor_child) {
-                    printf("[sup-halt] %s\n", pool.epoch_conflict ? "epoch_conflict" : "solved");
-                    fflush(stdout);
+                    emit_sup_halt(sup_token, pool.epoch_conflict ? "epoch_conflict" : "solved");
                 }
                 break;
             } else {
-                if (acc_mu > 0u) queue_drop_front(&staged_micro, acc_mu);
-                next_pool_retry_ms = now_ms + 5000ULL;
+                if (acc_mu > 0u) queue_drop_front(staged_micro, acc_mu);
+                pool_retry_failures++;
+                uint64_t retry_delay = kng_pool_retry_backoff_ms(
+                    pool_retry_failures, now_ms ^ gopts.rng_seed);
+                next_pool_retry_ms = now_ms + retry_delay;
             }
         }
 
@@ -1711,8 +1837,7 @@ int main(int argc, char **argv) {
             if (kng_pool_check_status(&pool, &solved) && solved) {
                 printf("[pool] Puzzle #140 reported SOLVED by pool/on-chain — halting cleanly!\n");
                 if (opts.supervisor_child) {
-                    printf("[sup-halt] solved\n");
-                    fflush(stdout);
+                    emit_sup_halt(sup_token, "solved");
                 }
                 break;
             }
@@ -1756,32 +1881,46 @@ int main(int argc, char **argv) {
     }
     if (!opts.dry_run && !pool.solved_on_chain && !pool.epoch_conflict) {
         do {
-            size_t send_dp = (staged_dps.count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps.count;
-            size_t send_mu = (staged_micro.count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro.count;
-            bool is_final_batch = (staged_dps.count <= send_dp && staged_micro.count <= send_mu);
+            size_t send_dp = (staged_dps->count > KNG_API_MAX_DPS_PER_REQ) ? KNG_API_MAX_DPS_PER_REQ : staged_dps->count;
+            size_t send_mu = (staged_micro->count > KNG_API_MAX_MICRO_DPS_PER_REQ) ? KNG_API_MAX_MICRO_DPS_PER_REQ : staged_micro->count;
+            bool is_final_batch = (staged_dps->count <= send_dp && staged_micro->count <= send_mu);
             size_t acc_dp = 0, acc_mu = 0;
             bool flush_ok = kng_pool_submit_checkpoint(
                 &pool, &puzzle, steps_since_sync, 0.0, is_final_batch,
-                staged_dps.items, send_dp, staged_micro.items, send_mu,
+                staged_dps->items, send_dp, staged_micro->items, send_mu,
                 &acc_dp, &acc_mu);
+            if (pool.last_steps_accepted) {
+                steps_since_sync = 0ULL;
+            }
             if (pool.last_confirmed_dp_mask != 0ULL) {
-                queue_drop_masked(&staged_dps, send_dp, pool.last_confirmed_dp_mask);
+                queue_drop_masked(staged_dps, send_dp, pool.last_confirmed_dp_mask);
+                if (!opts.offline_bench) {
+                    (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                                               staged_dps->items, staged_dps->count);
+                }
             }
             if (!flush_ok) {
-                if (acc_mu > 0u) queue_drop_front(&staged_micro, acc_mu);
+                if (acc_mu > 0u) queue_drop_front(staged_micro, acc_mu);
                 break;
             }
             if (send_dp > 0 || send_mu > 0) {
                 printf("[exit] Final flush OK: sent=%zu DP / %zu uDP -> pool-verified=%zu DP / %zu uDP\n",
                        send_dp, send_mu, acc_dp, acc_mu);
             }
-            queue_drop_front(&staged_micro, send_mu);
+            queue_drop_front(staged_micro, send_mu);
             steps_since_sync = 0ULL;
-        } while (staged_dps.count > 0 || staged_micro.count > 0);
-        if (staged_dps.count > 0u) {
+        } while (staged_dps->count > 0 || staged_micro->count > 0);
+    }
+    if (!opts.offline_bench && !opts.dry_run && staged_dps->count > 0u) {
+        if (kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                                 staged_dps->items, staged_dps->count)) {
             fprintf(stderr,
-                    "[exit] WARNING: %zu staged Full DP(s) could not be confirmed by pool before exit.\n",
-                    staged_dps.count);
+                    "[exit] WARNING: %zu staged Full DP(s) unconfirmed by pool; durably saved to %s.pending-dps for next startup.\n",
+                    staged_dps->count, ckpt_path);
+        } else {
+            fprintf(stderr,
+                    "[exit] WARNING: %zu staged Full DP(s) could not be confirmed by pool OR saved to %s.pending-dps!\n",
+                    staged_dps->count, ckpt_path);
         }
     }
 
@@ -1804,7 +1943,7 @@ int main(int argc, char **argv) {
                    (unsigned long long)session_micro_dps);
         }
         if (opts.supervisor_child) {
-            emit_sup_metric(session_avg_gops, ckpt_meta.total_steps, session_steps,
+            emit_sup_metric(sup_token, session_avg_gops, ckpt_meta.total_steps, session_steps,
                             ckpt_meta.total_dps, ckpt_meta.total_micro_dps,
                             &wd.last_telemetry, est_vram_mib, "exiting");
         }
@@ -1824,6 +1963,8 @@ int main(int argc, char **argv) {
                steady_max_temp, avg_power_w, num_walkers);
     }
 
+    free(staged_dps);
+    free(staged_micro);
     kng_watchdog_shutdown(&wd);
     vt->destroy(gpu_ctx);
     kng_file_lock_release(&ckpt_lock);

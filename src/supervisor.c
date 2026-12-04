@@ -25,15 +25,15 @@
 #else
 #  include <fcntl.h>
 #  include <poll.h>
+#  include <spawn.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #  if defined(__APPLE__)
 #    include <mach-o/dyld.h>
-#  elif defined(__linux__)
-#    include <sys/prctl.h>
 #  endif
+extern char **environ;
 #endif
 
 /* ============================================================================
@@ -392,9 +392,38 @@ static bool sup_extract_kv(const char *line, const char *key, char *val, size_t 
     return false;
 }
 
-bool kng_sup_parse_metric_line(const char *line, kng_sup_metric_t *out) {
+static const char *match_sup_ctrl_prefix(
+    const char *line,
+    const char *tag_base,
+    const char *expected_token
+) {
+    if (!line || !tag_base) return NULL;
+    size_t blen = strlen(tag_base);
+    if (expected_token && expected_token[0]) {
+        size_t tlen = strlen(expected_token);
+        if (line[0] != '[' || strncmp(line + 1, tag_base, blen) != 0 || line[1 + blen] != ':') {
+            return NULL;
+        }
+        if (strncmp(line + 2 + blen, expected_token, tlen) != 0 || line[2 + blen + tlen] != ']') {
+            return NULL;
+        }
+        return line + 3 + blen + tlen;
+    }
+    if (line[0] != '[' || strncmp(line + 1, tag_base, blen) != 0 || line[1 + blen] != ']') {
+        return NULL;
+    }
+    return line + 2 + blen;
+}
+
+bool kng_sup_parse_metric_line_auth(
+    const char *line,
+    const char *expected_token,
+    kng_sup_metric_t *out
+) {
     if (!line || !out) return false;
-    if (strncmp(line, "[sup-metric] ", 13) != 0) return false;
+    const char *rest = match_sup_ctrl_prefix(line, "sup-metric", expected_token);
+    if (!rest || *rest != ' ') return false;
+    rest++;
 
     kng_sup_metric_t m;
     memset(&m, 0, sizeof(m));
@@ -405,38 +434,141 @@ bool kng_sup_parse_metric_line(const char *line, kng_sup_metric_t *out) {
     snprintf(m.state, sizeof(m.state), "running");
 
     char buf[64];
-    if (!sup_extract_kv(line + 13, "gops", buf, sizeof(buf))) return false;
+    if (!sup_extract_kv(rest, "gops", buf, sizeof(buf))) return false;
     m.gops = strtod(buf, NULL);
-    if (sup_extract_kv(line + 13, "steps", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "steps", buf, sizeof(buf))) {
         m.total_steps = strtoull(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "session_steps", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "session_steps", buf, sizeof(buf))) {
         m.session_steps = strtoull(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "full_dp", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "full_dp", buf, sizeof(buf))) {
         m.full_dps = strtoull(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "micro_dp", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "micro_dp", buf, sizeof(buf))) {
         m.micro_dps = strtoull(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "temp", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "temp", buf, sizeof(buf))) {
         m.temp_c = (int32_t)strtol(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "fan", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "fan", buf, sizeof(buf))) {
         m.fan_pct = (int32_t)strtol(buf, NULL, 10);
     }
-    if (sup_extract_kv(line + 13, "power", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "power", buf, sizeof(buf))) {
         m.power_w = strtod(buf, NULL);
     }
-    if (sup_extract_kv(line + 13, "vram_mib", buf, sizeof(buf))) {
+    if (sup_extract_kv(rest, "vram_mib", buf, sizeof(buf))) {
         m.vram_mib = strtod(buf, NULL);
     }
-    if (sup_extract_kv(line + 13, "state", m.state, sizeof(m.state))) {
-        /* parsed directly into m.state */
+    if (sup_extract_kv(rest, "state", buf, sizeof(buf))) {
+        kng_sanitize_log_ascii(m.state, sizeof(m.state), buf, strlen(buf));
     }
     m.valid = true;
     *out = m;
     return true;
+}
+
+bool kng_sup_parse_metric_line(const char *line, kng_sup_metric_t *out) {
+    return kng_sup_parse_metric_line_auth(line, NULL, out);
+}
+
+bool kng_sup_parse_halt_line_auth(
+    const char *line,
+    const char *expected_token,
+    const char **out_reason
+) {
+    const char *rest = match_sup_ctrl_prefix(line, "sup-halt", expected_token);
+    if (!rest) return false;
+    if (*rest != '\0' && *rest != ' ') return false;
+    while (*rest == ' ') rest++;
+    if (out_reason) *out_reason = rest;
+    return true;
+}
+
+bool kng_sup_append_win_quoted_arg(char *dst, size_t cap, size_t *pos, const char *arg) {
+    if (!dst || !pos || !arg || *pos >= cap) return false;
+    size_t start_pos = *pos;
+
+    bool needs_quote = (arg[0] == '\0');
+    for (const char *p = arg; *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '"') {
+            needs_quote = true;
+            break;
+        }
+    }
+
+    if (*pos > 0u) {
+        if (*pos + 1u >= cap) goto fail;
+        dst[(*pos)++] = ' ';
+    }
+    if (!needs_quote) {
+        size_t alen = strlen(arg);
+        if (*pos + alen >= cap) goto fail;
+        memcpy(dst + *pos, arg, alen);
+        *pos += alen;
+        dst[*pos] = '\0';
+        return true;
+    }
+
+    if (*pos + 1u >= cap) goto fail;
+    dst[(*pos)++] = '"';
+    for (const char *p = arg; *p; ) {
+        size_t bs = 0u;
+        while (*p == '\\') {
+            bs++;
+            p++;
+        }
+        if (*p == '\0') {
+            /* Backslashes immediately before the closing quote must be doubled (2*n). */
+            if (bs > (cap - 1u - *pos) / 2u) goto fail;
+            for (size_t k = 0u; k < bs * 2u; ++k) {
+                dst[(*pos)++] = '\\';
+            }
+            break;
+        }
+        if (*p == '"') {
+            /* Backslashes immediately before a literal '"' must be doubled (2*n) + '\"'. */
+            if (bs > (cap - 1u - *pos) / 2u) goto fail;
+            if (*pos + bs * 2u + 2u >= cap) goto fail;
+            for (size_t k = 0u; k < bs * 2u + 1u; ++k) {
+                dst[(*pos)++] = '\\';
+            }
+            dst[(*pos)++] = '"';
+            p++;
+        } else {
+            /* Backslashes NOT preceding '"' are literal in CommandLineToArgvW (1*n). */
+            if (*pos + bs + 1u >= cap) goto fail;
+            for (size_t k = 0u; k < bs; ++k) {
+                dst[(*pos)++] = '\\';
+            }
+            dst[(*pos)++] = *p++;
+        }
+    }
+    if (*pos + 1u >= cap) goto fail;
+    dst[(*pos)++] = '"';
+    dst[*pos] = '\0';
+    return true;
+
+fail:
+    *pos = start_pos;
+    dst[start_pos] = '\0';
+    return false;
+}
+
+void kng_sup_strip_arg_flag(char **argv, int *inout_argc, const char *flag) {
+    if (!argv || !inout_argc || *inout_argc <= 0 || !flag || !flag[0]) return;
+    int w = 0;
+    int n = *inout_argc;
+    for (int i = 0; i < n; ++i) {
+        if (argv[i] && strcmp(argv[i], flag) == 0) {
+            free(argv[i]);
+            argv[i] = NULL;
+        } else {
+            argv[w++] = argv[i];
+        }
+    }
+    argv[w] = NULL;
+    *inout_argc = w;
 }
 
 bool kng_sup_ensure_dir(const char *dir_path) {
@@ -492,9 +624,21 @@ bool kng_sup_ensure_dir(const char *dir_path) {
 void kng_sup_print_update_notice(const kng_client_version_info_t *vi) {
     if (!vi || !vi->available) return;
     if (!vi->update_available && !vi->below_minimum) return;
-    const char *latest = vi->latest_version[0] ? vi->latest_version : "unknown";
-    const char *min_v  = vi->min_version[0]    ? vi->min_version    : "unknown";
-    const char *url    = vi->download_url[0]   ? vi->download_url   : "https://btcroo.io";
+
+    char latest[32], min_v[32], url[256], notes[256];
+    kng_sanitize_log_ascii(latest, sizeof(latest),
+                           vi->latest_version[0] ? vi->latest_version : "unknown",
+                           sizeof(vi->latest_version));
+    kng_sanitize_log_ascii(min_v, sizeof(min_v),
+                           vi->min_version[0] ? vi->min_version : "unknown",
+                           sizeof(vi->min_version));
+    kng_sanitize_log_ascii(url, sizeof(url),
+                           vi->download_url[0] ? vi->download_url : "https://github.com/btcroo-io/btcroo-native/releases",
+                           sizeof(vi->download_url));
+    kng_sanitize_log_ascii(notes, sizeof(notes),
+                           vi->release_notes,
+                           sizeof(vi->release_notes));
+
     if (vi->below_minimum) {
         fprintf(stderr,
                 "\n========================================================================\n"
@@ -502,8 +646,8 @@ void kng_sup_print_update_notice(const kng_client_version_info_t *vi) {
                 "[update] Latest version : v%s\n"
                 "[update] Download URL   : %s\n",
                 KNG_NATIVE_CLIENT_VERSION, min_v, latest, url);
-        if (vi->release_notes[0]) {
-            fprintf(stderr, "[update] Release notes  : %s\n", vi->release_notes);
+        if (notes[0]) {
+            fprintf(stderr, "[update] Release notes  : %s\n", notes);
         }
         fprintf(stderr,
                 "[update] Please upgrade promptly to maintain pool compatibility.\n"
@@ -514,8 +658,8 @@ void kng_sup_print_update_notice(const kng_client_version_info_t *vi) {
                 "[update] A newer BTCroo Native Client is available: v%s -> v%s\n"
                 "[update] Download URL   : %s\n",
                 KNG_NATIVE_CLIENT_VERSION, latest, url);
-        if (vi->release_notes[0]) {
-            fprintf(stderr, "[update] Release notes  : %s\n", vi->release_notes);
+        if (notes[0]) {
+            fprintf(stderr, "[update] Release notes  : %s\n", notes);
         }
         fprintf(stderr,
                 "------------------------------------------------------------------------\n\n");
@@ -688,28 +832,99 @@ static bool build_child_argv(
     return true;
 }
 
+static void generate_sup_token_hex(char out_hex[33]) {
+    static const char HEX[] = "0123456789abcdef";
+    uint8_t rnd[16];
+    memset(rnd, 0, sizeof(rnd));
+    bool got_os_rng = false;
+
+#if defined(_WIN32)
+    typedef BOOLEAN (WINAPI *pfn_rtl_gen_random_t)(PVOID, ULONG);
+#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#    define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#  endif
+    HMODULE adv = LoadLibraryExA("advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (adv) {
+        void *sym = (void *)GetProcAddress(adv, "SystemFunction036");
+        pfn_rtl_gen_random_t fn = NULL;
+        memcpy(&fn, &sym, sizeof(sym));
+        if (fn && fn(rnd, (ULONG)sizeof(rnd))) {
+            got_os_rng = true;
+        }
+        FreeLibrary(adv);
+    }
+#else
+    int ufd = open("/dev/urandom", O_RDONLY | O_NOFOLLOW);
+    if (ufd >= 0) {
+        size_t off = 0u;
+        while (off < sizeof(rnd)) {
+            ssize_t r = read(ufd, rnd + off, sizeof(rnd) - off);
+            if (r > 0) {
+                off += (size_t)r;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(ufd);
+        got_os_rng = (off == sizeof(rnd));
+    }
+#endif
+
+    if (!got_os_rng) {
+        uint64_t s = kng_monotonic_ms() ^ (uint64_t)(uintptr_t)out_hex;
+#if defined(_WIN32)
+        s ^= ((uint64_t)GetCurrentProcessId() << 32);
+#else
+        s ^= ((uint64_t)getpid() << 32);
+#endif
+        for (int k = 0; k < 2; ++k) {
+            s += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            memcpy(rnd + k * 8, &z, 8u);
+        }
+    }
+
+    for (int i = 0; i < 16; ++i) {
+        out_hex[i * 2]     = HEX[rnd[i] >> 4];
+        out_hex[i * 2 + 1] = HEX[rnd[i] & 0xFu];
+    }
+    out_hex[32] = '\0';
+}
+
 static void handle_worker_line(
     sup_worker_t *w,
     const char *line,
+    const char *sup_token,
     uint64_t now_ms,
     bool *out_fleet_halt
 ) {
     kng_sup_metric_t m;
-    if (kng_sup_parse_metric_line(line, &m)) {
+    if (kng_sup_parse_metric_line_auth(line, sup_token, &m)) {
         w->metric = m;
         w->last_metric_ms = now_ms;
         return;
     }
-    if (strncmp(line, "[sup-halt]", 10) == 0) {
+    const char *halt_reason = NULL;
+    if (kng_sup_parse_halt_line_auth(line, sup_token, &halt_reason)) {
         if (out_fleet_halt && !*out_fleet_halt) {
+            char safe_reason[64];
+            kng_sanitize_log_ascii(safe_reason, sizeof(safe_reason),
+                                   (halt_reason && halt_reason[0]) ? halt_reason : "halt", 60u);
             *out_fleet_halt = true;
             printf("[supervisor] [%s] Fleet halt signaled (%s) — stopping all sibling GPUs cleanly.\n",
-                   w->tag, line + 10);
+                   w->tag, safe_reason);
             fflush(stdout);
         }
         return;
     }
-    printf("[%s] %s\n", w->tag, line);
+    char safe_line[4096];
+    kng_sanitize_log_ascii(safe_line, sizeof(safe_line), line, strlen(line));
+    printf("[%s] %s\n", w->tag, safe_line);
     fflush(stdout);
 }
 
@@ -717,6 +932,7 @@ static void ingest_worker_bytes(
     sup_worker_t *w,
     const char *data,
     size_t len,
+    const char *sup_token,
     uint64_t now_ms,
     bool *out_fleet_halt
 ) {
@@ -725,14 +941,14 @@ static void ingest_worker_bytes(
         if (c == '\r') continue;
         if (c == '\n') {
             w->line_buf[w->line_len] = '\0';
-            handle_worker_line(w, w->line_buf, now_ms, out_fleet_halt);
+            handle_worker_line(w, w->line_buf, sup_token, now_ms, out_fleet_halt);
             w->line_len = 0u;
         } else {
             if (w->line_len + 1u < sizeof(w->line_buf)) {
                 w->line_buf[w->line_len++] = c;
             } else {
                 w->line_buf[w->line_len] = '\0';
-                handle_worker_line(w, w->line_buf, now_ms, out_fleet_halt);
+                handle_worker_line(w, w->line_buf, sup_token, now_ms, out_fleet_halt);
                 w->line_len = 0u;
                 w->line_buf[w->line_len++] = c;
             }
@@ -740,10 +956,15 @@ static void ingest_worker_bytes(
     }
 }
 
-static void flush_worker_line_buf(sup_worker_t *w, uint64_t now_ms, bool *out_fleet_halt) {
+static void flush_worker_line_buf(
+    sup_worker_t *w,
+    const char *sup_token,
+    uint64_t now_ms,
+    bool *out_fleet_halt
+) {
     if (w->line_len > 0u) {
         w->line_buf[w->line_len] = '\0';
-        handle_worker_line(w, w->line_buf, now_ms, out_fleet_halt);
+        handle_worker_line(w, w->line_buf, sup_token, now_ms, out_fleet_halt);
         w->line_len = 0u;
     }
 }
@@ -824,36 +1045,6 @@ static void print_rig_summary(const sup_worker_t *workers, int num_workers) {
 
 #if defined(_WIN32)
 
-static bool append_win_quoted_arg(char *dst, size_t cap, size_t *pos, const char *arg) {
-    bool needs_quote = (!arg[0] || strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL || strchr(arg, '"') != NULL);
-    if (*pos > 0u) {
-        if (*pos + 1u >= cap) return false;
-        dst[(*pos)++] = ' ';
-    }
-    if (!needs_quote) {
-        size_t alen = strlen(arg);
-        if (*pos + alen >= cap) return false;
-        memcpy(dst + *pos, arg, alen);
-        *pos += alen;
-        dst[*pos] = '\0';
-        return true;
-    }
-    if (*pos + 1u >= cap) return false;
-    dst[(*pos)++] = '"';
-    for (const char *p = arg; *p; ++p) {
-        if (*p == '"' || *p == '\\') {
-            if (*pos + 2u >= cap) return false;
-            dst[(*pos)++] = '\\';
-        }
-        if (*pos + 1u >= cap) return false;
-        dst[(*pos)++] = *p;
-    }
-    if (*pos + 1u >= cap) return false;
-    dst[(*pos)++] = '"';
-    dst[*pos] = '\0';
-    return true;
-}
-
 static bool spawn_worker_win(sup_worker_t *w, HANDLE job_handle) {
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
@@ -868,7 +1059,7 @@ static bool spawn_worker_win(sup_worker_t *w, HANDLE job_handle) {
     size_t pos = 0u;
     cmdline[0] = '\0';
     for (int i = 0; i < w->child_argc; ++i) {
-        if (!append_win_quoted_arg(cmdline, sizeof(cmdline), &pos, w->child_argv[i])) {
+        if (!kng_sup_append_win_quoted_arg(cmdline, sizeof(cmdline), &pos, w->child_argv[i])) {
             CloseHandle(rd);
             CloseHandle(wr);
             return false;
@@ -885,7 +1076,8 @@ static bool spawn_worker_win(sup_worker_t *w, HANDLE job_handle) {
     si.hStdOutput = wr;
     si.hStdError  = wr;
 
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                             CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi);
     CloseHandle(wr);
     if (!ok) {
         CloseHandle(rd);
@@ -909,13 +1101,18 @@ static bool spawn_worker_win(sup_worker_t *w, HANDLE job_handle) {
     return true;
 }
 
-static void drain_worker_pipe_win(sup_worker_t *w, uint64_t now_ms, bool *out_fleet_halt) {
+static void drain_worker_pipe_win(
+    sup_worker_t *w,
+    const char *sup_token,
+    uint64_t now_ms,
+    bool *out_fleet_halt
+) {
     if (!w->pipe_read) return;
     char buf[4096];
     for (;;) {
         DWORD avail = 0;
         if (!PeekNamedPipe(w->pipe_read, NULL, 0, NULL, &avail, NULL)) {
-            flush_worker_line_buf(w, now_ms, out_fleet_halt);
+            flush_worker_line_buf(w, sup_token, now_ms, out_fleet_halt);
             CloseHandle(w->pipe_read);
             w->pipe_read = NULL;
             break;
@@ -924,12 +1121,12 @@ static void drain_worker_pipe_win(sup_worker_t *w, uint64_t now_ms, bool *out_fl
         DWORD to_read = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
         DWORD got = 0;
         if (!ReadFile(w->pipe_read, buf, to_read, &got, NULL) || got == 0) {
-            flush_worker_line_buf(w, now_ms, out_fleet_halt);
+            flush_worker_line_buf(w, sup_token, now_ms, out_fleet_halt);
             CloseHandle(w->pipe_read);
             w->pipe_read = NULL;
             break;
         }
-        ingest_worker_bytes(w, buf, (size_t)got, now_ms, out_fleet_halt);
+        ingest_worker_bytes(w, buf, (size_t)got, sup_token, now_ms, out_fleet_halt);
     }
 }
 
@@ -953,36 +1150,60 @@ static bool spawn_worker_posix(sup_worker_t *w, const char *self_exe) {
     (void)set_fd_cloexec(pfd[0]);
     (void)set_fd_cloexec(pfd[1]);
 
-    pid_t parent_pid = getpid();
-    pid_t pid = fork();
-    if (pid < 0) {
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
         close(pfd[0]);
         close(pfd[1]);
         return false;
     }
-    if (pid == 0) {
-        /* Child process */
-        signal(SIGINT, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGPIPE, SIG_DFL);
-#if defined(__linux__)
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() != parent_pid) {
-            _exit(1);
-        }
-#else
-        (void)parent_pid;
-#endif
-        (void)dup2(pfd[1], STDOUT_FILENO);
-        (void)dup2(pfd[1], STDERR_FILENO);
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
         close(pfd[0]);
         close(pfd[1]);
-        execv(self_exe, w->child_argv);
-        fprintf(stderr, "[supervisor-child] execv(\"%s\") failed: %s\n", self_exe, strerror(errno));
-        _exit(127);
+        return false;
     }
 
+    bool setup_ok =
+        (posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO) == 0) &&
+        (posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO) == 0);
+    if (setup_ok && pfd[0] > STDERR_FILENO) {
+        setup_ok = (posix_spawn_file_actions_addclose(&fa, pfd[0]) == 0);
+    }
+    if (setup_ok && pfd[1] > STDERR_FILENO) {
+        setup_ok = (posix_spawn_file_actions_addclose(&fa, pfd[1]) == 0);
+    }
+
+    sigset_t def_sigs, empty_mask;
+    sigemptyset(&def_sigs);
+    sigaddset(&def_sigs, SIGINT);
+    sigaddset(&def_sigs, SIGTERM);
+    sigaddset(&def_sigs, SIGPIPE);
+    sigemptyset(&empty_mask);
+    if (setup_ok) {
+        setup_ok =
+            (posix_spawnattr_setsigdefault(&attr, &def_sigs) == 0) &&
+            (posix_spawnattr_setsigmask(&attr, &empty_mask) == 0) &&
+            (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK) == 0);
+    }
+
+    pid_t pid = -1;
+    int spawn_rc = setup_ok
+        ? posix_spawn(&pid, self_exe, &fa, &attr, w->child_argv, environ)
+        : EINVAL;
+
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
     close(pfd[1]);
+
+    if (spawn_rc != 0 || pid <= 0) {
+        close(pfd[0]);
+        fprintf(stderr, "[supervisor] posix_spawn(\"%s\") failed: %s\n",
+                self_exe, strerror(spawn_rc));
+        return false;
+    }
+
     (void)set_fd_nonblock(pfd[0]);
 
     w->pid      = pid;
@@ -997,22 +1218,27 @@ static bool spawn_worker_posix(sup_worker_t *w, const char *self_exe) {
     return true;
 }
 
-static void drain_worker_pipe_posix(sup_worker_t *w, uint64_t now_ms, bool *out_fleet_halt) {
+static void drain_worker_pipe_posix(
+    sup_worker_t *w,
+    const char *sup_token,
+    uint64_t now_ms,
+    bool *out_fleet_halt
+) {
     if (w->pipe_fd < 0) return;
     char buf[4096];
     for (;;) {
         ssize_t n = read(w->pipe_fd, buf, sizeof(buf));
         if (n > 0) {
-            ingest_worker_bytes(w, buf, (size_t)n, now_ms, out_fleet_halt);
+            ingest_worker_bytes(w, buf, (size_t)n, sup_token, now_ms, out_fleet_halt);
         } else if (n == 0) {
-            flush_worker_line_buf(w, now_ms, out_fleet_halt);
+            flush_worker_line_buf(w, sup_token, now_ms, out_fleet_halt);
             close(w->pipe_fd);
             w->pipe_fd = -1;
             break;
         } else {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            flush_worker_line_buf(w, now_ms, out_fleet_halt);
+            flush_worker_line_buf(w, sup_token, now_ms, out_fleet_halt);
             close(w->pipe_fd);
             w->pipe_fd = -1;
             break;
@@ -1173,6 +1399,14 @@ int kng_supervisor_run(
         }
     }
 
+    char sup_token[33];
+    generate_sup_token_hex(sup_token);
+#if defined(_WIN32)
+    (void)SetEnvironmentVariableA(KNG_SUP_TOKEN_ENV, sup_token);
+#else
+    (void)setenv(KNG_SUP_TOKEN_ENV, sup_token, 1);
+#endif
+
     g_sup_sig_count = 0;
 #if defined(_WIN32)
     SetConsoleCtrlHandler(sup_win_ctrl_handler, TRUE);
@@ -1206,6 +1440,8 @@ int kng_supervisor_run(
             fprintf(stderr, "[supervisor] ERROR: Failed to spawn child for [%s].\n", workers[i].tag);
         }
 #endif
+        /* Strip --reset-checkpoint after initial launch so auto-restart never wipes saved trails! */
+        kng_sup_strip_arg_flag(workers[i].child_argv, &workers[i].child_argc, "--reset-checkpoint");
     }
 
     const bool one_shot_mode = (cfg->offline_bench || cfg->gpu_verify);
@@ -1238,12 +1474,13 @@ int kng_supervisor_run(
         } else if (want_shutdown && shutdown_stage == 0) {
             printf("[supervisor] Graceful shutdown initiated — forwarding SIGINT to active GPU worker(s)...\n");
             fflush(stdout);
-#if defined(_WIN32)
-            GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
-#endif
             for (int i = 0; i < num_workers; ++i) {
                 if (workers[i].state == SUP_W_RUNNING) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+                    if (workers[i].pid != 0u) {
+                        (void)GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, workers[i].pid);
+                    }
+#else
                     if (workers[i].pid > 0) kill(workers[i].pid, SIGINT);
 #endif
                 } else if (workers[i].state == SUP_W_RESTART_WAIT) {
@@ -1286,20 +1523,21 @@ int kng_supervisor_run(
 #if defined(_WIN32)
         for (int i = 0; i < num_workers; ++i) {
             if (workers[i].pipe_read) {
-                drain_worker_pipe_win(&workers[i], now_ms, &fleet_halt_requested);
+                drain_worker_pipe_win(&workers[i], sup_token, now_ms, &fleet_halt_requested);
             }
             if (workers[i].state == SUP_W_RUNNING && workers[i].proc_handle) {
                 if (WaitForSingleObject(workers[i].proc_handle, 0) == WAIT_OBJECT_0) {
                     DWORD code = 1;
                     GetExitCodeProcess(workers[i].proc_handle, &code);
-                    drain_worker_pipe_win(&workers[i], now_ms, &fleet_halt_requested);
-                    flush_worker_line_buf(&workers[i], now_ms, &fleet_halt_requested);
+                    drain_worker_pipe_win(&workers[i], sup_token, now_ms, &fleet_halt_requested);
+                    flush_worker_line_buf(&workers[i], sup_token, now_ms, &fleet_halt_requested);
                     if (workers[i].pipe_read) {
                         CloseHandle(workers[i].pipe_read);
                         workers[i].pipe_read = NULL;
                     }
                     CloseHandle(workers[i].proc_handle);
                     workers[i].proc_handle = NULL;
+                    workers[i].pid         = 0u;
                     handle_worker_exit(&workers[i], (int)code, 0,
                                        (shutdown_stage > 0 || fleet_halt_requested),
                                        one_shot_mode, now_ms);
@@ -1326,7 +1564,7 @@ int kng_supervisor_run(
             if (pr > 0) {
                 for (nfds_t k = 0; k < nfds; ++k) {
                     if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) {
-                        drain_worker_pipe_posix(&workers[pfd_map[k]], now_ms, &fleet_halt_requested);
+                        drain_worker_pipe_posix(&workers[pfd_map[k]], sup_token, now_ms, &fleet_halt_requested);
                     }
                 }
             }
@@ -1341,8 +1579,8 @@ int kng_supervisor_run(
             if (pid <= 0) break;
             for (int i = 0; i < num_workers; ++i) {
                 if (workers[i].state == SUP_W_RUNNING && workers[i].pid == pid) {
-                    drain_worker_pipe_posix(&workers[i], now_ms, &fleet_halt_requested);
-                    flush_worker_line_buf(&workers[i], now_ms, &fleet_halt_requested);
+                    drain_worker_pipe_posix(&workers[i], sup_token, now_ms, &fleet_halt_requested);
+                    flush_worker_line_buf(&workers[i], sup_token, now_ms, &fleet_halt_requested);
                     if (workers[i].pipe_fd >= 0) {
                         close(workers[i].pipe_fd);
                         workers[i].pipe_fd = -1;

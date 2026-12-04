@@ -7,6 +7,8 @@ build_*.o
 *.o
 checkpoint.bin
 checkpoint.bin.tmp
+*.pending-dps
+*.lock
 receipts.jsonl
 dist/
 .DS_Store

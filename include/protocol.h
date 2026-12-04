@@ -23,7 +23,7 @@ extern "C" {
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
 
 #ifndef KNG_NATIVE_CLIENT_VERSION
-#define KNG_NATIVE_CLIENT_VERSION       "0.3.0"
+#define KNG_NATIVE_CLIENT_VERSION       "0.3.1"
 #endif
 #define KNG_VERSION_CHECK_INTERVAL_SEC  3600u
 #define KNG_UPDATE_NOTICE_INTERVAL_SEC  1800u
@@ -334,6 +334,13 @@ bool kng_btc_address_normalize(char *out, size_t out_cap, const char *address);
 
 /* Atomic Local Checkpoint API (src/checkpoint.c) */
 #define KNG_CKPT_CHUNK_WALKERS          131072u
+#define KNG_MAX_PENDING_DPS             4096u
+
+typedef enum {
+    KNG_PENDING_DPS_OK             = 0,
+    KNG_PENDING_DPS_EPOCH_MISMATCH = 1,
+    KNG_PENDING_DPS_CORRUPT        = 2
+} kng_pending_dps_status_t;
 
 typedef struct {
     char     puzzle_id[32];
@@ -400,6 +407,21 @@ bool kng_checkpoint_load_streamed(
 );
 bool kng_file_lock_acquire(kng_file_lock_t *lock, const char *target_path);
 void kng_file_lock_release(kng_file_lock_t *lock);
+bool kng_pending_dps_save(
+    const char *ckpt_path,
+    const char *puzzle_id,
+    const char *epoch,
+    const kng_dp_record_t *dps,
+    size_t dp_count
+);
+kng_pending_dps_status_t kng_pending_dps_load(
+    const char *ckpt_path,
+    const char *expected_puzzle_id,
+    const char *expected_epoch,
+    kng_dp_record_t *out_dps,
+    size_t max_dps,
+    size_t *out_count
+);
 
 /* Pool Client API (src/pool_client.c) */
 typedef struct {
@@ -424,10 +446,16 @@ typedef struct {
     bool     allow_insecure_http;
     bool     solved_on_chain;
     bool     epoch_conflict;
+    bool     last_steps_accepted;
+    long     last_http_status;
     uint64_t verified_steps_total;
     uint64_t last_confirmed_dp_mask;
     kng_client_version_info_t version_info;
 } kng_pool_client_t;
+
+void kng_sanitize_log_ascii(char *dst, size_t dst_cap, const char *src, size_t max_src_len);
+uint64_t kng_pool_retry_backoff_ms(uint32_t consecutive_failures, uint64_t jitter_seed);
+bool kng_pool_parse_client_version_json(const char *json, kng_client_version_info_t *out);
 
 int kng_semver_compare(const char *a, const char *b);
 bool kng_pool_init(
