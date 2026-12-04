@@ -18,6 +18,7 @@ jobs:
 
       - name: Build portable 9-arch CUDA 12.8 fatbin
         run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
           chmod +x scripts/build_release_linux.sh
           ./scripts/build_release_linux.sh
 
