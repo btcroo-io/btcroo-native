@@ -26,7 +26,11 @@ docker run --rm \
     ldd --version | awk 'NR==1'
 
     # 1. Host parity suite (0 failures, checks embedded K13B == disk K13B)
-    make PORTABLE=1 verify
+    if setarch "$(uname -m)" -R true 2>/dev/null; then
+      setarch "$(uname -m)" -R make PORTABLE=1 verify
+    else
+      make PORTABLE=1 verify
+    fi
 
     # 2. Portable 9-arch CUDA 12.8 fatbin (0 link-time libcurl, static libstdc++/libgcc)
     make clean >/dev/null
