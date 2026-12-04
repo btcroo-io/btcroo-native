@@ -23,7 +23,7 @@ docker run --rm \
     rm -rf dist .git .auto build_*.o btcroo-native btcroo-native-host kangaroo-native kangaroo-native-host verify_parity
     export PATH="/usr/local/cuda/bin:$PATH"
     nvcc --version | tail -n 2
-    ldd --version | head -n 1
+    ldd --version | awk 'NR==1'
 
     # 1. Host parity suite (0 failures, checks embedded K13B == disk K13B)
     make PORTABLE=1 verify
