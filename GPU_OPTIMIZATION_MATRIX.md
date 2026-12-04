@@ -33,7 +33,7 @@ Canonical tracker of every GPU model and architecture (`sm_XX` / RDNA) we have *
 Before moving any GPU row to **Benchmarked (Shape-Tuned)** or **Optimized (Kernel + Shape)**, verify and record all of the following:
 
 1. **Host Parity Gate:** `make verify` passes all 10 suites under ASan+UBSan (`0` failures).
-2. **GPU Exactness Gate:** `./kangaroo-native --gpu-verify --ignore-fan-zero --schedule ../web/public/sched_xiii_bal_7200_nb128.k13` passes 100% (`256/256` curve invariants, `32/32` 64-step bit-parity incl. `w_rare` + step-7 checkpoint round-trip, and exact Full + Micro DPs).
+2. **GPU Exactness Gate:** `./btcroo-native --gpu-verify --ignore-fan-zero` passes 100% (`256/256` curve invariants, `32/32` 64-step bit-parity incl. `w_rare` + step-7 checkpoint round-trip, and exact Full + Micro DPs).
 3. **Register & Spill Check:** `nvcc -Xptxas=-v` reports `0 bytes spill stores, 0 bytes spill loads` for `k_walk_batch` on the target `sm_XX`.
 4. **WDDM TDR Safety:** Steady-state `max_slice_ms <= 35.0 ms` under `--offline-bench`.
 5. **Reproducible Measurement:** Record the median `active_gops_s`, `avg_slice_ms`, `avg_power_w`, `max_temp_c`, exact CUDA version (`nvcc --version`), and git commit SHA after running `scripts/bench_matrix.sh` (or finalizing an autoresearch loop).
