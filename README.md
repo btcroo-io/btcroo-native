@@ -1,77 +1,127 @@
-# BTCroo Native GPU Client (`native-solver/`)
+# BTCroo Native CUDA Client
 
-Safe, modular, high-efficiency native GPU client for **Bitcoin Puzzle #140** (public-key-known interval DLP, epoch `p140-v3`), targeting **NVIDIA CUDA (`sm_61..sm_120`)** first with a clean `gpu_backend_t` vtable ready for **Windows AMD RX 9070 XT (Vulkan Compute / RDNA 4)** *(Phase 2, parked)*.
+Open-source Linux `x86_64` NVIDIA CUDA solver for **BTCroo** — a collaborative Pollard Kangaroo pool targeting **Bitcoin Puzzle #140** (`14 BTC`, address `1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo`).
 
-See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for the live tracker of specifically optimized and benchmarked GPU models, launch shapes, and verification gates.
+> **Want to start immediately without installing anything, or hit an issue on your system?**
+> Use the browser WebGPU solver at **[btcroo.io](https://btcroo.io)**, or report bugs on **[GitHub Issues](https://github.com/btcroo-io/btcroo-native/issues)**.
 
-## Key Guarantees
+---
 
-1. **100% Bit-Exact Cross-Engine Parity (`CUDA == WebGPU`):**
-   - Exact SplitMix64 jump LUT (`512` `J`, `64` `J_esc`, `32` `J_brent`) using locked `UNIVERSAL_JUMP_MAX_MULT_HEX = 56cb485f6f831c85a824a127` and `UNIVERSAL_JUMP_SEED_HEX = 9988776655442f02`.
-   - Production **`k_shift = 0`** with exact signed 128-bit `delta_L` (strictly `0.000%` coset saturation).
-   - Bit-exact **Canonical Min-X Stateless Cycle Exit** (`mode 0/1/2/3/4`, orthogonal `esc2`, 20-bit `p1`, `prev_cmin`, `reentry`).
-   - Disjoint `d[5]/d[4]` predicate emitting both **Full DPs** (`2^40.5`, respawns walker) and **Native Micro-DPs** (`2^36`, trail continues uninterrupted).
-   - Zero `"=&r"` PTX constraints (CUDA 12.0+ scoped virtual registers) + SMEM-cached `512`-entry LUT (`32.5 KiB`) + `__shfl_xor_sync` warp butterfly + 1-root block batch inversion (`__launch_bounds__(512, 1)`).
-2. **Ironclad Anti-Brick / Anti-Crash Safety Watchdog (`src/safety_nvml.c`):**
-   - Dynamically loads NVML (`libnvidia-ml.so.1` / `nvml.dll`) at runtime — zero hard link dependency.
-   - **Strictly READ-ONLY telemetry** (temperature, fan %, power, utilization) — **never** mutates clocks, voltages, fan curves, power limits, or VBIOS.
-   - Maps CUDA GPU PCI Bus ID directly to NVML so multi-GPU hosts monitor the exact active card.
-   - **Hard WDDM TDR Kernel Slice Cap (`<= 28 ms` target, `<= 35 ms` max):** Dynamically tunes `steps_per_dispatch` after every slice (`> 66×` below Windows 2,000 ms WDDM TDR), with walker spawn separated into its own kernel call.
-   - **4 Safety Profiles:**
-     | Profile | Max Duty | Target Temp | Hard 30s Pause | Notes |
-     | :--- | :---: | :---: | :---: | :--- |
-     | `eco` | `40%` | `<= 66°C` | `>= 74°C` | Quiet laptops / living-room PCs |
-     | `balanced` *(default)* | `65%` | `<= 72°C` | `>= 80°C` | Recommended 24/7 desktop default |
-     | `high` | `80%` | `<= 76°C` | `>= 82°C` | Well-cooled desktops |
-     | `rig` | `95%` | `<= 80°C` | `>= 84°C` | Requires explicit `--i-accept-rig-mode` |
-   - **Fail-Safe & Guards:** Emergency 30s pause on `temp >= hard_pause_c` OR `fan == 0% && temp >= 65°C`; fails safe to `<= 45%` duty if NVML is unavailable; auto-pauses on battery power unless `--allow-battery` is set.
-3. **Local Durability & Zero Cloud Trail Bandwidth:**
-   - Atomic `checkpoint.bin` (`mkstemp/O_EXCL -> fsync -> atomic rename`) every `600s` protected by Castagnoli CRC32C and epoch lock (`0` cloud trail bandwidth!).
-   - Validates payout address with full BIP-173 Bech32 / BIP-350 Bech32m / Base58Check before starting.
-   - Verifies Ed25519 Signed DP Receipts against the pinned pool verification key before persisting compact JSONL to `receipts.jsonl` or releasing staged Full DPs, retains unconfirmed DPs on non-2xx/partial responses, and auto-halts on HTTP `409`/`410` or when `/api/status` reports `puzzle140SolvedOnChain: true`.
+## Requirements
 
-## Build & Run
+- **OS:** Linux `x86_64` with `GLIBC 2.34+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.)
+- **GPU:** NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`) with a current NVIDIA driver
+- **Dependencies:** Standard `libcurl.so.4` (loaded dynamically at runtime; preinstalled on most Linux systems)
+- **Windows / macOS / AMD:** Not packaged here yet — use the browser solver at **[btcroo.io](https://btcroo.io)**
 
-### 1. Host Parity & Safety Self-Test (macOS / Linux, no CUDA needed)
-```bash
-make verify
-```
+---
 
-### 2. NVIDIA CUDA Build (Linux — GTX 1070 Ti `sm_61` through RTX 5090 `sm_120` / B200 `sm_100`)
-```bash
-# Single multi-arch fatbin (CUDA 12.8+: sm_61 70 75 80 86 89 90 100 120 + compute_120 PTX):
-make cuda-fatbin
+## Quick Start
 
-# Portable Linux x86_64 release tarball + SHA256SUMS.txt (Docker, glibc 2.35, dlopen libcurl):
-./scripts/build_release_linux.sh
+The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — no extra data files are needed.
 
-# Single-architecture build (e.g., RTX 2070 sm_75, RTX 4090 sm_89, RTX 5090 sm_120):
-make cuda ARCH=sm_120
-```
-
-### 3. Windows Build (MSVC + CUDA + WinHTTP)
-```powershell
-cmake -B build -DKNG_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;86;89"
-cmake --build build --config Release
-```
-
-### 4. Example Usage
-The canonical Design XIII schedule (`sched_xiii_bal_7200_nb128.k13`) is embedded inside the Linux/macOS binary — no separate schedule download is required (`--schedule <path>` remains available as an optional override).
+### 1. Download and verify the latest release
 
 ```bash
-# List detected GPUs (verify PCI bus ID & index):
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.0/btcroo-native-v0.3.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.0/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar -xzf btcroo-native-v0.3.0-linux-x86_64.tar.gz
+cd btcroo-native-v0.3.0-linux-x86_64
+```
+
+*(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*
+
+### 2. Check detected GPUs
+
+```bash
 ./btcroo-native --list-devices
+```
 
-# Single-GPU 15s offline benchmark (default balanced profile):
+### 3. Start searching
+
+Replace `YOUR_BTC_ADDRESS` with a Bitcoin mainnet address you control (`bc1...`, `1...`, or `3...`):
+
+```bash
+# Single GPU (balanced 65% duty default — recommended for 24/7 desktop use):
+./btcroo-native --address YOUR_BTC_ADDRESS --profile balanced
+
+# Optional 15-second offline speed test before connecting to the pool:
 ./btcroo-native --device 0 --profile balanced --offline-bench 15
 
-# Production pool run (single GPU, defaults to --pool https://api.btcroo.io):
-./btcroo-native --address bc1q... --profile balanced
-
-# Multi-GPU rig (runs all NVIDIA GPUs under one supervisor with per-PCI checkpoints):
-./btcroo-native --devices all --address bc1q... --profile rig --i-accept-rig-mode
+# Multi-GPU dedicated rig (runs all NVIDIA GPUs under one supervisor):
+./btcroo-native --devices all --address YOUR_BTC_ADDRESS --profile rig --i-accept-rig-mode
 ```
 
-## Pluggable AMD RX 9070 XT (Vulkan Compute) Architecture
+Press **`Ctrl+C`** at any time to stop cleanly — the client finishes the current slice, flushes points, and saves a CRC32C-verified local checkpoint so progress resumes automatically on the next run.
 
-`include/gpu_backend.h` defines the backend vtable (`kng_gpu_vtable_t`) shared by `src/cuda_backend.cu` and `src/vulkan_amd_stub.c`. The upcoming Windows AMD RX 9070 XT (RDNA 4) backend plugs directly into `kng_vulkan_amd_backend_vtable()` using SPIR-V 1.6 (`uint64` / `uaddCarry` / Wave32 `subgroupShuffleXor`) and read-only `ADLX` thermal telemetry feeding the exact same `kng_watchdog_step()` PI governor.
+---
+
+## Hardware Safety & Thermal Profiles
+
+`btcroo-native` loads NVML (`libnvidia-ml.so.1`) strictly **read-only** to monitor GPU temperature, fan speed, and power draw. It never modifies clocks, voltages, fan curves, or power limits, keeps kernel slices short (`<= 28 ms` target), and auto-pauses on battery power unless `--allow-battery` is passed.
+
+| Profile | Max Duty | Target Temp | Hard 30s Pause | Recommended Use |
+| :--- | :---: | :---: | :---: | :--- |
+| `eco` | `40%` | `<= 66 °C` | `>= 74 °C` | Quiet laptops & shared desktops |
+| `balanced` *(default)* | `65%` | `<= 72 °C` | `>= 80 °C` | 24/7 desktop use |
+| `high` | `80%` | `<= 76 °C` | `>= 82 °C` | Well-cooled desktops |
+| `rig` | `95%` | `<= 80 °C` | `>= 84 °C` | Dedicated rigs (requires `--i-accept-rig-mode`) |
+
+- **Passive / liquid-cooled datacenter GPUs:** Pass `--ignore-fan-zero` if your card reports `0%` fan speed (thermal limits remain enforced).
+- **Emergency stop:** If a GPU hits its hard pause temperature or reports `0%` fan at `>= 65 °C`, the watchdog automatically pauses compute to protect the card.
+
+---
+
+## Verified GPU Throughput
+
+Measured on the portable 9-architecture CUDA 12.8 fatbin (`sm_61..sm_120`) with 100% host-parity verification (`--gpu-verify`). See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for full details.
+
+| GPU | Architecture | Active Speed | Rig Sustained |
+| :--- | :---: | :---: | :---: |
+| **RTX 5090** | `sm_120` | `17.42 Gops/s` | `16.71 Gops/s` |
+| **NVIDIA B200** | `sm_100` | `15.70 Gops/s` | `15.02 Gops/s` |
+| **RTX 4090** | `sm_89` | `12.60 Gops/s` | `12.11 Gops/s` |
+| **H100 80GB HBM3** | `sm_90` | `12.33 Gops/s` | `11.81 Gops/s` |
+| **RTX 5080** | `sm_120` | `9.28 Gops/s` | `8.92 Gops/s` |
+| **A100-SXM4-80GB** | `sm_80` | `6.91 Gops/s` | `6.62 Gops/s` |
+| **NVIDIA A40** | `sm_86` | `3.43 Gops/s` | — |
+| **RTX 2070** | `sm_75` | `2.07 Gops/s` | `1.98 Gops/s` |
+| **GTX 1070 Ti** | `sm_61` | `0.85 Gops/s` | `0.79 Gops/s` |
+
+---
+
+## Receipts, Rules & Trust Model
+
+- **Cryptographic receipts:** Every accepted Full Distinguished Point returns an Ed25519 signed receipt (`v3|<epoch>|<dpHash>|<ownerHash>|<issuedAt>`) verified by the client against the pinned pool key `ed25519-bb29dcf63868a542` (`Ze/RBrEcyRpXn39ORpAcP1vKR3BuoJSzPO9OhC4CtCw=`) and logged to `receipts.jsonl`.
+- **Pool trust model:** BTCroo is an operator-run collaborative pool (not trustless). Signed receipts prove which payout address submitted each accepted Distinguished Point, and contributors trust the pool operator to distribute the on-chain Puzzle #140 bounty according to the payout rules published at **[btcroo.io](https://btcroo.io/#award-rules)** if BTCroo solves #140 before an outside solver.
+- **Automatic halt:** The client automatically stops if Puzzle #140 is solved on-chain or the pool rotates epochs.
+
+---
+
+## Troubleshooting & Support
+
+- **Driver, library, or GPU error?** Try the zero-install browser solver at **[btcroo.io](https://btcroo.io)** while you troubleshoot.
+- **Found a bug or crash?** Open a ticket at **[github.com/btcroo-io/btcroo-native/issues](https://github.com/btcroo-io/btcroo-native/issues)** with your Linux distro, `nvidia-smi` output, and the exact command/error.
+- **Questions or hardware tuning:** Join **[GitHub Discussions](https://github.com/btcroo-io/btcroo-native/discussions)**.
+- **Security disclosures:** See [SECURITY.md](SECURITY.md) (`puzzle@btcroo.io`).
+
+---
+
+## Building from Source
+
+```bash
+# 1. Host parity & safety tests (Linux/macOS, no GPU required):
+make verify
+
+# 2. Multi-architecture CUDA fatbin (CUDA 12.8+: sm_61..sm_120 + compute_120 PTX):
+make cuda-fatbin
+
+# 3. Single-architecture build (example: RTX 4090 sm_89 or RTX 5090 sm_120):
+make cuda ARCH=sm_89
+
+# 4. Portable Linux x86_64 release tarball + SHA256SUMS.txt (via Docker):
+./scripts/build_release_linux.sh
+```
+
+Licensed under the [MIT License](LICENSE).
