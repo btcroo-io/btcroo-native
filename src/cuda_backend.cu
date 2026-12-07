@@ -2560,10 +2560,20 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
 #endif
 }
 
+#ifndef KNG_ENABLE_SM100_WARP_TILE
+#  define KNG_ENABLE_SM100_WARP_TILE 0 /* Set to 1 ONLY for B200 A/B benchmark gate */
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || \
+    (KNG_ENABLE_SM100_WARP_TILE && __CUDA_ARCH__ == 1000))
+#  define KNG_M1_WARP_TILED_PTS 1
+#else
+#  define KNG_M1_WARP_TILED_PTS 0
+#endif
+
 /* ==================== Coalesced Streaming SoA Memory Helpers ==================== */
 
 __device__ __forceinline__ uint4 *hot128_slot_m1(uint4 *base_ptr, uint32_t idx) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
     return base_ptr + ((size_t)(idx >> 5u) << 8u) + 192u + (size_t)(idx & 31u);
 #else
     return base_ptr + (size_t)idx;
@@ -2574,7 +2584,7 @@ template <KngLayoutMode LAYOUT>
 __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx) {
     uint4 lo, hi;
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         if (base != KNG_PTS_WZ) {
             uint32_t slot = (base == KNG_PTS_PREF) ? 4u : base;
             size_t off = ((size_t)(idx >> 5u) << 8u) + ((size_t)slot << 5u) + (size_t)(idx & 31u);
@@ -2610,7 +2620,7 @@ __device__ __forceinline__ Fe256 load_pts(const uint4 *__restrict__ w_pts, uint3
 template <KngLayoutMode LAYOUT>
 __device__ __forceinline__ void store_pts(uint4 *__restrict__ w_pts, uint32_t base, uint32_t stride, uint32_t idx, const Fe256 &v) {
     if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         if (base != KNG_PTS_WZ) {
             uint32_t slot = (base == KNG_PTS_PREF) ? 4u : base;
             size_t off = ((size_t)(idx >> 5u) << 8u) + ((size_t)slot << 5u) + (size_t)(idx & 31u);
@@ -3179,7 +3189,7 @@ void k_spawn_and_project(
             uint32_t idx = w_off + lidx;
             uint32_t mode;
             if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                 mode = kng_hot_mode(hot128_slot_m1(w_pts, idx)->w);
 #else
                 mode = kng_hot_mode(w_hot128[idx].w);
@@ -3203,7 +3213,7 @@ void k_spawn_and_project(
             uint32_t idx = w_off + lidx;
             uint32_t mode;
             if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                 mode = kng_hot_mode(hot128_slot_m1(w_pts, idx)->w);
 #else
                 mode = kng_hot_mode(w_hot128[idx].w);
@@ -3270,7 +3280,7 @@ void k_spawn_and_project(
             if (was_z) {
                 if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
                     (void)w_hot64;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                     *hot128_slot_m1(w_pts, idx) = kng_hot_dead_u4();
 #else
                     w_hot128[idx] = kng_hot_dead_u4();
@@ -3298,7 +3308,7 @@ void k_spawn_and_project(
 
                 uint32_t x0 = wx.d[0], x1 = wx.d[1];
                 if constexpr (LAYOUT == KNG_LAYOUT_M1_LINEAR) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                     *hot128_slot_m1(w_pts, idx) = make_uint4(0u, 0u, 0u, kng_hot_pack_w(KNG_HOT_LO7_BIAS, KNG_MODE_NORM, 0u, eps_neg, x0 & 0xfffffu));
 #else
                     w_hot128[idx] = make_uint4(0u, 0u, 0u, kng_hot_pack_w(KNG_HOT_LO7_BIAS, KNG_MODE_NORM, 0u, eps_neg, x0 & 0xfffffu));
@@ -4491,7 +4501,7 @@ void k_walk_batch_sm61(
         return;
     }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
     const size_t inv_tail_base = (size_t)10u * stride;
 #else
     const size_t inv_tail_base = (size_t)8u * stride;
@@ -4507,7 +4517,7 @@ void k_walk_batch_sm61(
         uint32_t idx = idx_base;
         #pragma unroll 1
         for (uint32_t b = 0u; b < b_th; ++b, idx += n_threads_grid) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
             uint32_t hw   = __ldcs(hot128_slot_m1(w_pts, idx)).w;
 #else
             uint32_t hw   = __ldcs(&w_hot128[idx]).w;
@@ -4616,7 +4626,7 @@ void k_walk_batch_sm61(
     };
 #endif
     auto load_pts_off_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + 32u);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
@@ -4633,7 +4643,7 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_off_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         st_u4_stream(ptr,       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + 32u, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
@@ -4648,7 +4658,7 @@ void k_walk_batch_sm61(
 #endif
     };
     auto load_pts_cs_ptr = [&](const uint4 *ptr) -> Fe256 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         uint4 lo = ld_u4_stream(ptr);
         uint4 hi = ld_u4_stream(ptr + 32u);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
@@ -4665,7 +4675,7 @@ void k_walk_batch_sm61(
         return r;
     };
     auto store_pts_wt_ptr = [&](uint4 *ptr, const Fe256 &v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         st_u4_stream(ptr,       make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         st_u4_stream(ptr + 32u, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
@@ -4698,7 +4708,7 @@ void k_walk_batch_sm61(
 #endif
     };
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !KNG_M1_WARP_TILED_PTS
     const uint64_t wy_bytes = (uint64_t)wy_base_off * 16ULL;
 #endif
     #pragma unroll 1
@@ -4707,7 +4717,7 @@ void k_walk_batch_sm61(
         const bool dir_down = (((params.pref_parity + batch) & 1u) == 0u);
         const uint32_t b_start  = dir_down ? (b_th - 1u) : 0u;
         uint32_t idx_step = dir_down ? (0u - n_threads_grid) : n_threads_grid;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
         int64_t  bstep_pts = dir_down ? -((int64_t)(n_threads_grid >> 5u) * 4096LL) : ((int64_t)(n_threads_grid >> 5u) * 4096LL);
         asm("" : "+r"(idx_step), "+l"(bstep_pts));
 
@@ -4740,7 +4750,7 @@ void k_walk_batch_sm61(
         #pragma unroll 1
         for (uint32_t s = 0u; s < b_th; ++s) {
             const uint32_t idx = idx_cur;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
             uint4 *const cur_wx   = ptr_pts;
             uint4 *const cur_wy   = ptr_pts + 64u;
             uint4 *const cur_pref = ptr_pts + 128u;
@@ -4816,7 +4826,7 @@ void k_walk_batch_sm61(
                 Fe256 lam2 = fe_sqr_walk(lam);
                 rx         = fe_sub2_norm(lam2, wx, ld_smem_jx(j_idx));
                 store_pts_wt_ptr(cur_wx, rx);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                 if (__builtin_expect(s + 1u < b_th, 1)) {
                     const uint4 *nxt;
                     asm("add.s64 %0, %1, %2;" : "=l"(nxt) : "l"(ptr_pts), "l"(bstep_pts));
@@ -4987,14 +4997,14 @@ void k_walk_batch_sm61(
                 store_hot128_ptr(cur_hot, kng_hot_dead_u4());
             }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
             if (__builtin_expect(s != 0u, 1)) {
                 store_pts_off_ptr(cur_pref, acc_next);
             }
 #endif
             if (__builtin_expect(s + 1u < b_th, 1)) {
                 idx_cur += idx_step;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
                 asm("add.s64 %0, %0, %1;\n\t"
                     : "+l"(ptr_pts)
                     : "l"(bstep_pts));
@@ -5055,7 +5065,7 @@ void k_walk_batch_sm61(
             }
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if KNG_M1_WARP_TILED_PTS
             acc_next = fe_mul_walk_inl(acc_next, ndx);
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 800)
             if (__builtin_expect(s != 0u, 1)) {
@@ -5654,8 +5664,10 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
         CudaArchProfile arch = cuda_select_arch_profile(
             d->compute_major, d->compute_minor, d->sm_count, l2_bytes, layout, true);
         uint64_t budget = cuda_vram_budget_auto((uint64_t)prop.totalGlobalMem, (uint64_t)prop.totalGlobalMem);
-        bool est_m1_tiled = (layout == KNG_LAYOUT_M1_LINEAR &&
-                             d->compute_major == 9u && d->compute_minor == 0u);
+        bool est_m1_tiled = (layout == KNG_LAYOUT_M1_LINEAR) &&
+            ((d->compute_major == 8u && d->compute_minor == 0u) ||
+             (d->compute_major == 9u && d->compute_minor == 0u) ||
+             (KNG_ENABLE_SM100_WARP_TILE && d->compute_major == 10u && d->compute_minor == 0u));
         uint32_t gb = 0u, b_th = 0u, rec = 0u;
         if (cuda_choose_auto_shape(layout, est_m1_tiled, d->sm_count, arch.block_threads,
                                    arch.default_b_th, arch.blocks_per_sm,
@@ -5716,9 +5728,10 @@ static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_block
 
 /* Query compiled kernel attributes on the active CUDA device so host buffer layout
  * (`m1_warp_tiled_pts`: 40*nw words in `d_w_pts` with `d_w_hot128 == NULL`) matches
- * the exact `#if __CUDA_ARCH__ == 900` branch baked into the loaded cubin / JIT'd PTX:
- * - Native sm_90 cubin: `ptxVersion == 90 && binaryVersion == 90` -> true.
- * - PTX JIT of `compute_89` on H100 (`sm_90`): `ptxVersion == 89` (`__CUDA_ARCH__ == 890`) -> false.
+ * the exact `KNG_M1_WARP_TILED_PTS` branch baked into the loaded cubin / JIT'd PTX:
+ * - Native sm_80 / sm_90 cubin: `compiled_arch` is 80 / 90 -> true.
+ * - Native sm_100 cubin: true iff `KNG_ENABLE_SM100_WARP_TILE != 0`.
+ * - PTX JIT of `compute_89` on `sm_90`: `ptxVersion == 89` (`__CUDA_ARCH__ == 890`) -> false.
  * - PTX JIT of `compute_90` on `sm_100`/`sm_120`: `ptxVersion == 90` (`__CUDA_ARCH__ == 900`) -> true. */
 static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads, uint32_t min_blocks) {
     cudaFuncAttributes attr;
@@ -5729,7 +5742,8 @@ static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads, uint32_t 
         return false;
     }
     int compiled_arch = (attr.ptxVersion > 0) ? attr.ptxVersion : attr.binaryVersion;
-    return compiled_arch == 90;
+    return (compiled_arch == 80) || (compiled_arch == 90) ||
+           (KNG_ENABLE_SM100_WARP_TILE && compiled_arch == 100);
 }
 
 static void *cuda_create(
