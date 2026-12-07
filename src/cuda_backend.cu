@@ -3788,8 +3788,8 @@ __global__ void k_flush_pending_jlog(
     }
 }
 
-template <uint32_t BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 1)
+template <uint32_t BLOCK_THREADS, uint32_t MIN_BLOCKS = 1u>
+__global__ __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS)
 void k_walk_batch(
     CudaWalkParams params,
     const uint32_t *__restrict__ lut,
@@ -4352,8 +4352,8 @@ void k_walk_batch(
 }
 
 /* Dedicated Pascal sm_61 TRUE 0-Spill m=1 Walk Kernel (5.0M + 1S, 0 SHFL, 0 SEL, p loaded at top -> 0 B spills!) */
-template <uint32_t BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 1)
+template <uint32_t BLOCK_THREADS, uint32_t MIN_BLOCKS = 1u>
+__global__ __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS)
 void k_walk_batch_sm61(
     CudaWalkParams params,
     const uint32_t *__restrict__ lut,
@@ -5068,6 +5068,7 @@ struct CudaBackendCtx {
     int                   device_index;
     KngLayoutMode         layout_mode;
     uint32_t              block_threads;
+    uint32_t              min_blocks_per_sm;
     uint32_t              b_th;
     uint32_t              num_walkers;
     uint32_t              grid_blocks;
@@ -5260,50 +5261,72 @@ static KngLayoutMode cuda_select_layout_mode(
     return mode;
 }
 
-static uint32_t cuda_l2_b_th_m1(uint32_t sm_count, uint64_t l2_cache_bytes, uint64_t fill_pct) {
+static uint32_t cuda_l2_b_th_m1(
+    uint32_t sm_count,
+    uint64_t l2_cache_bytes,
+    uint64_t fill_pct,
+    uint32_t threads_per_sm
+) {
     if (sm_count == 0u || l2_cache_bytes == 0ULL) return 13u;
     /* m=1 hot state = 112 B/walker (WX 32 + WY 32 + PREF 32 + hot128 16, 0 cold arrays).
+     * At default 512 threads/SM:
      * - sm_120 (fill_pct=95): RTX 5090 (96 MiB/170 SMs) -> 9 (16.06 Gops/s),
      *                         RTX 5080 (64 MiB/84 SMs)  -> 13 (9.31 Gops/s),
      *                         RTX PRO 4500 (64 MiB/82 SMs) -> 13.
      * - sm_89  (fill_pct=98): RTX 4090 (72 MiB/128 SMs) -> 10 (11.78 Gops/s). */
-    uint64_t denom = (uint64_t)sm_count * 512ULL * 112ULL;
-    uint32_t b = (uint32_t)(((l2_cache_bytes * fill_pct) / 100ULL) / denom);
+    uint64_t t_per_sm = (threads_per_sm > 0u) ? (uint64_t)threads_per_sm : 512ULL;
+    uint64_t denom    = (uint64_t)sm_count * t_per_sm * 112ULL;
+    uint32_t b        = (uint32_t)(((l2_cache_bytes * fill_pct) / 100ULL) / denom);
     if (b < 6u)  b = 6u;
     if (b > 64u) b = 64u;
     return b;
 }
 
-static uint32_t cuda_l2_b_th_m2_large(uint32_t sm_count, uint64_t l2_cache_bytes) {
+static uint32_t cuda_l2_b_th_m2_large(
+    uint32_t sm_count,
+    uint64_t l2_cache_bytes,
+    uint32_t threads_per_sm
+) {
     if (sm_count == 0u || l2_cache_bytes == 0ULL) return 12u;
     /* m=2 hot state = 88 B/walker (WX 32 + WY 32 + PREF 16 + hot64 8).
-     * Target 95% L2 footprint, floor-even (12 on RTX 4090, 18 on 4080, 12 on 5090). */
-    uint64_t denom = (uint64_t)sm_count * 512ULL * 88ULL;
-    uint32_t b = (uint32_t)(((l2_cache_bytes * 95ULL) / 100ULL) / denom);
+     * Target 95% L2 footprint, floor-even (12 on RTX 4090, 18 on 4080, 12 on 5090 at 512 threads/SM). */
+    uint64_t t_per_sm = (threads_per_sm > 0u) ? (uint64_t)threads_per_sm : 512ULL;
+    uint64_t denom    = (uint64_t)sm_count * t_per_sm * 88ULL;
+    uint32_t b        = (uint32_t)(((l2_cache_bytes * 95ULL) / 100ULL) / denom);
     b = (b / 2u) * 2u;
     if (b < 4u)  b = 4u;
     if (b > 64u) b = 64u;
     return b;
 }
 
-static uint32_t cuda_l2_b_th_m2_small(uint32_t sm_count, uint64_t l2_cache_bytes) {
+static uint32_t cuda_l2_b_th_m2_small(
+    uint32_t sm_count,
+    uint64_t l2_cache_bytes,
+    uint32_t threads_per_sm
+) {
     if (sm_count == 0u || l2_cache_bytes == 0ULL) return 6u;
-    /* Small-L2 Ampere (sm_86, 4-6 MiB L2): fit PREF + hot64 (24 B/walker) in L2 (6 on A40/3090/3080). */
-    uint64_t denom = (uint64_t)sm_count * 512ULL * 24ULL;
-    uint32_t b = (uint32_t)(l2_cache_bytes / denom);
+    /* Small-L2 Ampere (sm_86, 4-6 MiB L2): fit PREF + hot64 (24 B/walker) in L2 (6 on A40/3090/3080 at 512 t/SM). */
+    uint64_t t_per_sm = (threads_per_sm > 0u) ? (uint64_t)threads_per_sm : 512ULL;
+    uint64_t denom    = (uint64_t)sm_count * t_per_sm * 24ULL;
+    uint32_t b        = (uint32_t)(l2_cache_bytes / denom);
     b = (b / 2u) * 2u;
     if (b < 6u)  b = 6u;
     if (b > 32u) b = 32u;
     return b;
 }
 
-static uint32_t cuda_l2_b_th_m2_hopper(uint32_t sm_count, uint64_t l2_cache_bytes) {
+static uint32_t cuda_l2_b_th_m2_hopper(
+    uint32_t sm_count,
+    uint64_t l2_cache_bytes,
+    uint32_t threads_per_sm
+) {
     if (sm_count == 0u || l2_cache_bytes == 0ULL) return 22u;
     /* Hopper H100/H200 (sm_90, 50 MiB L2, 3.35+ TB/s HBM3):
      * Pin PREF + hot64 (24 B/walker) inside ~70% of L2 while WX+WY stream HBM3.
-     * H100 SXM5 (132 SMs, 50 MiB) -> 22 (10.52 Gops/s, +18.1% vs full-L2 b_th=8). */
-    uint64_t denom = (uint64_t)sm_count * 512ULL * 24ULL;
-    uint32_t b = (uint32_t)(((l2_cache_bytes * 70ULL) / 100ULL) / denom);
+     * H100 SXM5 (132 SMs, 50 MiB) -> 22 (10.52 Gops/s, +18.1% vs full-L2 b_th=8 at 512 t/SM). */
+    uint64_t t_per_sm = (threads_per_sm > 0u) ? (uint64_t)threads_per_sm : 512ULL;
+    uint64_t denom    = (uint64_t)sm_count * t_per_sm * 24ULL;
+    uint32_t b        = (uint32_t)(((l2_cache_bytes * 70ULL) / 100ULL) / denom);
     b = (b / 2u) * 2u;
     if (b < 8u)  b = 8u;
     if (b > 64u) b = 64u;
@@ -5331,70 +5354,46 @@ static CudaArchProfile cuda_select_arch_profile(
 
     if (cc_major >= 12u) {
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL)
-            : cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes);
         p.blocks_per_sm = 1u;
         p.profile_name  = "sm_120-blackwell";
         p.is_tuned      = (cc_major == 12u && cc_minor == 0u);
     } else if (cc_major < 7u) {
         p.block_threads = 512u;
-        p.default_b_th  = CUDA_DEFAULT_B_TH_M1;
         p.blocks_per_sm = 1u;
         p.profile_name  = "sm_61-pascal";
         p.is_tuned      = (cc_major == 6u && cc_minor == 1u);
     } else if (cc_major == 7u && cc_minor == 0u) {
         /* Volta V100 (sm_70, 900 GB/s HBM2, 6 MiB L2): provisional m=2 streaming profile (0 B spills). */
         p.block_threads = 512u;
-        p.default_b_th  = CUDA_DEFAULT_B_TH_M2;
         p.blocks_per_sm = 1u;
         p.profile_name  = "sm_70-volta";
         p.is_tuned      = false;
     } else if (cc_major == 7u && cc_minor == 5u) {
         p.block_threads = 512u;
-        p.default_b_th  = CUDA_DEFAULT_B_TH_M2;
         p.blocks_per_sm = 1u;
         p.profile_name  = "sm_75-turing";
         p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 0u) {
         /* A100 (sm_80, 2 TB/s HBM2e, 40 MiB L2): m=1 HBM2e streaming (5.0M+1S, 0 SHFL/jlog). */
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? 1024u
-            : 256u;
         p.profile_name  = "sm_80-ampere";
         p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 6u) {
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL)
-            : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
-                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes));
         p.profile_name  = "sm_86-ampere";
         p.is_tuned      = true;
     } else if (cc_major == 8u && cc_minor == 9u) {
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 98ULL)
-            : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes)
-                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes));
         p.profile_name  = "sm_89-ada";
         p.is_tuned      = true;
     } else if (cc_major == 9u) {
         /* Hopper H100/H200 (sm_90, 3.35+ TB/s HBM3, 50 MiB L2): m=1 HBM3 streaming (5.0M+1S, 0 SHFL/jlog). */
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? 1024u
-            : (has_large_l2 ? cuda_l2_b_th_m2_hopper(sm_count, l2_cache_bytes)
-                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes));
         p.profile_name  = "sm_90-hopper";
         p.is_tuned      = (cc_minor == 0u);
     } else if (cc_major == 10u) {
         /* B200/GB200 (sm_100, 8 TB/s HBM3e): test b_th=2048 (155M walkers, 17.4 GiB / 180 GiB HBM3e). */
         p.block_threads = 512u;
-        p.default_b_th  = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? 2048u
-            : 256u;
         p.profile_name  = "sm_100-blackwell-dc";
         p.is_tuned      = (cc_minor == 0u);
     }
@@ -5409,16 +5408,50 @@ static CudaArchProfile cuda_select_arch_profile(
                 fprintf(stderr, "[cuda] Ignoring KNG_CUDA_BLOCK_THREADS=%u (supported: 128, 256, 512).\n", v);
             }
         }
+        if (cuda_parse_env_u32("KNG_CUDA_BLOCKS_PER_SM", 1u, 4u, &v)) {
+            p.blocks_per_sm  = v;
+            p.env_overridden = true;
+        }
+    }
+
+    const uint32_t threads_per_sm = p.block_threads * p.blocks_per_sm;
+    if (cc_major >= 12u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL, threads_per_sm)
+            : cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm);
+    } else if (cc_major < 7u) {
+        p.default_b_th = CUDA_DEFAULT_B_TH_M1;
+    } else if (cc_major == 7u && (cc_minor == 0u || cc_minor == 5u)) {
+        p.default_b_th = CUDA_DEFAULT_B_TH_M2;
+    } else if (cc_major == 8u && cc_minor == 0u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR) ? 1024u : 256u;
+    } else if (cc_major == 8u && cc_minor == 6u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL, threads_per_sm)
+            : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm)
+                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes, threads_per_sm));
+    } else if (cc_major == 8u && cc_minor == 9u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 98ULL, threads_per_sm)
+            : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm)
+                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes, threads_per_sm));
+    } else if (cc_major == 9u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
+            ? 1024u
+            : (has_large_l2 ? cuda_l2_b_th_m2_hopper(sm_count, l2_cache_bytes, threads_per_sm)
+                            : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes, threads_per_sm));
+    } else if (cc_major == 10u) {
+        p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR) ? 2048u : 256u;
+    }
+
+    if (apply_env_overrides) {
+        uint32_t v = 0u;
         if (cuda_parse_env_u32("KNG_CUDA_B_TH", 2u, 4096u, &v)) {
             if (layout_mode == KNG_LAYOUT_M2_TILED_JLOG) {
                 v = (v / 2u) * 2u;
                 if (v < 2u) v = 2u;
             }
             p.default_b_th   = v;
-            p.env_overridden = true;
-        }
-        if (cuda_parse_env_u32("KNG_CUDA_BLOCKS_PER_SM", 1u, 4u, &v)) {
-            p.blocks_per_sm  = v;
             p.env_overridden = true;
         }
     }
@@ -5627,18 +5660,36 @@ static void cuda_destroy(void *raw_ctx) {
     free(ctx);
 }
 
+static const void *cuda_m1_kernel_ptr(uint32_t block_threads, uint32_t min_blocks) {
+    if (min_blocks >= 2u) {
+        if (block_threads == 128u) return (const void *)k_walk_batch_sm61<128u, 2u>;
+        if (block_threads == 256u) return (const void *)k_walk_batch_sm61<256u, 2u>;
+    }
+    if (block_threads == 128u) return (const void *)k_walk_batch_sm61<128u, 1u>;
+    if (block_threads == 256u) return (const void *)k_walk_batch_sm61<256u, 1u>;
+    return (const void *)k_walk_batch_sm61<512u, 1u>;
+}
+
+static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_blocks) {
+    if (min_blocks >= 2u) {
+        if (block_threads == 128u) return (const void *)k_walk_batch<128u, 2u>;
+        if (block_threads == 256u) return (const void *)k_walk_batch<256u, 2u>;
+    }
+    if (block_threads == 128u) return (const void *)k_walk_batch<128u, 1u>;
+    if (block_threads == 256u) return (const void *)k_walk_batch<256u, 1u>;
+    return (const void *)k_walk_batch<512u, 1u>;
+}
+
 /* Query compiled kernel attributes on the active CUDA device so host buffer layout
  * (`m1_warp_tiled_pts`: 40*nw words in `d_w_pts` with `d_w_hot128 == NULL`) matches
  * the exact `#if __CUDA_ARCH__ == 900` branch baked into the loaded cubin / JIT'd PTX:
  * - Native sm_90 cubin: `ptxVersion == 90 && binaryVersion == 90` -> true.
  * - PTX JIT of `compute_89` on H100 (`sm_90`): `ptxVersion == 89` (`__CUDA_ARCH__ == 890`) -> false.
  * - PTX JIT of `compute_90` on `sm_100`/`sm_120`: `ptxVersion == 90` (`__CUDA_ARCH__ == 900`) -> true. */
-static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads) {
+static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads, uint32_t min_blocks) {
     cudaFuncAttributes attr;
     memset(&attr, 0, sizeof(attr));
-    const void *fn = (block_threads == 128u) ? (const void *)k_walk_batch_sm61<128u>
-                   : (block_threads == 256u) ? (const void *)k_walk_batch_sm61<256u>
-                   : (const void *)k_walk_batch_sm61<512u>;
+    const void *fn = cuda_m1_kernel_ptr(block_threads, min_blocks);
     if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -5712,6 +5763,8 @@ static void *cuda_create(
     bool is_m1 = (layout_mode == KNG_LAYOUT_M1_LINEAR);
     uint64_t seed = opts->rng_seed ? opts->rng_seed : 0x243f6a8885a308d3ULL;
     uint32_t dead_flags = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+    const uint32_t est_min_blocks =
+        (sel->compute_major >= 8u && block_threads <= 256u && arch.blocks_per_sm >= 2u) ? 2u : 1u;
 
     ctx->device_index    = sel->device_index;
     ctx->layout_mode     = layout_mode;
@@ -5723,7 +5776,7 @@ static void *cuda_create(
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
     ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR) &&
-                             cuda_m1_kernel_uses_sm90_tiled_pts(block_threads);
+                             cuda_m1_kernel_uses_sm90_tiled_pts(block_threads, est_min_blocks);
     if (sel->compute_major >= 8u && sel->compute_major != 10u &&
         sel->compute_major != 9u &&
         !(sel->compute_major == 8u && sel->compute_minor == 0u)) {
@@ -5781,24 +5834,18 @@ static void *cuda_create(
         }
     }
 
-    /* Request max SMEM carveout on Ampere+ when targeting >=2 concurrent blocks/SM (45.75 KiB/block). */
-    if (!is_m1 && sel->compute_major >= 8u && grid_blocks >= sel->sm_count * 2u) {
-        if (block_threads == 128u) {
-            (void)cudaFuncSetAttribute(
-                k_walk_batch<128u>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                cudaSharedmemCarveoutMaxShared);
-        } else if (block_threads == 256u) {
-            (void)cudaFuncSetAttribute(
-                k_walk_batch<256u>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                cudaSharedmemCarveoutMaxShared);
-        } else {
-            (void)cudaFuncSetAttribute(
-                k_walk_batch<512u>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                cudaSharedmemCarveoutMaxShared);
-        }
+    ctx->min_blocks_per_sm =
+        (sel->compute_major >= 8u && block_threads <= 256u && grid_blocks >= sel->sm_count * 2u) ? 2u : 1u;
+
+    /* Request max SMEM carveout on Ampere+ when targeting >=2 concurrent blocks/SM (~45.7 KiB/block). */
+    if (ctx->min_blocks_per_sm >= 2u) {
+        const void *walk_fn = is_m1
+            ? cuda_m1_kernel_ptr(block_threads, ctx->min_blocks_per_sm)
+            : cuda_m2_kernel_ptr(block_threads, ctx->min_blocks_per_sm);
+        (void)cudaFuncSetAttribute(
+            walk_fn,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
     }
 
     fprintf(stderr,
@@ -6577,6 +6624,22 @@ static bool cuda_spawn_step(void *raw_ctx, uint32_t stage, double *out_ms) {
     return true;
 }
 
+template <uint32_t BT, uint32_t MB>
+static inline void launch_m1_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+    k_walk_batch_sm61<BT, MB>
+        <<<ctx->grid_blocks, BT, 0, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+            ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+}
+
+template <uint32_t BT, uint32_t MB>
+static inline void launch_m2_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+    k_walk_batch<BT, MB>
+        <<<ctx->grid_blocks, BT, 0, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+            ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
+}
+
 static bool cuda_walk_slice(
     void *raw_ctx,
     uint32_t steps_per_dispatch,
@@ -6597,47 +6660,26 @@ static bool cuda_walk_slice(
 
     CudaWalkParams p = make_cuda_params(ctx, steps_per_dispatch, stage);
     CUDA_CHECK(cudaEventRecord(ctx->ev_start, ctx->stream));
+    const bool two_blk = (ctx->min_blocks_per_sm >= 2u);
     if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
-        switch (ctx->block_threads) {
-        case 128u:
-            k_walk_batch_sm61<128u>
-                <<<ctx->grid_blocks, 128u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
-            break;
-        case 256u:
-            k_walk_batch_sm61<256u>
-                <<<ctx->grid_blocks, 256u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
-            break;
-        default:
-            k_walk_batch_sm61<512u>
-                <<<ctx->grid_blocks, 512u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
-            break;
+        if (ctx->block_threads == 128u) {
+            if (two_blk) launch_m1_walk<128u, 2u>(ctx, p);
+            else         launch_m1_walk<128u, 1u>(ctx, p);
+        } else if (ctx->block_threads == 256u) {
+            if (two_blk) launch_m1_walk<256u, 2u>(ctx, p);
+            else         launch_m1_walk<256u, 1u>(ctx, p);
+        } else {
+            launch_m1_walk<512u, 1u>(ctx, p);
         }
     } else {
-        switch (ctx->block_threads) {
-        case 128u:
-            k_walk_batch<128u>
-                <<<ctx->grid_blocks, 128u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
-            break;
-        case 256u:
-            k_walk_batch<256u>
-                <<<ctx->grid_blocks, 256u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
-            break;
-        default:
-            k_walk_batch<512u>
-                <<<ctx->grid_blocks, 512u, 0, ctx->stream>>>(
-                    p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
-                    ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
-            break;
+        if (ctx->block_threads == 128u) {
+            if (two_blk) launch_m2_walk<128u, 2u>(ctx, p);
+            else         launch_m2_walk<128u, 1u>(ctx, p);
+        } else if (ctx->block_threads == 256u) {
+            if (two_blk) launch_m2_walk<256u, 2u>(ctx, p);
+            else         launch_m2_walk<256u, 1u>(ctx, p);
+        } else {
+            launch_m2_walk<512u, 1u>(ctx, p);
         }
     }
     CUDA_CHECK(cudaGetLastError());
