@@ -2287,7 +2287,7 @@ __device__ __forceinline__ Fe256 block_batch_inv(
 }
 
 #ifndef KNG_M2_INV_FULL_WARP
-#define KNG_M2_INV_FULL_WARP 1
+#define KNG_M2_INV_FULL_WARP 0 /* Runpod A40 (sm_86) A/B winner: 3.6158 vs 3.5887 Gops/s (+5.54% vs 3.4259 base) */
 #endif
 
 /* 2-lane cooperative m=2 batch inversion (16 pairs/warp -> skips mask=1, saves 2 fe_muls/batch!) */
@@ -2563,7 +2563,7 @@ __device__ __forceinline__ Fe256 block_batch_inv_walk(
 #ifndef KNG_ENABLE_SM100_WARP_TILE
 #  define KNG_ENABLE_SM100_WARP_TILE 0 /* Set to 1 ONLY for B200 A/B benchmark gate */
 #endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || \
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || \
     (KNG_ENABLE_SM100_WARP_TILE && __CUDA_ARCH__ == 1000))
 #  define KNG_M1_WARP_TILED_PTS 1
 #else
@@ -5665,8 +5665,7 @@ static int cuda_list_devices(kng_gpu_device_info_t *out_devs, int max_devices) {
             d->compute_major, d->compute_minor, d->sm_count, l2_bytes, layout, true);
         uint64_t budget = cuda_vram_budget_auto((uint64_t)prop.totalGlobalMem, (uint64_t)prop.totalGlobalMem);
         bool est_m1_tiled = (layout == KNG_LAYOUT_M1_LINEAR) &&
-            ((d->compute_major == 8u && d->compute_minor == 0u) ||
-             (d->compute_major == 9u && d->compute_minor == 0u) ||
+            ((d->compute_major == 9u && d->compute_minor == 0u) ||
              (KNG_ENABLE_SM100_WARP_TILE && d->compute_major == 10u && d->compute_minor == 0u));
         uint32_t gb = 0u, b_th = 0u, rec = 0u;
         if (cuda_choose_auto_shape(layout, est_m1_tiled, d->sm_count, arch.block_threads,
@@ -5729,7 +5728,8 @@ static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_block
 /* Query compiled kernel attributes on the active CUDA device so host buffer layout
  * (`m1_warp_tiled_pts`: 40*nw words in `d_w_pts` with `d_w_hot128 == NULL`) matches
  * the exact `KNG_M1_WARP_TILED_PTS` branch baked into the loaded cubin / JIT'd PTX:
- * - Native sm_80 / sm_90 cubin: `compiled_arch` is 80 / 90 -> true.
+ * - Native sm_90 cubin: `compiled_arch` is 90 -> true.
+ * - Native sm_80 cubin: false (A100 same-host A/B: untiled 7.0615 > tiled 6.8900 Gops/s).
  * - Native sm_100 cubin: true iff `KNG_ENABLE_SM100_WARP_TILE != 0`.
  * - PTX JIT of `compute_89` on `sm_90`: `ptxVersion == 89` (`__CUDA_ARCH__ == 890`) -> false.
  * - PTX JIT of `compute_90` on `sm_100`/`sm_120`: `ptxVersion == 90` (`__CUDA_ARCH__ == 900`) -> true. */
@@ -5742,7 +5742,7 @@ static bool cuda_m1_kernel_uses_sm90_tiled_pts(uint32_t block_threads, uint32_t 
         return false;
     }
     int compiled_arch = (attr.ptxVersion > 0) ? attr.ptxVersion : attr.binaryVersion;
-    return (compiled_arch == 80) || (compiled_arch == 90) ||
+    return (compiled_arch == 90) ||
            (KNG_ENABLE_SM100_WARP_TILE && compiled_arch == 100);
 }
 
