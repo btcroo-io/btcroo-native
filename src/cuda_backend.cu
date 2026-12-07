@@ -5314,10 +5314,13 @@ static uint32_t cuda_l2_b_th_m1(
     if (sm_count == 0u || l2_cache_bytes == 0ULL) return 13u;
     /* m=1 hot state = 112 B/walker (WX 32 + WY 32 + PREF 32 + hot128 16, 0 cold arrays).
      * At default 512 threads/SM:
-     * - sm_120 (fill_pct=95): RTX 5090 (96 MiB/170 SMs) -> 9 (16.06 Gops/s),
+     * - sm_120 (fill_pct=96): RTX 5090 (96 MiB/170 SMs) -> 9 (17.42 Gops/s),
      *                         RTX 5080 (64 MiB/84 SMs)  -> 13 (9.31 Gops/s),
-     *                         RTX PRO 4500 (64 MiB/82 SMs) -> 13.
-     * - sm_89  (fill_pct=98): RTX 4090 (72 MiB/128 SMs) -> 10 (11.78 Gops/s). */
+     *                         RTX PRO 4500 (64 MiB/82 SMs) -> 13,
+     *                         RTX PRO 4000 / 5070 Ti (48 MiB/70 SMs) -> 12 (4.96 Gops/s, +2.2% vs 11).
+     * - sm_89  (>=64 MiB fill_pct=98, <64 MiB fill_pct=85):
+     *                         RTX 4090 (72 MiB/128 SMs) -> 10 (12.60 Gops/s),
+     *                         NVIDIA L4 (48 MiB/58 SMs) -> 12 (3.10 Gops/s, +6.2% vs 14). */
     uint64_t t_per_sm = (threads_per_sm > 0u) ? (uint64_t)threads_per_sm : 512ULL;
     uint64_t denom    = (uint64_t)sm_count * t_per_sm * 112ULL;
     uint32_t b        = (uint32_t)(((l2_cache_bytes * fill_pct) / 100ULL) / denom);
@@ -5461,7 +5464,7 @@ static CudaArchProfile cuda_select_arch_profile(
     const uint32_t threads_per_sm = p.block_threads * p.blocks_per_sm;
     if (cc_major >= 12u) {
         p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 95ULL, threads_per_sm)
+            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 96ULL, threads_per_sm)
             : cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm);
     } else if (cc_major < 7u) {
         p.default_b_th = CUDA_DEFAULT_B_TH_M1;
@@ -5475,8 +5478,9 @@ static CudaArchProfile cuda_select_arch_profile(
             : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm)
                             : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes, threads_per_sm));
     } else if (cc_major == 8u && cc_minor == 9u) {
+        const uint64_t ada_m1_fill_pct = (l2_cache_bytes >= 64ULL * 1024ULL * 1024ULL) ? 98ULL : 85ULL;
         p.default_b_th = (layout_mode == KNG_LAYOUT_M1_LINEAR)
-            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, 98ULL, threads_per_sm)
+            ? cuda_l2_b_th_m1(sm_count, l2_cache_bytes, ada_m1_fill_pct, threads_per_sm)
             : (has_large_l2 ? cuda_l2_b_th_m2_large(sm_count, l2_cache_bytes, threads_per_sm)
                             : cuda_l2_b_th_m2_small(sm_count, l2_cache_bytes, threads_per_sm));
     } else if (cc_major == 9u) {

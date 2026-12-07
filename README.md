@@ -23,11 +23,11 @@ The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — 
 ### 1. Download and verify the latest release
 
 ```bash
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.1/btcroo-native-v0.3.1-linux-x86_64.tar.gz
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.1/SHA256SUMS.txt
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.2/btcroo-native-v0.3.2-linux-x86_64.tar.gz
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.2/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-tar -xzf btcroo-native-v0.3.1-linux-x86_64.tar.gz
-cd btcroo-native-v0.3.1-linux-x86_64
+tar -xzf btcroo-native-v0.3.2-linux-x86_64.tar.gz
+cd btcroo-native-v0.3.2-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*
@@ -123,8 +123,10 @@ Measured on the portable 9-architecture CUDA 12.8 fatbin (`sm_61..sm_120`) with 
 | **RTX 4090** | `sm_89` | `12.60 Gops/s` | `12.11 Gops/s` |
 | **H100 80GB HBM3** | `sm_90` | `12.33 Gops/s` | `11.81 Gops/s` |
 | **RTX 5080** | `sm_120` | `9.28 Gops/s` | `8.92 Gops/s` |
-| **A100-SXM4-80GB** | `sm_80` | `6.91 Gops/s` | `6.62 Gops/s` |
-| **NVIDIA A40** | `sm_86` | `3.43 Gops/s` | — |
+| **A100-SXM4-80GB** | `sm_80` | `7.06 Gops/s` | `6.76 Gops/s` |
+| **RTX PRO 4000 Blackwell** | `sm_120` | `4.96 Gops/s` | `4.72 Gops/s` |
+| **NVIDIA A40** | `sm_86` | `3.62 Gops/s` | — |
+| **NVIDIA L4** | `sm_89` | `3.10 Gops/s` | `2.98 Gops/s` |
 | **RTX 2070** | `sm_75` | `2.07 Gops/s` | `1.98 Gops/s` |
 | **GTX 1070 Ti** | `sm_61` | `0.85 Gops/s` | `0.79 Gops/s` |
 

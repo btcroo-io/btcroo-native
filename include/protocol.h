@@ -23,7 +23,7 @@ extern "C" {
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
 
 #ifndef KNG_NATIVE_CLIENT_VERSION
-#define KNG_NATIVE_CLIENT_VERSION       "0.3.1"
+#define KNG_NATIVE_CLIENT_VERSION       "0.3.2"
 #endif
 #define KNG_VERSION_CHECK_INTERVAL_SEC  3600u
 #define KNG_UPDATE_NOTICE_INTERVAL_SEC  1800u
