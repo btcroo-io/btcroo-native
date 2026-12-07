@@ -2286,7 +2286,11 @@ __device__ __forceinline__ Fe256 block_batch_inv(
     return fe_mul_tpl<0>(s_warp_roots[warp_id], excl_warp);
 }
 
-/* 4-stage butterfly for 2-lane cooperative m=2 (16 pairs/warp -> skips mask=1, saves 2 fe_muls/batch!) */
+#ifndef KNG_M2_INV_FULL_WARP
+#define KNG_M2_INV_FULL_WARP 1
+#endif
+
+/* 2-lane cooperative m=2 batch inversion (16 pairs/warp -> skips mask=1, saves 2 fe_muls/batch!) */
 template <uint32_t BLOCK_THREADS>
 __device__ __forceinline__ Fe256 block_batch_inv_m2(
     const Fe256 &pair_val,
@@ -2299,28 +2303,54 @@ __device__ __forceinline__ Fe256 block_batch_inv_m2(
     const uint32_t lane    = tid & 31u;
     const uint32_t warp_id = tid >> 5u;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    /* Blackwell sm_120 2-lane cooperative half-warp butterfly + 8-way parallel SafeGCD30:
-     * Even lanes accumulate exclusive products while odd lanes accumulate subtree products ->
-     * 4 fe_mul_walk total (vs 12!) + 0 inter-warp muls + 100% 32/32 lane util in warps 0..3! */
-    constexpr uint32_t NUM_HALF_WARPS = 2u * NUM_WARPS;
-    constexpr uint32_t INV_WARPS      = (NUM_HALF_WARPS + 7u) / 8u;
     const bool odd = ((lane & 1u) != 0u);
 
-    Fe256 p2    = fe_shfl_xor(pair_val, 2);
-    Fe256 prod2 = fe_mul_walk(pair_val, p2);
-    Fe256 work;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) work.d[i] = odd ? prod2.d[i] : p2.d[i];
+    Fe256 p2   = fe_shfl_xor(pair_val, 2);
+    Fe256 work = p2;
+    if ((lane & 3u) == 3u) {
+        work = fe_mul_walk(pair_val, p2);                 /*  8 active lanes/warp */
+    }
 
-    Fe256 peer4 = fe_shfl_idx(work, (int)((lane ^ 4u) | 1u));
-    work        = fe_mul_walk(work, peer4);
+    Fe256 peer4 = fe_shfl_idx(work, (int)((lane ^ 4u) | 3u));
+    if (!odd || ((lane & 7u) == 7u)) {
+        work = fe_mul_walk(work, peer4);                  /* 20 active lanes/warp */
+    }
 
-    Fe256 peer8 = fe_shfl_idx(work, (int)((lane ^ 8u) | 1u));
-    work        = fe_mul_walk(work, peer8);
+    Fe256 peer8 = fe_shfl_idx(work, (int)((lane ^ 8u) | 7u));
+    if (!odd || ((lane & 15u) == 15u)) {
+        work = fe_mul_walk(work, peer8);                  /* 18 active lanes/warp */
+    }
 
-    if (lane == 1u) {
+#if KNG_M2_INV_FULL_WARP
+    /* Active-lane-gated 32->1 full-warp butterfly (79 thread-muls/warp, -38.3%; halves INV_WARPS): */
+    constexpr uint32_t INV_WARPS = (NUM_WARPS + 7u) / 8u;
+    Fe256 peer16 = fe_shfl_idx(work, (int)((lane ^ 16u) | 15u));
+    if (!odd || (lane == 31u)) {
+        work = fe_mul_walk(work, peer16);                 /* 17 active lanes/warp */
+    }
+
+    if (lane == 31u) {
+        s_warp_roots[warp_id] = work;
+    }
+    __syncthreads();
+
+    if (warp_id < INV_WARPS) {
+        const uint32_t root_idx = warp_id * 8u + (lane >> 2u);
+        fe_inv_sg30_4L_8way_smem(s_warp_roots, root_idx, NUM_WARPS, lane);
+    }
+    __syncthreads();
+
+    if (!odd) {
+        work = fe_mul_walk(s_warp_roots[warp_id], work);  /* 16 active lanes/warp */
+    }
+    return work;
+#else
+    /* Active-lane-gated 16->1 half-warp butterfly (62 thread-muls/warp, -51.6%): */
+    constexpr uint32_t NUM_HALF_WARPS = 2u * NUM_WARPS;
+    constexpr uint32_t INV_WARPS      = (NUM_WARPS + 3u) / 4u;
+    if (lane == 15u) {
         s_warp_roots[2u * warp_id] = work;
-    } else if (lane == 17u) {
+    } else if (lane == 31u) {
         s_warp_roots[2u * warp_id + 1u] = work;
     }
     __syncthreads();
@@ -2331,7 +2361,11 @@ __device__ __forceinline__ Fe256 block_batch_inv_m2(
     }
     __syncthreads();
 
-    return fe_mul_walk(s_warp_roots[2u * warp_id + (lane >> 4u)], work);
+    if (!odd) {
+        work = fe_mul_walk(s_warp_roots[2u * warp_id + (lane >> 4u)], work); /* 16 active lanes/warp */
+    }
+    return work;
+#endif
 #else
     constexpr uint32_t GROUP_SIZE = (NUM_WARPS <= 4u) ? 1u : ((NUM_WARPS <= 8u) ? 2u : 4u);
     constexpr uint32_t NUM_GROUPS = (NUM_WARPS + GROUP_SIZE - 1u) / GROUP_SIZE;
@@ -3809,7 +3843,7 @@ void k_walk_batch(
     __shared__ uint4    s_jy_hi[KNG_LUT_TOT];
     __shared__ uint32_t s_jm[3u * KNG_LUT_TOT];
     __shared__ uint32_t s_jm3_br[32u];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !KNG_M2_INV_FULL_WARP
     __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
 #else
     __shared__ Fe256    s_warp_roots[NUM_WARPS];
