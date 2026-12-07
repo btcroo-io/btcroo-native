@@ -55,9 +55,9 @@ docker run --rm \
         if (match($0, /for \x27sm_[0-9]+\x27/)) {
           cur_sm = substr($0, RSTART + 5, RLENGTH - 6)
         }
-        if ($0 ~ /_Z17k_walk_batch_sm61ILj512EE/) {
+        if ($0 ~ /_Z17k_walk_batch_sm61ILj512E(Lj1)?E/) {
           cur_k = "k_walk_batch_sm61<512>"
-        } else if ($0 ~ /_Z12k_walk_batchILj512EE/) {
+        } else if ($0 ~ /_Z12k_walk_batchILj512E(Lj1)?E/) {
           cur_k = "k_walk_batch<512>"
         }
         if (cur_sm != "" && cur_k != "" && act[cur_sm] == cur_k) {
@@ -66,7 +66,7 @@ docker run --rm \
         }
         next
       }
-      want_entry && /Function properties for _Z(17k_walk_batch_sm61|12k_walk_batch)ILj512EE/ {
+      want_entry && /Function properties for _Z(17k_walk_batch_sm61|12k_walk_batch)ILj512E(Lj1)?E/ {
         want_entry = 2
         next
       }
