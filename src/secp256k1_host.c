@@ -883,6 +883,21 @@ bool kng_build_species_points(kng_affine_t out_sp[4], const char *pubkey_hex, ui
     return !q0.inf && !q3.inf && !q9.inf;
 }
 
+bool kng_build_species_points_from_blinded(kng_affine_t out_sp[4], const char blinded_hex[3][68]) {
+    if (!out_sp || !blinded_hex) return false;
+    kng_fe_zero(&out_sp[0].x);
+    kng_fe_zero(&out_sp[0].y);
+    out_sp[0].inf = 1u;
+    for (int i = 0; i < 3; ++i) {
+        kng_affine_t pt;
+        if (!kng_decompress_pubkey(&pt, blinded_hex[i]) || pt.inf) {
+            return false;
+        }
+        out_sp[i + 1] = pt;
+    }
+    return true;
+}
+
 bool kng_verify_dp_invariant(
     const kng_affine_t species_pts[4],
     const kng_fe256_t *x,

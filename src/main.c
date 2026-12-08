@@ -1328,15 +1328,35 @@ int main(int argc, char **argv) {
         }
         fclose(sfp);
     }
-    if (!kng_build_tables_from_file_with_policy(&tables, &puzzle,
-            opts.schedule_explicit ? opts.schedule_path : NULL, pool.species_policy)) {
+    bool use_blinded = !opts.offline_bench && !opts.dry_run && pool.has_blinded_targets;
+    if (!kng_build_tables_from_file_with_blinded(
+            &tables, &puzzle,
+            opts.schedule_explicit ? opts.schedule_path : NULL,
+            pool.species_policy,
+            use_blinded ? (const char (*)[68])pool.blinded_species_hex : NULL)) {
         fprintf(stderr, "[error] Failed to construct Design XIII LUT/schedule.\n");
         return 1;
     }
-    printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (%s, S=%u, NV=%u, barDiv=%.2f, policy=%s)\n",
-           tables.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat",
-           opts.schedule_explicit ? opts.schedule_path : "embedded",
-           tables.meta.S, tables.meta.NV, tables.meta.bar_div, pool.species_policy);
+    char ckpt_epoch[64];
+    if (!kng_checkpoint_format_epoch(
+            ckpt_epoch, sizeof(ckpt_epoch), puzzle.epoch,
+            use_blinded, pool.cohort_id,
+            use_blinded ? (const char (*)[68])pool.blinded_species_hex : NULL)) {
+        fprintf(stderr, "[error] Failed to derive checkpoint cohort epoch tag.\n");
+        kng_free_tables(&tables);
+        return 1;
+    }
+    if (use_blinded) {
+        printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (%s, S=%u, NV=%u, barDiv=%.2f, policy=%s, cohort=%u, blinded=yes)\n",
+               tables.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat",
+               opts.schedule_explicit ? opts.schedule_path : "embedded",
+               tables.meta.S, tables.meta.NV, tables.meta.bar_div, pool.species_policy, pool.cohort_id);
+    } else {
+        printf("[init] Tables ready: 512/64/32 LUT (k_shift=0), schedule=%s (%s, S=%u, NV=%u, barDiv=%.2f, policy=%s)\n",
+               tables.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat",
+               opts.schedule_explicit ? opts.schedule_path : "embedded",
+               tables.meta.S, tables.meta.NV, tables.meta.bar_div, pool.species_policy);
+    }
 
     /* Resolve checkpoint path (auto-scoped per PCI ID on multi-GPU hosts) and acquire advisory lock */
     char ckpt_path[512];
@@ -1362,7 +1382,7 @@ int main(int argc, char **argv) {
             if (opts.reset_checkpoint) {
                 printf("[ckpt] --reset-checkpoint specified: ignoring existing %s and starting fresh.\n",
                        ckpt_path);
-            } else if (kng_checkpoint_peek(ckpt_path, puzzle.puzzle_id, puzzle.epoch, &peek_meta)) {
+            } else if (kng_checkpoint_peek(ckpt_path, puzzle.puzzle_id, ckpt_epoch, &peek_meta)) {
                 has_matching_ckpt = true;
                 printf("[ckpt] Found compatible checkpoint %s (walkers=%u, batch_base=%llu, steps=%llu)\n",
                        ckpt_path, peek_meta.num_walkers,
@@ -1374,7 +1394,7 @@ int main(int argc, char **argv) {
                 if (kng_checkpoint_peek(ckpt_path, NULL, NULL, &other_meta)) {
                     printf("[ckpt] Ignoring %s (puzzle=%s epoch=%s != current %s / %s); starting fresh.\n",
                            ckpt_path, other_meta.puzzle_id, other_meta.epoch,
-                           puzzle.puzzle_id, puzzle.epoch);
+                           puzzle.puzzle_id, ckpt_epoch);
                 } else {
                     fprintf(stderr,
                             "[ckpt] ERROR: Existing checkpoint %s is unreadable or corrupted.\n"
@@ -1464,7 +1484,7 @@ int main(int argc, char **argv) {
     kng_checkpoint_meta_t ckpt_meta;
     memset(&ckpt_meta, 0, sizeof(ckpt_meta));
     snprintf(ckpt_meta.puzzle_id, sizeof(ckpt_meta.puzzle_id), "%s", puzzle.puzzle_id);
-    snprintf(ckpt_meta.epoch, sizeof(ckpt_meta.epoch), "%s", puzzle.epoch);
+    snprintf(ckpt_meta.epoch, sizeof(ckpt_meta.epoch), "%s", ckpt_epoch);
     ckpt_meta.num_walkers = num_walkers;
 
     bool resumed = false;
@@ -1473,7 +1493,7 @@ int main(int argc, char **argv) {
             ckpt_stream_ctx_t lctx = { vt, gpu_ctx, peek_meta.batch_base };
             kng_checkpoint_meta_t loaded;
             memset(&loaded, 0, sizeof(loaded));
-            if (!kng_checkpoint_load_streamed(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+            if (!kng_checkpoint_load_streamed(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                               &loaded, ckpt_write_chunk_cb, &lctx)) {
                 fprintf(stderr,
                         "[ckpt] ERROR: Failed to stream-load or verify CRC32C for %s.\n"
@@ -1528,7 +1548,7 @@ int main(int argc, char **argv) {
             uint32_t *r_pts = NULL, *r_meta = NULL;
             size_t r_pts_n = 0, r_meta_n = 0;
             kng_checkpoint_meta_t loaded;
-            if (!kng_checkpoint_load(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+            if (!kng_checkpoint_load(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                      &loaded, &r_pts, &r_pts_n, &r_meta, &r_meta_n) ||
                 !vt->upload_state(gpu_ctx, r_pts, r_pts_n, r_meta, r_meta_n, loaded.batch_base)) {
                 free(r_pts);
@@ -1583,7 +1603,7 @@ int main(int argc, char **argv) {
     if (!opts.offline_bench) {
         size_t restored_pending = 0u;
         kng_pending_dps_status_t pstat = kng_pending_dps_load(
-            ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+            ckpt_path, puzzle.puzzle_id, ckpt_epoch,
             staged_dps->items, KNG_MAX_PENDING_DPS, &restored_pending);
         if (pstat == KNG_PENDING_DPS_OK && restored_pending > 0u) {
             staged_dps->count = restored_pending;
@@ -1591,15 +1611,15 @@ int main(int argc, char **argv) {
                    restored_pending, ckpt_path);
             fflush(stdout);
         } else if (pstat == KNG_PENDING_DPS_EPOCH_MISMATCH) {
-            printf("[ckpt] Ignoring %s.pending-dps from prior puzzle/epoch; clearing stale journal.\n",
+            printf("[ckpt] Ignoring %s.pending-dps from prior puzzle/epoch/cohort; clearing stale journal.\n",
                    ckpt_path);
-            (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch, NULL, 0u);
+            (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch, NULL, 0u);
         } else if (pstat == KNG_PENDING_DPS_CORRUPT) {
             if (opts.reset_checkpoint) {
                 fprintf(stderr,
                         "[ckpt] WARNING: %s.pending-dps is corrupted; discarding due to --reset-checkpoint.\n",
                         ckpt_path);
-                (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch, NULL, 0u);
+                (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch, NULL, 0u);
             } else {
                 fprintf(stderr,
                         "[ckpt] ERROR: Pending Full-DP journal %s.pending-dps is unreadable or corrupted.\n"
@@ -1724,7 +1744,7 @@ int main(int argc, char **argv) {
         if (st.dp_count > 0u) {
             queue_push(staged_dps, slice_dps, st.dp_count, "Full DP");
             if (!opts.offline_bench && !opts.dry_run) {
-                if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                           staged_dps->items, staged_dps->count)) {
                     fprintf(stderr,
                             "[ckpt] WARNING: Failed to persist %zu pending Full DP(s) to %s.pending-dps!\n",
@@ -1794,7 +1814,7 @@ int main(int argc, char **argv) {
             if (pool.last_confirmed_dp_mask != 0ULL) {
                 queue_drop_masked(staged_dps, send_dp, pool.last_confirmed_dp_mask);
                 if (!opts.offline_bench) {
-                    if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                    if (!kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                               staged_dps->items, staged_dps->count)) {
                         fprintf(stderr,
                                 "[ckpt] WARNING: Failed to update %s.pending-dps (%zu unconfirmed remaining)!\n",
@@ -1895,7 +1915,7 @@ int main(int argc, char **argv) {
             if (pool.last_confirmed_dp_mask != 0ULL) {
                 queue_drop_masked(staged_dps, send_dp, pool.last_confirmed_dp_mask);
                 if (!opts.offline_bench) {
-                    (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+                    (void)kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                                staged_dps->items, staged_dps->count);
                 }
             }
@@ -1912,7 +1932,7 @@ int main(int argc, char **argv) {
         } while (staged_dps->count > 0 || staged_micro->count > 0);
     }
     if (!opts.offline_bench && !opts.dry_run && staged_dps->count > 0u) {
-        if (kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, puzzle.epoch,
+        if (kng_pending_dps_save(ckpt_path, puzzle.puzzle_id, ckpt_epoch,
                                  staged_dps->items, staged_dps->count)) {
             fprintf(stderr,
                     "[exit] WARNING: %zu staged Full DP(s) unconfirmed by pool; durably saved to %s.pending-dps for next startup.\n",

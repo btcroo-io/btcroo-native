@@ -9,6 +9,7 @@
 #endif
 
 #include "protocol.h"
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -637,6 +638,57 @@ static FILE *open_and_validate_ckpt(
     if (out_pts_cnt)  *out_pts_cnt  = pts_cnt_u64;
     if (out_meta_cnt) *out_meta_cnt = meta_cnt_u64;
     return fp;
+}
+
+bool kng_checkpoint_format_epoch(
+    char *out,
+    size_t out_cap,
+    const char *base_epoch,
+    bool has_blinded_targets,
+    uint32_t cohort_id,
+    const char blinded_hex[3][68]
+) {
+    if (!out || out_cap == 0u || !base_epoch || !base_epoch[0]) return false;
+    if (!has_blinded_targets) {
+        int n = snprintf(out, out_cap, "%s", base_epoch);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+    if (!blinded_hex) return false;
+
+    char norm_hex[3][67];
+    for (int i = 0; i < 3; ++i) {
+        if (strlen(blinded_hex[i]) != 66u) return false;
+        for (size_t j = 0; j < 66u; ++j) {
+            norm_hex[i][j] = (char)tolower((unsigned char)blinded_hex[i][j]);
+        }
+        norm_hex[i][66] = '\0';
+    }
+
+    char preimage[256];
+    int plen = snprintf(preimage, sizeof(preimage), "btcroo-blinded-v1:%u:%s:%s:%s",
+                        cohort_id, norm_hex[0], norm_hex[1], norm_hex[2]);
+    if (plen <= 0 || (size_t)plen >= sizeof(preimage)) return false;
+
+    uint8_t digest[32];
+    kng_sha256(digest, (const uint8_t *)preimage, (size_t)plen);
+    static const char HEX[] = "0123456789abcdef";
+    char tag[17];
+    for (int i = 0; i < 8; ++i) {
+        tag[i * 2]     = HEX[digest[i] >> 4];
+        tag[i * 2 + 1] = HEX[digest[i] & 0xFu];
+    }
+    tag[16] = '\0';
+
+    char suffix[36];
+    int slen = snprintf(suffix, sizeof(suffix), "#b%u-%s", cohort_id, tag);
+    if (slen <= 0 || (size_t)slen >= sizeof(suffix)) return false;
+    if ((size_t)slen + 1u >= out_cap) return false;
+
+    size_t max_base = out_cap - 1u - (size_t)slen;
+    size_t blen = strlen(base_epoch);
+    if (blen > max_base) blen = max_base;
+    int n = snprintf(out, out_cap, "%.*s%s", (int)blen, base_epoch, suffix);
+    return (n > 0 && (size_t)n < out_cap);
 }
 
 bool kng_checkpoint_peek(

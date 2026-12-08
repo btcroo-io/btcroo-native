@@ -797,15 +797,19 @@ static void compute_jump_params(
     *out_wild_half_span = 0.5 + KNG_GIBBS_OVERHANG_ALPHA * sigma_trail;
 }
 
-bool kng_build_tables_with_policy(
+bool kng_build_tables_with_blinded(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const uint8_t *k13_bytes,
     size_t k13_len,
-    const char *species_policy
+    const char *species_policy,
+    const char blinded_hex[3][68]
 ) {
     memset(out, 0, sizeof(*out));
-    if (!kng_build_species_points(out->species_pts, puzzle->pubkey_hex, puzzle->bit_width)) {
+    bool sp_ok = (blinded_hex != NULL)
+        ? kng_build_species_points_from_blinded(out->species_pts, blinded_hex)
+        : kng_build_species_points(out->species_pts, puzzle->pubkey_hex, puzzle->bit_width);
+    if (!sp_ok) {
         return false;
     }
     kng_affine_t *gwin = build_gwin_table();
@@ -882,20 +886,31 @@ bool kng_build_tables_with_policy(
     return true;
 }
 
+bool kng_build_tables_with_policy(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const uint8_t *k13_bytes,
+    size_t k13_len,
+    const char *species_policy
+) {
+    return kng_build_tables_with_blinded(out, puzzle, k13_bytes, k13_len, species_policy, NULL);
+}
+
 bool kng_build_tables(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const uint8_t *k13_bytes,
     size_t k13_len
 ) {
-    return kng_build_tables_with_policy(out, puzzle, k13_bytes, k13_len, "balanced");
+    return kng_build_tables_with_blinded(out, puzzle, k13_bytes, k13_len, "balanced", NULL);
 }
 
-bool kng_build_tables_from_file_with_policy(
+bool kng_build_tables_from_file_with_blinded(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
     const char *k13_path,
-    const char *species_policy
+    const char *species_policy,
+    const char blinded_hex[3][68]
 ) {
     uint8_t *buf = NULL;
     size_t len = 0;
@@ -974,9 +989,18 @@ bool kng_build_tables_from_file_with_policy(
             use_len   = emb_len;
         }
     }
-    bool ok = kng_build_tables_with_policy(out, puzzle, use_bytes, use_len, species_policy);
+    bool ok = kng_build_tables_with_blinded(out, puzzle, use_bytes, use_len, species_policy, blinded_hex);
     free(buf);
     return ok;
+}
+
+bool kng_build_tables_from_file_with_policy(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const char *k13_path,
+    const char *species_policy
+) {
+    return kng_build_tables_from_file_with_blinded(out, puzzle, k13_path, species_policy, NULL);
 }
 
 bool kng_build_tables_from_file(
@@ -984,7 +1008,7 @@ bool kng_build_tables_from_file(
     const kng_puzzle_config_t *puzzle,
     const char *k13_path
 ) {
-    return kng_build_tables_from_file_with_policy(out, puzzle, k13_path, "balanced");
+    return kng_build_tables_from_file_with_blinded(out, puzzle, k13_path, "balanced", NULL);
 }
 
 void kng_free_tables(kng_tables_t *tables) {
