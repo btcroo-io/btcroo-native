@@ -933,11 +933,6 @@ static bool json_obj_extract_bool(
     return false;
 }
 
-static bool json_extract_string(const char *json, const char *key, char *out, size_t out_cap) {
-    if (!json || !key || !out || out_cap == 0u) return false;
-    return json_obj_extract_string(json, json + strlen(json), key, out, out_cap);
-}
-
 static bool json_extract_u64(const char *json, const char *key, uint64_t *out) {
     if (!json || !key || !out) return false;
     return json_obj_extract_u64(json, json + strlen(json), key, out);
@@ -1489,6 +1484,99 @@ bool kng_pool_init(
     return kng_pool_init_with_opts(client, pool_url, owner, engine_name, receipts_path, dry_run, false);
 }
 
+static bool parse_blinded_species_array(
+    const char *arr_start,
+    const char *arr_end,
+    char out_hex[3][68]
+) {
+    if (!arr_start || !arr_end || arr_start >= arr_end || !out_hex) return false;
+    const char *p = json_skip_ws(arr_start, arr_end);
+    if (p >= arr_end || *p != '[') return false;
+    p = json_skip_ws(p + 1, arr_end);
+
+    for (int i = 0; i < 3; ++i) {
+        char raw[72];
+        if (!json_parse_string(&p, arr_end, raw, sizeof(raw))) return false;
+        if (strlen(raw) != 66u) return false;
+        if (raw[0] != '0' || (raw[1] != '2' && raw[1] != '3')) return false;
+        for (size_t j = 0; j < 66u; ++j) {
+            unsigned char c = (unsigned char)raw[j];
+            if (!isxdigit(c)) return false;
+            out_hex[i][j] = (char)tolower(c);
+        }
+        out_hex[i][66] = '\0';
+
+        p = json_skip_ws(p, arr_end);
+        if (i < 2) {
+            if (p >= arr_end || *p != ',') return false;
+            p = json_skip_ws(p + 1, arr_end);
+        }
+    }
+    if (p >= arr_end || *p != ']') return false;
+    p = json_skip_ws(p + 1, arr_end);
+    if (p != arr_end) return false;
+
+    kng_affine_t sp_chk[4];
+    return kng_build_species_points_from_blinded(sp_chk, (const char (*)[68])out_hex);
+}
+
+bool kng_pool_parse_lease_response_json(const char *json, kng_pool_lease_info_t *out) {
+    if (!json || !json[0] || !out) return false;
+    kng_pool_lease_info_t info;
+    memset(&info, 0, sizeof(info));
+
+    const char *root_start = json;
+    const char *root_end   = json + strlen(json);
+
+    if (!json_obj_extract_string(root_start, root_end, "leaseId",
+                                 info.lease_id, sizeof(info.lease_id)) ||
+        !json_obj_extract_string(root_start, root_end, "leaseToken",
+                                 info.lease_token, sizeof(info.lease_token)) ||
+        !is_valid_token_str(info.lease_id, sizeof(info.lease_id)) ||
+        !is_valid_token_str(info.lease_token, sizeof(info.lease_token))) {
+        return false;
+    }
+
+    const char *vs = NULL, *ve = NULL;
+    if (json_obj_find_field(root_start, root_end, "speciesPolicy", &vs, &ve)) {
+        if (!json_obj_extract_string(root_start, root_end, "speciesPolicy",
+                                     info.species_policy, sizeof(info.species_policy)) ||
+            !is_valid_token_str(info.species_policy, sizeof(info.species_policy))) {
+            return false;
+        }
+    } else {
+        snprintf(info.species_policy, sizeof(info.species_policy), "balanced");
+    }
+
+    const char *bs = NULL, *be = NULL;
+    if (json_obj_find_field(root_start, root_end, "blindedSpeciesHex", &bs, &be) &&
+        !(bs < be && (size_t)(be - bs) == 4u && strncmp(bs, "null", 4u) == 0)) {
+        if (!parse_blinded_species_array(bs, be, info.blinded_species_hex)) {
+            return false;
+        }
+        info.has_blinded_targets = true;
+
+        const char *cs = NULL, *ce = NULL;
+        if (json_obj_find_field(root_start, root_end, "cohortId", &cs, &ce) &&
+            !(cs < ce && (size_t)(ce - cs) == 4u && strncmp(cs, "null", 4u) == 0)) {
+            uint64_t cid64 = 0ULL;
+            if (!json_obj_extract_u64(root_start, root_end, "cohortId", &cid64) ||
+                cid64 > (uint64_t)UINT32_MAX) {
+                return false;
+            }
+            info.cohort_id = (uint32_t)cid64;
+        } else {
+            info.cohort_id = 0u;
+        }
+    } else {
+        info.has_blinded_targets = false;
+        info.cohort_id = 0u;
+    }
+
+    *out = info;
+    return true;
+}
+
 bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t *puzzle) {
     if (!client || !puzzle) return false;
     client->epoch_conflict = false;
@@ -1496,6 +1584,9 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
         snprintf(client->lease_id, sizeof(client->lease_id), "dry-run-local-lease");
         snprintf(client->lease_token, sizeof(client->lease_token), "dry-run-token");
         snprintf(client->species_policy, sizeof(client->species_policy), "balanced");
+        client->has_blinded_targets = false;
+        client->cohort_id = 0u;
+        memset(client->blinded_species_hex, 0, sizeof(client->blinded_species_hex));
         return true;
     }
 
@@ -1512,7 +1603,7 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
         !buf_append_json_escaped(&req, puzzle->epoch) ||
         !buf_append_str(&req, ",\"clientVersion\":") ||
         !buf_append_json_escaped(&req, KNG_NATIVE_CLIENT_VERSION) ||
-        !buf_append_str(&req, ",\"maxTrails\":0}")) {
+        !buf_append_str(&req, ",\"supportsBlindedTargets\":true,\"maxTrails\":0}")) {
         free(req.data);
         return false;
     }
@@ -1540,38 +1631,26 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
         return false;
     }
 
-    char cand_id[sizeof(client->lease_id)];
-    char cand_tok[sizeof(client->lease_token)];
-    char cand_pol[sizeof(client->species_policy)];
-    memset(cand_id, 0, sizeof(cand_id));
-    memset(cand_tok, 0, sizeof(cand_tok));
-    memset(cand_pol, 0, sizeof(cand_pol));
-
+    kng_pool_lease_info_t lease_info;
+    memset(&lease_info, 0, sizeof(lease_info));
     bool ok = (status >= 200 && status < 300)
-           && json_extract_string(resp.data, "leaseId", cand_id, sizeof(cand_id))
-           && json_extract_string(resp.data, "leaseToken", cand_tok, sizeof(cand_tok))
-           && is_valid_token_str(cand_id, sizeof(cand_id))
-           && is_valid_token_str(cand_tok, sizeof(cand_tok));
+           && kng_pool_parse_lease_response_json(resp.data, &lease_info);
 
     if (ok) {
-        const char *vs = NULL, *ve = NULL;
-        if (resp.data && json_obj_find_field(resp.data, resp.data + strlen(resp.data),
-                                             "speciesPolicy", &vs, &ve)) {
-            if (!json_extract_string(resp.data, "speciesPolicy", cand_pol, sizeof(cand_pol)) ||
-                !is_valid_token_str(cand_pol, sizeof(cand_pol))) {
-                ok = false;
-            }
+        snprintf(client->lease_id, sizeof(client->lease_id), "%s", lease_info.lease_id);
+        snprintf(client->lease_token, sizeof(client->lease_token), "%s", lease_info.lease_token);
+        snprintf(client->species_policy, sizeof(client->species_policy), "%s", lease_info.species_policy);
+        client->has_blinded_targets = lease_info.has_blinded_targets;
+        client->cohort_id           = lease_info.cohort_id;
+        memcpy(client->blinded_species_hex, lease_info.blinded_species_hex,
+               sizeof(client->blinded_species_hex));
+        if (client->has_blinded_targets) {
+            printf("[pool] Lease acquired: id=%.12s... policy=%s cohort=%u blinded=yes\n",
+                   client->lease_id, client->species_policy, client->cohort_id);
         } else {
-            snprintf(cand_pol, sizeof(cand_pol), "balanced");
+            printf("[pool] Lease acquired: id=%.12s... policy=%s\n",
+                   client->lease_id, client->species_policy);
         }
-    }
-
-    if (ok) {
-        snprintf(client->lease_id, sizeof(client->lease_id), "%s", cand_id);
-        snprintf(client->lease_token, sizeof(client->lease_token), "%s", cand_tok);
-        snprintf(client->species_policy, sizeof(client->species_policy), "%s", cand_pol);
-        printf("[pool] Lease acquired: id=%.12s... policy=%s\n",
-               client->lease_id, client->species_policy);
         fflush(stdout);
     } else {
         char err_preview[208];
@@ -1774,7 +1853,19 @@ bool kng_pool_submit_checkpoint(
         if (net_ok && status == 401 && attempt == 0) {
             fprintf(stderr, "[pool] Lease token expired/invalid (HTTP 401) — re-acquiring lease...\n");
             free(resp.data);
+            bool prev_blinded = client->has_blinded_targets;
+            uint32_t prev_cohort = client->cohort_id;
+            char prev_hex[3][68];
+            memcpy(prev_hex, client->blinded_species_hex, sizeof(prev_hex));
             if (kng_pool_acquire_lease(client, puzzle)) {
+                bool cohort_same = (prev_blinded == client->has_blinded_targets)
+                    && (!prev_blinded || (prev_cohort == client->cohort_id &&
+                        memcmp(prev_hex, client->blinded_species_hex, sizeof(prev_hex)) == 0));
+                if (!cohort_same) {
+                    client->epoch_conflict = true;
+                    fprintf(stderr, "[pool] Blinded target cohort changed on lease renewal — halting cleanly.\n");
+                    return false;
+                }
                 continue;
             }
             return false;

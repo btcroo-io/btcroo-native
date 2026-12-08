@@ -291,6 +291,7 @@ void kng_scalar_mul_u256(kng_affine_t *out, const kng_fe256_t *k, const kng_affi
 void kng_scalar_mul_s192(kng_affine_t *out, const kng_s192_t *s, const kng_affine_t *base);
 bool kng_decompress_pubkey(kng_affine_t *out, const char *compressed_hex);
 bool kng_build_species_points(kng_affine_t out_sp[4], const char *pubkey_hex, uint32_t bit_width);
+bool kng_build_species_points_from_blinded(kng_affine_t out_sp[4], const char blinded_hex[3][68]);
 bool kng_verify_dp_invariant(
     const kng_affine_t species_pts[4],
     const kng_fe256_t *x,
@@ -299,6 +300,21 @@ bool kng_verify_dp_invariant(
 );
 
 /* Jump Table & Schedule Builder API (src/jump_table.c) */
+bool kng_build_tables_with_blinded(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const uint8_t *k13_bytes,
+    size_t k13_len,
+    const char *species_policy,
+    const char blinded_hex[3][68]
+);
+bool kng_build_tables_from_file_with_blinded(
+    kng_tables_t *out,
+    const kng_puzzle_config_t *puzzle,
+    const char *k13_path,
+    const char *species_policy,
+    const char blinded_hex[3][68]
+);
 bool kng_build_tables_with_policy(
     kng_tables_t *out,
     const kng_puzzle_config_t *puzzle,
@@ -367,6 +383,14 @@ typedef struct {
 } kng_file_lock_t;
 
 uint32_t kng_crc32c(uint32_t init_crc, const uint8_t *data, size_t len);
+bool kng_checkpoint_format_epoch(
+    char *out,
+    size_t out_cap,
+    const char *base_epoch,
+    bool has_blinded_targets,
+    uint32_t cohort_id,
+    const char blinded_hex[3][68]
+);
 bool kng_checkpoint_peek(
     const char *path,
     const char *expected_puzzle_id,
@@ -435,12 +459,24 @@ typedef struct {
 } kng_client_version_info_t;
 
 typedef struct {
+    char     lease_id[128];
+    char     lease_token[256];
+    char     species_policy[32];
+    bool     has_blinded_targets;
+    uint32_t cohort_id;
+    char     blinded_species_hex[3][68];
+} kng_pool_lease_info_t;
+
+typedef struct {
     char     pool_url[256];
     char     owner[128];
     char     engine_name[32];
     char     lease_id[128];
     char     lease_token[256];
     char     species_policy[32];
+    bool     has_blinded_targets;
+    uint32_t cohort_id;
+    char     blinded_species_hex[3][68];
     char     receipts_path[512];
     bool     dry_run;
     bool     allow_insecure_http;
@@ -456,6 +492,7 @@ typedef struct {
 void kng_sanitize_log_ascii(char *dst, size_t dst_cap, const char *src, size_t max_src_len);
 uint64_t kng_pool_retry_backoff_ms(uint32_t consecutive_failures, uint64_t jitter_seed);
 bool kng_pool_parse_client_version_json(const char *json, kng_client_version_info_t *out);
+bool kng_pool_parse_lease_response_json(const char *json, kng_pool_lease_info_t *out);
 
 int kng_semver_compare(const char *a, const char *b);
 bool kng_pool_init(

@@ -1391,9 +1391,15 @@ __device__ __forceinline__ Fe256 fe_mul_eo_sm75(const Fe256 &a, const Fe256 &b) 
 }
 #endif
 
+#include "cuda_blackwell_karatsuba.cuh"
+
 __device__ __forceinline__ Fe256 fe_mul_walk(const Fe256 &a, const Fe256 &b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     return fe_mul_sm61_ni(a, b);
+#elif KNG_USE_BLACKWELL_KARATSUBA_ARCH && (KNG_BLACKWELL_KARATSUBA_LEVEL == 2)
+    return fe_mul_karatsuba2_sm100(a, b);
+#elif KNG_USE_BLACKWELL_KARATSUBA_ARCH && (KNG_BLACKWELL_KARATSUBA_LEVEL == 1)
+    return fe_mul_karatsuba1_sm100(a, b);
 #elif defined(__CUDA_ARCH__)
     return fe_mul_eo_sm75(a, b);
 #else
@@ -1404,6 +1410,10 @@ __device__ __forceinline__ Fe256 fe_mul_walk(const Fe256 &a, const Fe256 &b) {
 __device__ __forceinline__ Fe256 fe_mul_walk_inl(const Fe256 &a, const Fe256 &b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     return fe_mul_sm61_core(a, b);
+#elif KNG_USE_BLACKWELL_KARATSUBA_ARCH && (KNG_BLACKWELL_KARATSUBA_LEVEL == 2)
+    return fe_mul_karatsuba2_sm100(a, b);
+#elif KNG_USE_BLACKWELL_KARATSUBA_ARCH && (KNG_BLACKWELL_KARATSUBA_LEVEL == 1)
+    return fe_mul_karatsuba1_sm100(a, b);
 #elif defined(__CUDA_ARCH__)
     return fe_mul_eo_sm75(a, b);
 #else
@@ -1723,6 +1733,8 @@ __device__ __forceinline__ Fe256 fe_sqr_eo_sm75(const Fe256 &a) {
 __device__ __forceinline__ Fe256 fe_sqr_walk(const Fe256 &a) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
     return fe_sqr_sm61_ni(a);
+#elif KNG_USE_BLACKWELL_KARATSUBA_ARCH && KNG_BLACKWELL_KARATSUBA_SQR
+    return fe_sqr_karatsuba1_sm100(a);
 #elif defined(__CUDA_ARCH__)
     return fe_sqr_eo_sm75(a);
 #else
@@ -5106,11 +5118,19 @@ void k_walk_batch_sm61(
     }
 }
 
+#ifndef KNG_CUDA_EXPERIMENTAL_KERNELS
+#define KNG_CUDA_EXPERIMENTAL_KERNELS 0
+#endif
+
+#include "cuda_onchip_walk.cuh"
+#include "cuda_async_split.cuh"
+
 /* ==================== Host CUDA Backend Context & VTable ==================== */
 
 struct CudaBackendCtx {
     int                   device_index;
     KngLayoutMode         layout_mode;
+    uint32_t              sm_count;
     uint32_t              block_threads;
     uint32_t              min_blocks_per_sm;
     uint32_t              b_th;
@@ -5125,6 +5145,9 @@ struct CudaBackendCtx {
     uint32_t              pref_parity;
     uint32_t              jlog_phase;
     uint32_t              persist_l2_bytes;
+    uint32_t              onchip_pin;
+    uint32_t              smem_pref_slots;
+    uint32_t              async_consumer_sms;
     kng_puzzle_config_t   puzzle;
     kng_sched_meta_t      sched_meta;
 
@@ -5139,6 +5162,8 @@ struct CudaBackendCtx {
     uint4                *d_w_rare;
     kng_output_ring_t    *d_dp_out;
     kng_output_ring_t    *h_dp_out; /* Pinned host-mapped ring buffer */
+    KngAsyncInvSlot      *d_async_inv_slots;
+    uint32_t             *d_async_abort;
 
     cudaStream_t          stream;
     cudaEvent_t           ev_start;
@@ -5704,8 +5729,10 @@ static void cuda_destroy(void *raw_ctx) {
     if (ctx->d_w_jlog64) cudaFree(ctx->d_w_jlog64);
     if (ctx->d_w_shi32)  cudaFree(ctx->d_w_shi32);
     if (ctx->d_w_rare)   cudaFree(ctx->d_w_rare);
-    if (ctx->d_dp_out)   cudaFree(ctx->d_dp_out);
-    if (ctx->h_dp_out)   cudaFreeHost(ctx->h_dp_out);
+    if (ctx->d_dp_out)          cudaFree(ctx->d_dp_out);
+    if (ctx->h_dp_out)          cudaFreeHost(ctx->h_dp_out);
+    if (ctx->d_async_inv_slots) cudaFree(ctx->d_async_inv_slots);
+    if (ctx->d_async_abort)     cudaFree(ctx->d_async_abort);
     free(ctx);
 }
 
@@ -5717,6 +5744,42 @@ static const void *cuda_m1_kernel_ptr(uint32_t block_threads, uint32_t min_block
     if (block_threads == 128u) return (const void *)k_walk_batch_sm61<128u, 1u>;
     if (block_threads == 256u) return (const void *)k_walk_batch_sm61<256u, 1u>;
     return (const void *)k_walk_batch_sm61<512u, 1u>;
+}
+
+static const void *cuda_m1_onchip_kernel_ptr(
+    uint32_t block_threads,
+    uint32_t onchip_pin,
+    uint32_t smem_pref_slots
+) {
+    if (block_threads == 512u) {
+        if (onchip_pin == 0u && smem_pref_slots == 3u) {
+            return (const void *)k_walk_m1_onchip<512u, 1u, 0u, 3u>;
+        }
+        return NULL;
+    }
+    if (block_threads == 256u) {
+        if (onchip_pin == 4u && smem_pref_slots == 6u) {
+            return (const void *)k_walk_m1_onchip<256u, 1u, 4u, 6u>;
+        }
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+        if (onchip_pin == 0u) {
+            if (smem_pref_slots == 3u) return (const void *)k_walk_m1_onchip<256u, 1u, 0u, 3u>;
+            if (smem_pref_slots == 6u) return (const void *)k_walk_m1_onchip<256u, 1u, 0u, 6u>;
+        } else if (onchip_pin == 2u) {
+            if (smem_pref_slots == 0u) return (const void *)k_walk_m1_onchip<256u, 1u, 2u, 0u>;
+            if (smem_pref_slots == 3u) return (const void *)k_walk_m1_onchip<256u, 1u, 2u, 3u>;
+            if (smem_pref_slots == 6u) return (const void *)k_walk_m1_onchip<256u, 1u, 2u, 6u>;
+        } else if (onchip_pin == 3u) {
+            if (smem_pref_slots == 0u) return (const void *)k_walk_m1_onchip<256u, 1u, 3u, 0u>;
+            if (smem_pref_slots == 3u) return (const void *)k_walk_m1_onchip<256u, 1u, 3u, 3u>;
+            if (smem_pref_slots == 6u) return (const void *)k_walk_m1_onchip<256u, 1u, 3u, 6u>;
+        } else if (onchip_pin == 4u) {
+            if (smem_pref_slots == 0u) return (const void *)k_walk_m1_onchip<256u, 1u, 4u, 0u>;
+            if (smem_pref_slots == 3u) return (const void *)k_walk_m1_onchip<256u, 1u, 4u, 3u>;
+        }
+#endif
+    }
+    return NULL;
 }
 
 static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_blocks) {
@@ -5811,6 +5874,7 @@ static void *cuda_create(
     uint64_t free_vram = sel->vram_bytes, total_vram = sel->vram_bytes;
     uint32_t grid_blocks = 0u, b_th = 0u, nw = 0u;
     uint32_t auto_gb = 0u, auto_b_th = 0u, auto_nw = 0u;
+    uint32_t onchip_pin = 0u, smem_pref_slots = 0u, async_consumer_sms = 0u;
     size_t pts_alloc_words = 0u;
     bool is_m1 = (layout_mode == KNG_LAYOUT_M1_LINEAR);
     uint64_t seed = opts->rng_seed ? opts->rng_seed : 0x243f6a8885a308d3ULL;
@@ -5820,6 +5884,7 @@ static void *cuda_create(
 
     ctx->device_index    = sel->device_index;
     ctx->layout_mode     = layout_mode;
+    ctx->sm_count        = sel->sm_count;
     ctx->block_threads   = block_threads;
     ctx->batch_base      = 0ULL;
     ctx->enable_micro_dp = opts->enable_micro_dp;
@@ -5829,6 +5894,111 @@ static void *cuda_create(
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
     ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR) &&
                              cuda_m1_kernel_uses_sm90_tiled_pts(block_threads, est_min_blocks);
+
+    {
+        const bool cc_ge_75 = (sel->compute_major > 7u) ||
+                              (sel->compute_major == 7u && sel->compute_minor >= 5u);
+        const bool cc_ge_80 = (sel->compute_major >= 8u);
+        const bool default_ada_smem3 =
+            is_m1 && !ctx->m1_warp_tiled_pts &&
+            (sel->compute_major == 8u && sel->compute_minor == 9u) &&
+            (l2_bytes >= 64ULL * 1024ULL * 1024ULL) &&
+            (block_threads == 512u) && (est_min_blocks == 1u);
+        bool smem_pref_explicit = false;
+        (void)smem_pref_explicit;
+        if (default_ada_smem3) {
+            smem_pref_slots = 3u;
+        }
+        uint32_t v = 0u;
+        if (cuda_parse_env_u32("KNG_CUDA_SMEM_PREF", 0u, 6u, &v)) {
+            smem_pref_explicit = true;
+            if (v == 0u) {
+                smem_pref_slots = 0u;
+                arch.env_overridden = true;
+            } else if (v == 3u || v == 6u) {
+                const bool valid_bt =
+                    (block_threads == 256u && (v == 3u || v == 6u)) ||
+                    (block_threads == 512u && v == 3u);
+                if (is_m1 && !ctx->m1_warp_tiled_pts && cc_ge_80 &&
+                    est_min_blocks == 1u && valid_bt) {
+                    smem_pref_slots = v;
+                    arch.env_overridden = true;
+                } else {
+                    smem_pref_slots = 0u;
+                    fprintf(stderr,
+                            "[cuda] Clamping KNG_CUDA_SMEM_PREF=%u to 0 (requires m1, untiled, sm_80+, 1 block/SM, 256t->{3,6} or 512t->{3}).\n",
+                            v);
+                }
+            } else {
+                smem_pref_slots = 0u;
+                fprintf(stderr, "[cuda] Ignoring KNG_CUDA_SMEM_PREF=%u (supported: 0, 3, 6).\n", v);
+            }
+        }
+        if (cuda_parse_env_u32("KNG_CUDA_ONCHIP_PIN", 0u, 4u, &v)) {
+            if (v == 0u || v == 2u || v == 3u || v == 4u) {
+                if (v > 0u) {
+                    const bool valid_cc = cc_ge_80 || (cc_ge_75 && smem_pref_slots == 0u);
+                    if (is_m1 && !ctx->m1_warp_tiled_pts && valid_cc &&
+                        block_threads == 256u && est_min_blocks == 1u) {
+                        uint32_t eff_pin = v;
+                        if (sel->compute_major >= 10u) {
+                            if (eff_pin == 4u) {
+                                eff_pin = (smem_pref_slots >= 3u) ? 3u : 2u;
+                                fprintf(stderr,
+                                        "[cuda] Clamping KNG_CUDA_ONCHIP_PIN=4 to %u on sm_%u%u (smem_pref=%u) for 0 B spills.\n",
+                                        eff_pin, sel->compute_major, sel->compute_minor, smem_pref_slots);
+                            } else if (eff_pin == 3u && smem_pref_slots == 0u) {
+                                eff_pin = 2u;
+                                fprintf(stderr,
+                                        "[cuda] Clamping KNG_CUDA_ONCHIP_PIN=3 to 2 on sm_%u%u (smem_pref=0) for 0 B spills.\n",
+                                        sel->compute_major, sel->compute_minor);
+                            }
+                        }
+                        onchip_pin = eff_pin;
+                        arch.env_overridden = true;
+                    } else {
+                        fprintf(stderr,
+                                "[cuda] Clamping KNG_CUDA_ONCHIP_PIN=%u to 0 (requires m1, untiled, sm_75+ with smem_pref=0 or sm_80+, 256 threads, 1 block/SM).\n",
+                                v);
+                    }
+                }
+            } else {
+                fprintf(stderr, "[cuda] Ignoring KNG_CUDA_ONCHIP_PIN=%u (supported: 0, 2, 3, 4).\n", v);
+            }
+        }
+        if (sel->sm_count >= 2u &&
+            cuda_parse_env_u32("KNG_CUDA_ASYNC_SPLIT_SMS", 0u, sel->sm_count / 2u, &v)) {
+            if (v > 0u) {
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+                const bool valid_async_bt =
+                    (block_threads == 256u) ||
+                    (block_threads == 512u && cc_ge_80 && sel->compute_major < 12u);
+                const bool smem_ok_for_async =
+                    (smem_pref_slots == 0u) || !smem_pref_explicit;
+                if (is_m1 && !ctx->m1_warp_tiled_pts && cc_ge_75 &&
+                    arch.blocks_per_sm == 1u && valid_async_bt &&
+                    onchip_pin == 0u && smem_ok_for_async &&
+                    sel->sm_count > v) {
+                    if (!smem_pref_explicit && smem_pref_slots > 0u) {
+                        smem_pref_slots = 0u;
+                    }
+                    async_consumer_sms = v;
+                    arch.env_overridden = true;
+                } else {
+                    fprintf(stderr,
+                            "[cuda] Ignoring KNG_CUDA_ASYNC_SPLIT_SMS=%u (requires m1, untiled, sm_75+ [256t on sm_75/sm_120+, 256/512t on sm_80..100], 1 block/SM, onchip_pin=0, smem_pref=0).\n",
+                            v);
+                }
+#else
+                (void)smem_pref_explicit;
+                fprintf(stderr,
+                        "[cuda] Ignoring KNG_CUDA_ASYNC_SPLIT_SMS=%u (rebuild with -DKNG_CUDA_EXPERIMENTAL_KERNELS=1 to enable).\n",
+                        v);
+#endif
+            }
+        }
+    }
+
     if (sel->compute_major >= 8u && sel->compute_major != 10u &&
         sel->compute_major != 9u &&
         !(sel->compute_major == 8u && sel->compute_minor == 0u)) {
@@ -5849,16 +6019,18 @@ static void *cuda_create(
         total_vram = (uint64_t)total_vram_sz;
     }
 
-    {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t eff_sm_count = (async_consumer_sms > 0u)
+            ? (sel->sm_count - async_consumer_sms) : sel->sm_count;
         uint64_t auto_budget = cuda_vram_budget_auto(free_vram, total_vram);
         bool have_auto = cuda_choose_auto_shape(
-            layout_mode, ctx->m1_warp_tiled_pts, sel->sm_count, block_threads,
+            layout_mode, ctx->m1_warp_tiled_pts, eff_sm_count, block_threads,
             arch.default_b_th, arch.blocks_per_sm, auto_budget,
             &auto_gb, &auto_b_th, &auto_nw);
 
         if (opts->num_walkers > 0u) {
             if (!cuda_choose_override_shape(
-                    layout_mode, ctx->m1_warp_tiled_pts, sel->sm_count, block_threads, opts->num_walkers,
+                    layout_mode, ctx->m1_warp_tiled_pts, eff_sm_count, block_threads, opts->num_walkers,
                     free_vram, total_vram, &grid_blocks, &b_th, &nw)) {
                 goto fail;
             }
@@ -5874,8 +6046,48 @@ static void *cuda_create(
             grid_blocks = auto_gb;
             b_th        = auto_b_th;
             nw          = auto_nw;
-            uint32_t target_blocks = sel->sm_count * arch.blocks_per_sm;
-            if (b_th < arch.default_b_th || grid_blocks < target_blocks) {
+        }
+
+        if (async_consumer_sms > 0u) {
+            if ((b_th & 1u) != 0u) {
+                if (b_th > 4u) {
+                    b_th -= 1u;
+                    nw = grid_blocks * block_threads * b_th;
+                    if (opts->num_walkers == 0u) {
+                        auto_b_th = b_th;
+                        auto_nw   = nw;
+                    }
+                } else if (b_th == 3u) {
+                    const uint64_t cand_nw = (uint64_t)grid_blocks * block_threads * 4ULL;
+                    const uint64_t cand_budget = (opts->num_walkers > 0u)
+                        ? cuda_vram_budget_override(free_vram, total_vram)
+                        : auto_budget;
+                    if (cand_nw <= (uint64_t)KNG_MAX_GPU_WALKERS &&
+                        cuda_estimate_vram_bytes(layout_mode, ctx->m1_warp_tiled_pts,
+                                                 (uint32_t)cand_nw, grid_blocks, block_threads) <= cand_budget) {
+                        b_th = 4u;
+                        nw   = (uint32_t)cand_nw;
+                        if (opts->num_walkers == 0u) {
+                            auto_b_th = b_th;
+                            auto_nw   = nw;
+                        }
+                    }
+                }
+            }
+            if (grid_blocks != eff_sm_count || b_th < 4u || (b_th & 1u) != 0u) {
+                fprintf(stderr,
+                        "[cuda] Disabling KNG_CUDA_ASYNC_SPLIT_SMS=%u: requires single-wave blocks==%u and even b_th>=4 (got blocks=%u b_th=%u).\n",
+                        async_consumer_sms, eff_sm_count, grid_blocks, b_th);
+                async_consumer_sms = 0u;
+                continue;
+            }
+        }
+
+        if (opts->num_walkers == 0u) {
+            uint32_t target_blocks = eff_sm_count * arch.blocks_per_sm;
+            uint32_t eff_default_b = (async_consumer_sms > 0u && (arch.default_b_th & 1u) != 0u && arch.default_b_th > 4u)
+                ? (arch.default_b_th - 1u) : arch.default_b_th;
+            if (b_th < eff_default_b || grid_blocks < target_blocks) {
                 fprintf(stderr,
                         "[cuda] VRAM-safe launch shape: blocks=%u/%u threads=%u b_th=%u walkers=%u "
                         "(free=%.1f MiB / total=%.1f MiB)\n",
@@ -5884,10 +6096,31 @@ static void *cuda_create(
                         (double)total_vram / (1024.0 * 1024.0));
             }
         }
+        break;
     }
 
     ctx->min_blocks_per_sm =
         (sel->compute_major >= 8u && block_threads <= 256u && grid_blocks >= sel->sm_count * 2u) ? 2u : 1u;
+
+    if ((onchip_pin > 0u || smem_pref_slots > 0u) && ctx->min_blocks_per_sm != 1u) {
+        fprintf(stderr,
+                "[cuda] Clamping onchip_pin=%u smem_pref=%u to 0 (requires min_blocks_per_sm=1, got %u).\n",
+                onchip_pin, smem_pref_slots, ctx->min_blocks_per_sm);
+        onchip_pin = 0u;
+        smem_pref_slots = 0u;
+    }
+    if ((onchip_pin > 0u || smem_pref_slots > 0u) &&
+        cuda_m1_onchip_kernel_ptr(block_threads, onchip_pin, smem_pref_slots) == NULL) {
+        fprintf(stderr,
+                "[cuda] Clamping unsupported onchip combo (threads=%u onchip_pin=%u smem_pref=%u) to 0.\n",
+                block_threads, onchip_pin, smem_pref_slots);
+        onchip_pin = 0u;
+        smem_pref_slots = 0u;
+    }
+
+    ctx->onchip_pin         = onchip_pin;
+    ctx->smem_pref_slots    = smem_pref_slots;
+    ctx->async_consumer_sms = async_consumer_sms;
 
     /* Request max SMEM carveout on Ampere+ when targeting >=2 concurrent blocks/SM (~45.7 KiB/block). */
     if (ctx->min_blocks_per_sm >= 2u) {
@@ -5899,16 +6132,52 @@ static void *cuda_create(
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxShared);
     }
+    if (ctx->async_consumer_sms > 0u) {
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+        cudaError_t prep_err = (block_threads == 256u)
+            ? cuda_async_split_prepare_kernel<256u, 1u>()
+            : cuda_async_split_prepare_kernel<512u, 1u>();
+        CUDA_CHECK_PTR(prep_err);
+#endif
+    } else if (ctx->onchip_pin > 0u || ctx->smem_pref_slots > 0u) {
+        const void *onchip_fn = cuda_m1_onchip_kernel_ptr(
+            block_threads, ctx->onchip_pin, ctx->smem_pref_slots);
+        const size_t dyn_bytes = cuda_onchip_dyn_smem_bytes(
+            block_threads, ctx->smem_pref_slots);
+        if (onchip_fn) {
+            (void)cudaFuncSetAttribute(
+                onchip_fn,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared);
+            if (dyn_bytes > 0u) {
+                CUDA_CHECK_PTR(cudaFuncSetAttribute(
+                    onchip_fn,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    (int)dyn_bytes));
+            }
+        }
+    }
 
-    fprintf(stderr,
-            "[cuda] Profile=%s%s (sm_%u%u, %u SMs, L2=%.1fMiB persist=%.1fMiB, layout=%s) | shape: blocks=%u threads=%u b_th=%u walkers=%u\n",
-            arch.profile_name,
-            arch.env_overridden ? "+env" : "",
-            sel->compute_major, sel->compute_minor, sel->sm_count,
-            (double)l2_bytes / (1024.0 * 1024.0),
-            (double)ctx->persist_l2_bytes / (1024.0 * 1024.0),
-            is_m1 ? "m1" : "m2",
-            grid_blocks, block_threads, b_th, nw);
+    {
+        char extra_banner[96];
+        if (ctx->async_consumer_sms > 0u) {
+            snprintf(extra_banner, sizeof(extra_banner), " | async_cons_sms=%u", ctx->async_consumer_sms);
+        } else if (ctx->onchip_pin > 0u || ctx->smem_pref_slots > 0u) {
+            snprintf(extra_banner, sizeof(extra_banner), " | onchip_pin=%u smem_pref=%u",
+                     ctx->onchip_pin, ctx->smem_pref_slots);
+        } else {
+            extra_banner[0] = '\0';
+        }
+        fprintf(stderr,
+                "[cuda] Profile=%s%s (sm_%u%u, %u SMs, L2=%.1fMiB persist=%.1fMiB, layout=%s) | shape: blocks=%u threads=%u b_th=%u walkers=%u%s\n",
+                arch.profile_name,
+                arch.env_overridden ? "+env" : "",
+                sel->compute_major, sel->compute_minor, sel->sm_count,
+                (double)l2_bytes / (1024.0 * 1024.0),
+                (double)ctx->persist_l2_bytes / (1024.0 * 1024.0),
+                is_m1 ? "m1" : "m2",
+                grid_blocks, block_threads, b_th, nw, extra_banner);
+    }
 
     ctx->b_th        = b_th;
     ctx->num_walkers = nw;
@@ -5943,6 +6212,14 @@ static void *cuda_create(
     CUDA_CHECK_PTR(cudaMalloc(&ctx->d_w_rare, (size_t)nw * 2u * sizeof(uint4)));
     CUDA_CHECK_PTR(cudaMalloc(&ctx->d_dp_out, sizeof(kng_output_ring_t)));
     CUDA_CHECK_PTR(cudaHostAlloc(&ctx->h_dp_out, sizeof(kng_output_ring_t), cudaHostAllocDefault));
+    if (ctx->async_consumer_sms > 0u) {
+        const size_t async_slot_bytes =
+            (size_t)ctx->grid_blocks * (size_t)(block_threads / 32u) * sizeof(KngAsyncInvSlot);
+        CUDA_CHECK_PTR(cudaMalloc(&ctx->d_async_inv_slots, async_slot_bytes));
+        CUDA_CHECK_PTR(cudaMemset(ctx->d_async_inv_slots, 0, async_slot_bytes));
+        CUDA_CHECK_PTR(cudaMalloc(&ctx->d_async_abort, sizeof(uint32_t)));
+        CUDA_CHECK_PTR(cudaMemset(ctx->d_async_abort, 0, sizeof(uint32_t)));
+    }
 
     CUDA_CHECK_PTR(cudaMemcpy(ctx->d_lut, tables->lut_words,
                               tables->lut_word_count * sizeof(uint32_t), cudaMemcpyHostToDevice));
@@ -6684,6 +6961,75 @@ static inline void launch_m1_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) 
             ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
 }
 
+template <uint32_t BT, uint32_t MB, uint32_t K_PIN, uint32_t SMEM>
+static inline void launch_m1_onchip(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+    const size_t dyn_bytes = cuda_onchip_dyn_smem_bytes(BT, SMEM);
+    k_walk_m1_onchip<BT, MB, K_PIN, SMEM>
+        <<<ctx->grid_blocks, BT, dyn_bytes, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+            ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out);
+}
+
+static inline void launch_m1_onchip_configured(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+    const uint32_t pin  = ctx->onchip_pin;
+    const uint32_t smem = ctx->smem_pref_slots;
+    if (ctx->block_threads == 512u) {
+        if (pin == 0u && smem == 3u) {
+            launch_m1_onchip<512u, 1u, 0u, 3u>(ctx, p);
+            return;
+        }
+        launch_m1_walk<512u, 1u>(ctx, p);
+        return;
+    }
+    if (ctx->block_threads == 256u) {
+        if (pin == 4u && smem == 6u) {
+            launch_m1_onchip<256u, 1u, 4u, 6u>(ctx, p);
+            return;
+        }
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+        if (pin == 0u) {
+            if (smem == 3u) { launch_m1_onchip<256u, 1u, 0u, 3u>(ctx, p); return; }
+            if (smem == 6u) { launch_m1_onchip<256u, 1u, 0u, 6u>(ctx, p); return; }
+        } else if (pin == 2u) {
+            if (smem == 0u) { launch_m1_onchip<256u, 1u, 2u, 0u>(ctx, p); return; }
+            if (smem == 3u) { launch_m1_onchip<256u, 1u, 2u, 3u>(ctx, p); return; }
+            if (smem == 6u) { launch_m1_onchip<256u, 1u, 2u, 6u>(ctx, p); return; }
+        } else if (pin == 3u) {
+            if (smem == 0u) { launch_m1_onchip<256u, 1u, 3u, 0u>(ctx, p); return; }
+            if (smem == 3u) { launch_m1_onchip<256u, 1u, 3u, 3u>(ctx, p); return; }
+            if (smem == 6u) { launch_m1_onchip<256u, 1u, 3u, 6u>(ctx, p); return; }
+        } else if (pin == 4u) {
+            if (smem == 0u) { launch_m1_onchip<256u, 1u, 4u, 0u>(ctx, p); return; }
+            if (smem == 3u) { launch_m1_onchip<256u, 1u, 4u, 3u>(ctx, p); return; }
+        }
+#endif
+        launch_m1_walk<256u, 1u>(ctx, p);
+        return;
+    }
+    launch_m1_walk<512u, 1u>(ctx, p);
+}
+
+static inline void launch_m1_async_split(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+    const uint32_t total_blocks = ctx->grid_blocks + ctx->async_consumer_sms;
+    if (ctx->block_threads == 256u) {
+        k_walk_m1_async_split<256u, 1u>
+            <<<total_blocks, 256u, kng_async_split_dyn_smem_bytes<256u>(), ctx->stream>>>(
+                p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out,
+                ctx->grid_blocks, ctx->d_async_inv_slots, ctx->d_async_abort);
+    } else {
+        k_walk_m1_async_split<512u, 1u>
+            <<<total_blocks, 512u, kng_async_split_dyn_smem_bytes<512u>(), ctx->stream>>>(
+                p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
+                ctx->d_w_hot128, ctx->d_w_shi32, ctx->d_w_rare, ctx->d_dp_out,
+                ctx->grid_blocks, ctx->d_async_inv_slots, ctx->d_async_abort);
+    }
+#else
+    launch_m1_walk<512u, 1u>(ctx, p);
+#endif
+}
+
 template <uint32_t BT, uint32_t MB>
 static inline void launch_m2_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) {
     k_walk_batch<BT, MB>
@@ -6705,16 +7051,38 @@ static bool cuda_walk_slice(
     CudaBackendCtx *ctx = (CudaBackendCtx *)raw_ctx;
     if (!ctx || steps_per_dispatch == 0u) return false;
 
+    const bool use_async_split =
+        (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) &&
+        (ctx->async_consumer_sms > 0u) &&
+        (steps_per_dispatch >= 2u) &&
+        (ctx->grid_blocks + ctx->async_consumer_sms <= ctx->sm_count) &&
+        (ctx->b_th >= 4u) && ((ctx->b_th & 1u) == 0u) &&
+        (ctx->d_async_inv_slots != NULL) && (ctx->d_async_abort != NULL);
+    const bool use_onchip =
+        (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) &&
+        !use_async_split &&
+        (ctx->onchip_pin > 0u || ctx->smem_pref_slots > 0u);
+
     CUDA_CHECK(cudaSetDevice(ctx->device_index));
     if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
         CUDA_CHECK(cudaMemsetAsync(ctx->d_dp_out, 0, 32u, ctx->stream));
+    }
+    if (use_async_split) {
+        const size_t async_slot_bytes =
+            (size_t)ctx->grid_blocks * (size_t)(ctx->block_threads / 32u) * sizeof(KngAsyncInvSlot);
+        CUDA_CHECK(cudaMemsetAsync(ctx->d_async_inv_slots, 0, async_slot_bytes, ctx->stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx->d_async_abort, 0, sizeof(uint32_t), ctx->stream));
     }
 
     CudaWalkParams p = make_cuda_params(ctx, steps_per_dispatch, stage);
     CUDA_CHECK(cudaEventRecord(ctx->ev_start, ctx->stream));
     const bool two_blk = (ctx->min_blocks_per_sm >= 2u);
     if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
-        if (ctx->block_threads == 128u) {
+        if (use_async_split) {
+            launch_m1_async_split(ctx, p);
+        } else if (use_onchip) {
+            launch_m1_onchip_configured(ctx, p);
+        } else if (ctx->block_threads == 128u) {
             if (two_blk) launch_m1_walk<128u, 2u>(ctx, p);
             else         launch_m1_walk<128u, 1u>(ctx, p);
         } else if (ctx->block_threads == 256u) {
@@ -6742,11 +7110,30 @@ static bool cuda_walk_slice(
                                cudaMemcpyDeviceToHost, ctx->stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
 
+    if (use_async_split) {
+        uint32_t h_async_abort = 0u;
+        CUDA_CHECK(cudaMemcpy(&h_async_abort, ctx->d_async_abort, sizeof(uint32_t),
+                              cudaMemcpyDeviceToHost));
+        if (h_async_abort != 0u) {
+            fprintf(stderr,
+                    "[cuda] ERROR: k_walk_m1_async_split aborted (abort_flag=%u, prod=%u cons=%u steps=%u b_th=%u)!\n",
+                    h_async_abort, ctx->grid_blocks, ctx->async_consumer_sms, steps_per_dispatch, ctx->b_th);
+            ctx->pref_valid  = false;
+            ctx->pref_parity = 0u;
+            return false;
+        }
+    }
+
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, ctx->ev_start, ctx->ev_stop));
     ctx->batch_base  += (uint64_t)steps_per_dispatch;
-    ctx->pref_valid   = true;
-    ctx->pref_parity  = (ctx->pref_parity + steps_per_dispatch) & 1u;
+    if (use_async_split) {
+        ctx->pref_valid  = false;
+        ctx->pref_parity = 0u;
+    } else {
+        ctx->pref_valid  = true;
+        ctx->pref_parity = (ctx->pref_parity + steps_per_dispatch) & 1u;
+    }
     if (ctx->layout_mode == KNG_LAYOUT_M2_TILED_JLOG) {
         ctx->jlog_phase = (ctx->jlog_phase + steps_per_dispatch) % 15u;
     }

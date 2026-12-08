@@ -21,9 +21,22 @@
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+static double bench_monotonic_ms(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return ((double)now.QuadPart * 1000.0) / (double)freq.QuadPart;
+}
 #else
 #  include <sys/stat.h>
+#  include <time.h>
 #  include <unistd.h>
+static double bench_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 #endif
 
 /* ============================================================================
@@ -1747,19 +1760,1766 @@ cleanup_pend:
     return rc;
 }
 
+/* ==================== Test 11: Vault-Blinded Ephemeral Targets & Unblinding ==================== */
+
+static void compress_pubkey_hex(char out68[68], const kng_affine_t *pt) {
+    char xh[65];
+    kng_fe_to_hex(xh, &pt->x);
+    snprintf(out68, 68u, "%s%s", (pt->y.d[0] & 1u) ? "03" : "02", xh);
+}
+
+static void i64_to_s192(kng_s192_t *out, int64_t v) {
+    kng_s192_zero(out);
+    if (v >= 0) {
+        uint64_t u = (uint64_t)v;
+        out->w[0] = (uint32_t)(u & 0xFFFFFFFFULL);
+        out->w[1] = (uint32_t)(u >> 32);
+    } else {
+        uint64_t mag = (uint64_t)(-(v + 1LL)) + 1ULL;
+        kng_s192_t m;
+        kng_s192_zero(&m);
+        m.w[0] = (uint32_t)(mag & 0xFFFFFFFFULL);
+        m.w[1] = (uint32_t)(mag >> 32);
+        kng_s192_neg(out, &m);
+    }
+}
+
+static bool s192_to_i64_checked(const kng_s192_t *s, int64_t *out) {
+    uint32_t sign_ext = (s->w[1] & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+    if (s->w[2] != sign_ext || s->w[3] != sign_ext ||
+        s->w[4] != sign_ext || s->w[5] != sign_ext) {
+        return false;
+    }
+    uint64_t u = ((uint64_t)s->w[1] << 32) | (uint64_t)s->w[0];
+    int64_t v;
+    memcpy(&v, &u, sizeof(v));
+    *out = v;
+    return true;
+}
+
+static bool make_blinded_cohort(
+    char out_hex[3][68],
+    const kng_affine_t *q0,
+    int32_t sigma_m,
+    int64_t beta_m
+) {
+    if (!out_hex || !q0 || q0->inf || (sigma_m != 1 && sigma_m != -1)) return false;
+    kng_affine_t g, base_q, beta_g, qm, q3, q9;
+    kng_secp_gen_g(&g);
+    base_q = *q0;
+    if (sigma_m < 0) kng_fe_neg(&base_q.y, &base_q.y);
+
+    kng_s192_t beta_s;
+    i64_to_s192(&beta_s, beta_m);
+    kng_scalar_mul_s192(&beta_g, &beta_s, &g);
+    kng_affine_add(&qm, &base_q, &beta_g);
+    if (qm.inf) return false;
+
+    kng_fe256_t k3, k9;
+    kng_fe_zero(&k3); k3.d[0] = 3u;
+    kng_fe_zero(&k9); k9.d[0] = 9u;
+    kng_scalar_mul_u256(&q3, &k3, &qm);
+    kng_scalar_mul_u256(&q9, &k9, &qm);
+    if (q3.inf || q9.inf) return false;
+
+    compress_pubkey_hex(out_hex[0], &qm);
+    compress_pubkey_hex(out_hex[1], &q3);
+    compress_pubkey_hex(out_hex[2], &q9);
+    return true;
+}
+
+static bool vault_recover_key_from_collision(
+    int32_t a1_true,
+    int64_t s1_true,
+    int32_t a2_true,
+    int64_t s2_true,
+    uint32_t bit_width,
+    const kng_affine_t *q_target,
+    uint64_t *out_k
+) {
+    uint64_t lo_bound = 1ULL << (bit_width - 1u);
+    uint64_t hi_bound = (bit_width < 64u) ? (1ULL << bit_width) : UINT64_MAX;
+    uint64_t midpoint = lo_bound + (lo_bound >> 1u);
+    kng_affine_t g;
+    kng_secp_gen_g(&g);
+
+    for (int eps = 1; eps >= -1; eps -= 2) {
+        int64_t da = (int64_t)a1_true - (int64_t)eps * (int64_t)a2_true;
+        if (da == 0) continue;
+        int64_t ds = (int64_t)eps * s2_true - s1_true;
+        if ((ds % da) != 0) continue;
+        int64_t k0 = ds / da;
+        int64_t k_signed = (int64_t)midpoint + k0;
+        if (k_signed < 0) continue;
+        uint64_t k_cand = (uint64_t)k_signed;
+        if (k_cand < lo_bound || k_cand >= hi_bound) continue;
+
+        kng_fe256_t k_fe;
+        kng_fe_zero(&k_fe);
+        k_fe.d[0] = (uint32_t)(k_cand & 0xFFFFFFFFULL);
+        k_fe.d[1] = (uint32_t)(k_cand >> 32);
+        kng_affine_t check_pt;
+        kng_scalar_mul_u256(&check_pt, &k_fe, &g);
+        if (!check_pt.inf && kng_fe_eq(&check_pt.x, &q_target->x) &&
+            kng_fe_eq(&check_pt.y, &q_target->y)) {
+            if (out_k) *out_k = k_cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int test_vault_blinded_targets(void) {
+    /* Synthetic 48-bit key Q = k_syn * G */
+    kng_puzzle_config_t syn;
+    kng_puzzle_default_140(&syn);
+    syn.bit_width = 48u;
+    syn.dp_shift  = 12.0;
+    syn.has_universal_jump = false;
+
+    const uint64_t k_syn = (1ULL << 47u) + 0x000033A7CAFEBABEULL;
+    const uint64_t midpoint = (1ULL << 47u) + (1ULL << 46u);
+    const int64_t  k0_syn = (int64_t)(k_syn - midpoint);
+
+    kng_affine_t g, q_syn;
+    kng_secp_gen_g(&g);
+    kng_fe256_t k_fe;
+    kng_fe_zero(&k_fe);
+    k_fe.d[0] = (uint32_t)(k_syn & 0xFFFFFFFFULL);
+    k_fe.d[1] = (uint32_t)(k_syn >> 32);
+    kng_scalar_mul_u256(&q_syn, &k_fe, &g);
+    compress_pubkey_hex(syn.pubkey_hex, &q_syn);
+
+    kng_affine_t unblinded_sp[4];
+    if (!kng_build_species_points(unblinded_sp, syn.pubkey_hex, syn.bit_width)) {
+        fprintf(stderr, "[FAIL] Test 11: unblinded species build failed\n");
+        return 1;
+    }
+
+    const int32_t sigma_a = +1, sigma_b = -1;
+    const int64_t beta_a  = +1234567LL * 7200LL;
+    const int64_t beta_b  = -2345678LL * 7200LL;
+    char blind_a[3][68], blind_b[3][68];
+    if (!make_blinded_cohort(blind_a, &unblinded_sp[1], sigma_a, beta_a) ||
+        !make_blinded_cohort(blind_b, &unblinded_sp[1], sigma_b, beta_b)) {
+        fprintf(stderr, "[FAIL] Test 11: make_blinded_cohort failed\n");
+        return 1;
+    }
+
+    /* 1. JSON lease parsing: blinded (incl. uppercase hex), omitted cohortId, legacy unblinded, malformed rejection */
+    {
+        char blind_upper[3][68];
+        for (int i = 0; i < 3; ++i) {
+            for (size_t j = 0; j < 66u; ++j) {
+                char c = blind_a[i][j];
+                blind_upper[i][j] = (c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c;
+            }
+            blind_upper[i][66] = '\0';
+        }
+        char json_blind[1024];
+        snprintf(json_blind, sizeof(json_blind),
+                 "{\"leaseId\":\"lease-01\",\"leaseToken\":\"tok-abc\","
+                 "\"speciesPolicy\":\"balanced\",\"cohortId\":42,"
+                 "\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\"]}",
+                 blind_upper[0], blind_upper[1], blind_upper[2]);
+
+        kng_pool_lease_info_t li;
+        if (!kng_pool_parse_lease_response_json(json_blind, &li) ||
+            !li.has_blinded_targets || li.cohort_id != 42u ||
+            strcmp(li.species_policy, "balanced") != 0 ||
+            strcmp(li.blinded_species_hex[0], blind_a[0]) != 0 ||
+            strcmp(li.blinded_species_hex[1], blind_a[1]) != 0 ||
+            strcmp(li.blinded_species_hex[2], blind_a[2]) != 0) {
+            fprintf(stderr, "[FAIL] Test 11: valid blinded lease JSON failed to parse\n");
+            return 1;
+        }
+
+        /* Omitted cohortId defaults to 0 */
+        snprintf(json_blind, sizeof(json_blind),
+                 "{\"leaseId\":\"lease-02\",\"leaseToken\":\"tok-def\","
+                 "\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\"]}",
+                 blind_a[0], blind_a[1], blind_a[2]);
+        if (!kng_pool_parse_lease_response_json(json_blind, &li) ||
+            !li.has_blinded_targets || li.cohort_id != 0u) {
+            fprintf(stderr, "[FAIL] Test 11: blinded lease with omitted cohortId failed\n");
+            return 1;
+        }
+
+        /* Legacy unblinded response (absent / null blindedSpeciesHex) */
+        const char *json_legacy =
+            "{\"leaseId\":\"lease-03\",\"leaseToken\":\"tok-ghi\",\"speciesPolicy\":\"tame-heavy\"}";
+        if (!kng_pool_parse_lease_response_json(json_legacy, &li) ||
+            li.has_blinded_targets || li.cohort_id != 0u ||
+            strcmp(li.species_policy, "tame-heavy") != 0) {
+            fprintf(stderr, "[FAIL] Test 11: legacy unblinded lease JSON failed\n");
+            return 1;
+        }
+        const char *json_null =
+            "{\"leaseId\":\"lease-04\",\"leaseToken\":\"tok-jkl\","
+            "\"speciesPolicy\":\"tame-heavy\",\"cohortId\":null,\"blindedSpeciesHex\":null}";
+        if (!kng_pool_parse_lease_response_json(json_null, &li) ||
+            li.has_blinded_targets || li.cohort_id != 0u) {
+            fprintf(stderr, "[FAIL] Test 11: null blindedSpeciesHex lease JSON failed\n");
+            return 1;
+        }
+
+        /* Malformed blindedSpeciesHex MUST be rejected */
+        char json_bad[1024];
+        /* 2 elements */
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"blindedSpeciesHex\":[\"%s\",\"%s\"]}",
+                 blind_a[0], blind_a[1]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted 2-element blindedSpeciesHex\n");
+            return 1;
+        }
+        /* 4 elements */
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\",\"%s\"]}",
+                 blind_a[0], blind_a[1], blind_a[2], blind_a[0]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted 4-element blindedSpeciesHex\n");
+            return 1;
+        }
+        /* Bad prefix 04 */
+        char bad_prefix[68];
+        memcpy(bad_prefix, blind_a[0], sizeof(bad_prefix));
+        bad_prefix[1] = '4';
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\"]}",
+                 bad_prefix, blind_a[1], blind_a[2]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted bad prefix 04 in blindedSpeciesHex\n");
+            return 1;
+        }
+        /* x == p (out of field) */
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"blindedSpeciesHex\":["
+                 "\"02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f\",\"%s\",\"%s\"]}",
+                 blind_a[1], blind_a[2]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted x==p invalid curve point\n");
+            return 1;
+        }
+        /* Off-curve point (x < p where x^3+7 is a quadratic non-residue, x=5: 5^3+7=132) */
+        char off_curve[68];
+        kng_affine_t tmp_pt;
+        bool found_off = false;
+        for (uint32_t xv = 1u; xv < 64u; ++xv) {
+            snprintf(off_curve, sizeof(off_curve),
+                     "0200000000000000000000000000000000000000000000000000000000000000%02x", xv);
+            if (!kng_decompress_pubkey(&tmp_pt, off_curve)) {
+                found_off = true;
+                break;
+            }
+        }
+        if (!found_off) {
+            fprintf(stderr, "[FAIL] Test 11: failed to construct off-curve x test vector\n");
+            return 1;
+        }
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\"]}",
+                 off_curve, blind_a[1], blind_a[2]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted off-curve point in blindedSpeciesHex\n");
+            return 1;
+        }
+        /* Negative cohortId */
+        snprintf(json_bad, sizeof(json_bad),
+                 "{\"leaseId\":\"l\",\"leaseToken\":\"t\",\"cohortId\":-1,"
+                 "\"blindedSpeciesHex\":[\"%s\",\"%s\",\"%s\"]}",
+                 blind_a[0], blind_a[1], blind_a[2]);
+        if (kng_pool_parse_lease_response_json(json_bad, &li)) {
+            fprintf(stderr, "[FAIL] Test 11: accepted negative cohortId\n");
+            return 1;
+        }
+    }
+
+    /* 2. kng_build_tables_with_blinded + LUT packing + kng_verify_dp_invariant on blinded walk */
+    kng_tables_t tbl_a;
+    if (!kng_build_tables_with_blinded(&tbl_a, &syn, NULL, 0, "balanced", (const char (*)[68])blind_a)) {
+        fprintf(stderr, "[FAIL] Test 11: kng_build_tables_with_blinded failed\n");
+        return 1;
+    }
+    if (!tbl_a.species_pts[0].inf) {
+        fprintf(stderr, "[FAIL] Test 11: species_pts[0] is not infinity\n");
+        kng_free_tables(&tbl_a);
+        return 1;
+    }
+    for (uint32_t ia = 1u; ia <= 3u; ++ia) {
+        kng_fe256_t lut_x, lut_y;
+        memcpy(lut_x.d, tbl_a.lut_words + 12160u + (size_t)ia * 8u, 32);
+        memcpy(lut_y.d, tbl_a.lut_words + 12288u + (size_t)ia * 8u, 32);
+        if (!kng_fe_eq(&lut_x, &tbl_a.species_pts[ia].x) ||
+            !kng_fe_eq(&lut_y, &tbl_a.species_pts[ia].y) ||
+            kng_fe_eq(&lut_x, &unblinded_sp[ia].x)) {
+            fprintf(stderr, "[FAIL] Test 11: blinded LUT species slot %u mismatch\n", ia);
+            kng_free_tables(&tbl_a);
+            return 1;
+        }
+    }
+    uint64_t rng = 0x55aa33cc11223344ULL;
+    const int32_t sp_list[7] = { -9, -3, -1, 0, 1, 3, 9 };
+    for (int i = 0; i < 7; ++i) {
+        cpu_walker_t w;
+        int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0xFFFFFFULL) * 7200LL;
+        cpu_walker_init_at(&w, tbl_a.species_pts, sp_list[i], s0, (uint64_t)i, &rng);
+        for (int step = 0; step < 64; ++step) {
+            if (!cpu_walker_step(&w, tbl_a.lut_words, syn.modulus_L, tbl_a.species_pts, true)) {
+                fprintf(stderr, "[FAIL] Test 11: blinded walk invariant failed (sp=%d step=%d)\n",
+                        sp_list[i], step);
+                kng_free_tables(&tbl_a);
+                return 1;
+            }
+        }
+        kng_s192_t s_cur;
+        uint32_t eps_neg = kng_flag_eps_neg(w.flags);
+        kng_s192_reconstruct(&s_cur, &w.s0, eps_neg, &w.delta_l, syn.modulus_L);
+        int32_t a_cur = eps_neg ? -sp_list[i] : sp_list[i];
+        if (!kng_verify_dp_invariant(tbl_a.species_pts, &w.wx, &s_cur, a_cur)) {
+            fprintf(stderr, "[FAIL] Test 11: blinded kng_verify_dp_invariant failed\n");
+            kng_free_tables(&tbl_a);
+            return 1;
+        }
+        if (sp_list[i] != 0 && kng_verify_dp_invariant(unblinded_sp, &w.wx, &s_cur, a_cur)) {
+            fprintf(stderr, "[FAIL] Test 11: blinded wild DP unexpectedly matched unblinded species!\n");
+            kng_free_tables(&tbl_a);
+            return 1;
+        }
+    }
+    kng_free_tables(&tbl_a);
+
+    /* 3. Checkpoint cohort epoch binding & isolation */
+    {
+        char ep_unb[64], ep_a1[64], ep_a2[64], ep_b[64], ep_rot[64];
+        if (!kng_checkpoint_format_epoch(ep_unb, sizeof(ep_unb), KNG_EPOCH, false, 0u, NULL) ||
+            strcmp(ep_unb, KNG_EPOCH) != 0 ||
+            !kng_checkpoint_format_epoch(ep_a1, sizeof(ep_a1), KNG_EPOCH, true, 42u, (const char (*)[68])blind_a) ||
+            !kng_checkpoint_format_epoch(ep_a2, sizeof(ep_a2), KNG_EPOCH, true, 42u, (const char (*)[68])blind_a) ||
+            !kng_checkpoint_format_epoch(ep_b,  sizeof(ep_b),  KNG_EPOCH, true, 17u, (const char (*)[68])blind_b) ||
+            !kng_checkpoint_format_epoch(ep_rot, sizeof(ep_rot), KNG_EPOCH, true, 42u, (const char (*)[68])blind_b)) {
+            fprintf(stderr, "[FAIL] Test 11: kng_checkpoint_format_epoch failed\n");
+            return 1;
+        }
+        if (strcmp(ep_a1, ep_a2) != 0 ||
+            strcmp(ep_a1, ep_unb) == 0 ||
+            strcmp(ep_a1, ep_b) == 0 ||
+            strcmp(ep_a1, ep_rot) == 0) {
+            fprintf(stderr, "[FAIL] Test 11: checkpoint epoch cohort tags not deterministic/isolated\n");
+            return 1;
+        }
+
+        char dir_tmpl[512], ckpt_path[600];
+#if defined(_WIN32)
+        char tmp_root[256];
+        DWORD tlen = GetTempPathA((DWORD)sizeof(tmp_root), tmp_root);
+        if (tlen == 0 || tlen >= sizeof(tmp_root)) return 1;
+        snprintf(dir_tmpl, sizeof(dir_tmpl), "%s\\kng_blind_%lu_%llu",
+                 tmp_root, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+        if (!CreateDirectoryA(dir_tmpl, NULL)) return 1;
+        snprintf(ckpt_path, sizeof(ckpt_path), "%s\\ckpt.bin", dir_tmpl);
+#else
+        const char *tmp_env = getenv("TMPDIR");
+        if (!tmp_env || !tmp_env[0]) tmp_env = "/tmp";
+        size_t tlen = strlen(tmp_env);
+        while (tlen > 1u && tmp_env[tlen - 1u] == '/') tlen--;
+        if (tlen >= sizeof(dir_tmpl) - 32u) return 1;
+        memcpy(dir_tmpl, tmp_env, tlen);
+        dir_tmpl[tlen] = '\0';
+        snprintf(dir_tmpl + tlen, sizeof(dir_tmpl) - tlen, "/kng_blind_XXXXXX");
+        if (!mkdtemp(dir_tmpl)) return 1;
+        snprintf(ckpt_path, sizeof(ckpt_path), "%s/ckpt.bin", dir_tmpl);
+#endif
+        const uint32_t nw = 16u;
+        size_t pts_n  = (size_t)nw * KNG_WALKER_PTS_WORDS_PER_WALKER;
+        size_t meta_n = (size_t)nw * KNG_WALKER_META_WORDS;
+        uint32_t *pts  = (uint32_t *)calloc(pts_n, sizeof(uint32_t));
+        uint32_t *meta = (uint32_t *)calloc(meta_n, sizeof(uint32_t));
+        int ck_rc = 0;
+        if (!pts || !meta) {
+            ck_rc = 1;
+        } else {
+            kng_checkpoint_meta_t m_in, m_peek;
+            memset(&m_in, 0, sizeof(m_in));
+            snprintf(m_in.puzzle_id, sizeof(m_in.puzzle_id), "%s", KNG_PUZZLE_ID);
+            snprintf(m_in.epoch, sizeof(m_in.epoch), "%s", ep_a1);
+            m_in.num_walkers = nw;
+            m_in.total_steps = 7777ULL;
+            if (!kng_checkpoint_save(ckpt_path, &m_in, pts, pts_n, meta, meta_n) ||
+                !kng_checkpoint_peek(ckpt_path, KNG_PUZZLE_ID, ep_a2, &m_peek) ||
+                m_peek.total_steps != 7777ULL ||
+                kng_checkpoint_peek(ckpt_path, KNG_PUZZLE_ID, ep_unb, &m_peek) ||
+                kng_checkpoint_peek(ckpt_path, KNG_PUZZLE_ID, ep_b, &m_peek) ||
+                kng_checkpoint_peek(ckpt_path, KNG_PUZZLE_ID, ep_rot, &m_peek)) {
+                fprintf(stderr, "[FAIL] Test 11: blinded checkpoint cohort isolation failed\n");
+                ck_rc = 1;
+            }
+        }
+        free(pts);
+        free(meta);
+        remove(ckpt_path);
+#if defined(_WIN32)
+        RemoveDirectoryA(dir_tmpl);
+#else
+        rmdir(dir_tmpl);
+#endif
+        if (ck_rc != 0) return 1;
+    }
+
+    /* 4. Exact Vault unblinding: cross-cohort wild-wild (same & opp signs) + wild-tame collisions */
+    {
+        struct {
+            int32_t a1_c; int32_t sig1; int64_t beta1;
+            int32_t a2_c; int32_t sig2; int64_t beta2;
+            int     eps_sign;
+            const char *label;
+        } cases[4] = {
+            { 1, sigma_a, beta_a, 0, sigma_b, beta_b, +1, "wild(cohortA,+1) vs tame(0)" },
+            { 3, sigma_b, beta_b, 0, sigma_a, beta_a, -1, "wild(cohortB,-3) vs tame(0) quotient-neg" },
+            { 1, sigma_a, beta_a, 3, sigma_b, beta_b, +1, "cross-cohort wild-wild (a=1 vs a=3)" },
+            { 9, sigma_a, beta_a, 9, sigma_b, beta_b, +1, "cross-cohort wild-wild same |a|=9 opp sigma" }
+        };
+
+        kng_affine_t sp_a[4], sp_b[4];
+        kng_build_species_points_from_blinded(sp_a, (const char (*)[68])blind_a);
+        kng_build_species_points_from_blinded(sp_b, (const char (*)[68])blind_b);
+
+        for (int c = 0; c < 4; ++c) {
+            int64_t s1_c = 9876543LL * 7200LL + (int64_t)(c * 14400);
+            int32_t a1_t = cases[c].a1_c * cases[c].sig1;
+            int64_t s1_t = s1_c + (int64_t)cases[c].a1_c * cases[c].beta1;
+            int64_t total1 = (int64_t)a1_t * k0_syn + s1_t;
+
+            /* Construct colliding point in cohort 2 with same x: total2 = eps_sign * total1 */
+            int32_t a2_t = cases[c].a2_c * cases[c].sig2;
+            int64_t s2_t = (int64_t)cases[c].eps_sign * total1 - (int64_t)a2_t * k0_syn;
+            int64_t s2_c = s2_t - (int64_t)cases[c].a2_c * cases[c].beta2;
+
+            /* Verify both clients genuinely reach the exact same x on their own blinded points! */
+            kng_s192_t s1_192, s2_192;
+            i64_to_s192(&s1_192, s1_c);
+            i64_to_s192(&s2_192, s2_c);
+            kng_affine_t pt1, pt2, tmp;
+            kng_scalar_mul_s192(&pt1, &s1_192, &g);
+            if (cases[c].a1_c != 0) {
+                int idx = (cases[c].a1_c == 1) ? 1 : ((cases[c].a1_c == 3) ? 2 : 3);
+                kng_affine_add(&tmp, &pt1, &((cases[c].sig1 == sigma_a) ? sp_a : sp_b)[idx]);
+                pt1 = tmp;
+            }
+            kng_scalar_mul_s192(&pt2, &s2_192, &g);
+            if (cases[c].a2_c != 0) {
+                int idx = (cases[c].a2_c == 1) ? 1 : ((cases[c].a2_c == 3) ? 2 : 3);
+                kng_affine_add(&tmp, &pt2, &((cases[c].sig2 == sigma_a) ? sp_a : sp_b)[idx]);
+                pt2 = tmp;
+            }
+            if (!kng_fe_eq(&pt1.x, &pt2.x)) {
+                fprintf(stderr, "[FAIL] Test 11: synthetic collision x mismatch for %s\n", cases[c].label);
+                return 1;
+            }
+
+            /* Apply Vault unblinding from (a_c, s_c) -> (a_t, s_t) and recover exact k_syn */
+            int32_t unb_a1 = cases[c].a1_c * cases[c].sig1;
+            int64_t unb_s1 = s1_c + (int64_t)cases[c].a1_c * cases[c].beta1;
+            int32_t unb_a2 = cases[c].a2_c * cases[c].sig2;
+            int64_t unb_s2 = s2_c + (int64_t)cases[c].a2_c * cases[c].beta2;
+            uint64_t k_rec = 0ULL;
+            if (!vault_recover_key_from_collision(unb_a1, unb_s1, unb_a2, unb_s2,
+                                                  syn.bit_width, &q_syn, &k_rec) ||
+                k_rec != k_syn) {
+                fprintf(stderr, "[FAIL] Test 11: Vault unblinding failed for %s (got=%" PRIu64 " exp=%" PRIu64 ")\n",
+                        cases[c].label, k_rec, k_syn);
+                return 1;
+            }
+        }
+    }
+
+    printf("[PASS] Test 11: Vault-Blinded Ephemeral Targets (JSON lease parse + malformed rejection + blinded LUT/walk invariant + cohort ckpt isolation + 4/4 cross-cohort Vault unblinding exact)\n");
+    return 0;
+}
+
+/* ==================== Empirical Multi-Lease Solve-Speed Benchmark (--bench-solve) ==================== */
+
+#define BENCH_COHORTS 4u
+#define BENCH_BATCH_TRIALS 32u
+
+typedef struct {
+    kng_fe256_t x;
+    int32_t     a_true;
+    int64_t     s_true;
+    bool        used;
+} bench_dp_slot_t;
+
+typedef struct {
+    bench_dp_slot_t *slots;
+    size_t           cap;
+    size_t           count;
+} bench_dp_table_t;
+
+static bool bench_dp_table_init(bench_dp_table_t *t, size_t initial_cap) {
+    size_t cap = 1024u;
+    while (cap < initial_cap) cap <<= 1u;
+    t->slots = (bench_dp_slot_t *)calloc(cap, sizeof(bench_dp_slot_t));
+    if (!t->slots) return false;
+    t->cap = cap;
+    t->count = 0u;
+    return true;
+}
+
+static void bench_dp_table_free(bench_dp_table_t *t) {
+    free(t->slots);
+    t->slots = NULL;
+    t->cap = 0u;
+    t->count = 0u;
+}
+
+static inline size_t bench_fe_hash(const kng_fe256_t *x) {
+    uint64_t h = ((uint64_t)x->d[1] << 32) | (uint64_t)x->d[0];
+    h ^= (((uint64_t)x->d[3] << 32) | (uint64_t)x->d[2]) * 0x9e3779b97f4a7c15ULL;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    return (size_t)h;
+}
+
+static bool bench_dp_table_grow(bench_dp_table_t *t) {
+    size_t new_cap = t->cap * 2u;
+    bench_dp_slot_t *ns = (bench_dp_slot_t *)calloc(new_cap, sizeof(bench_dp_slot_t));
+    if (!ns) return false;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < t->cap; ++i) {
+        if (!t->slots[i].used) continue;
+        size_t pos = bench_fe_hash(&t->slots[i].x) & mask;
+        while (ns[pos].used) pos = (pos + 1u) & mask;
+        ns[pos] = t->slots[i];
+    }
+    free(t->slots);
+    t->slots = ns;
+    t->cap = new_cap;
+    return true;
+}
+
+/* Inserts (x, a_true, s_true) into Vault table; returns true iff collision recovers exact k_target */
+static bool bench_dp_table_insert_and_check(
+    bench_dp_table_t *t,
+    const kng_fe256_t *x,
+    int32_t a_true,
+    int64_t s_true,
+    uint32_t bit_width,
+    const kng_affine_t *q_target,
+    uint64_t expected_k,
+    bool *out_solved
+) {
+    *out_solved = false;
+    if ((t->count + 1u) * 2u >= t->cap) {
+        if (!bench_dp_table_grow(t)) return false;
+    }
+    size_t mask = t->cap - 1u;
+    size_t pos  = bench_fe_hash(x) & mask;
+    while (t->slots[pos].used) {
+        if (kng_fe_eq(&t->slots[pos].x, x)) {
+            if (t->slots[pos].a_true == a_true && t->slots[pos].s_true == s_true) {
+                return true; /* Exact duplicate trail */
+            }
+            uint64_t k_rec = 0ULL;
+            if (vault_recover_key_from_collision(
+                    t->slots[pos].a_true, t->slots[pos].s_true,
+                    a_true, s_true, bit_width, q_target, &k_rec)) {
+                if (k_rec == expected_k) {
+                    *out_solved = true;
+                    return true;
+                }
+            }
+        }
+        pos = (pos + 1u) & mask;
+    }
+    t->slots[pos].x      = *x;
+    t->slots[pos].a_true = a_true;
+    t->slots[pos].s_true = s_true;
+    t->slots[pos].used   = true;
+    t->count++;
+    return true;
+}
+
+static inline uint32_t bench_rng32(uint64_t *state) {
+    return (uint32_t)(ref_splitmix64(state) >> 32);
+}
+
+static void bench_spawn_walker_from_sched(
+    cpu_walker_t *w,
+    const kng_tables_t *tables,
+    const kng_affine_t cohort_sp[4],
+    uint32_t stage,
+    uint64_t *rng
+) {
+    const uint32_t *sched = tables->sched_words;
+    const uint32_t *lut   = tables->lut_words;
+    const uint32_t NV     = tables->meta.NV;
+    const uint32_t S      = tables->meta.S;
+    const uint32_t R      = tables->meta.R;
+    const uint32_t NbT    = tables->meta.NbT;
+    const uint32_t NbW    = tables->meta.NbW;
+    const uint32_t L      = tables->meta.L;
+    const uint32_t tame_mode = tables->meta.tame_mode;
+
+    uint32_t col = bench_rng32(rng) % NV;
+    float u01 = (float)bench_rng32(rng) * (1.0f / 4294967296.0f);
+    uint32_t snv = S * NV;
+    uint32_t safe_stage = (stage < S) ? stage : (S - 1u);
+    uint32_t aoff = safe_stage * NV + col;
+    float aprob = 0.0f;
+    memcpy(&aprob, &sched[KNG_SCHED_HEADER_WORDS + aoff], sizeof(aprob));
+    uint32_t aidx = sched[KNG_SCHED_HEADER_WORDS + snv + aoff];
+    uint32_t lo = (u01 < aprob) ? col : aidx;
+    if (lo >= NV) lo = col;
+
+    uint32_t ia = 0u, p = 0u, d = 0u;
+    if (lo < NbT * R) {
+        ia = 0u; p = lo / R; d = lo % R;
+    } else {
+        uint32_t t = lo - NbT * R;
+        uint32_t stride_a = NbW * R;
+        ia = 1u + (t / stride_a);
+        if (ia >= 4u) ia = 3u;
+        uint32_t rem = t % stride_a;
+        p = rem / R;
+        d = rem % R;
+    }
+
+    int32_t ro_off = (int32_t)sched[124u + ia * R + d];
+    int32_t cnt    = (int32_t)sched[124u + ia * R + d + 1u] - ro_off;
+    uint32_t r_val = 0u;
+    if (cnt > 0) {
+        uint32_t r_idx = (uint32_t)ro_off + (bench_rng32(rng) % (uint32_t)cnt);
+        r_val = sched[KNG_SCHED_HEADER_WORDS + 2u * snv + r_idx];
+    }
+
+    int64_t U = 0;
+    if (ia == 0u && (tame_mode == 0u || (tame_mode == 3u && p == 0u))) {
+        uint64_t ht = ((uint64_t)sched[119u] << 32) | (uint64_t)sched[118u];
+        uint64_t n_pts_half = ht / (uint64_t)L;
+        uint64_t q_mag = (n_pts_half > 0ULL) ? (ref_splitmix64(rng) % n_pts_half) : 0ULL;
+        uint64_t mag = q_mag * (uint64_t)L + (uint64_t)r_val;
+        if (mag == 0ULL) mag = (uint64_t)L;
+        U = (bench_rng32(rng) & 1u) ? -(int64_t)mag : (int64_t)mag;
+    } else {
+        uint32_t p_sp = (ia > 0u || tame_mode != 3u) ? p : (p - 1u);
+        uint64_t B = ((uint64_t)sched[16u + ia * 6u + 1u] << 32) | (uint64_t)sched[16u + ia * 6u];
+        uint64_t lo_u = B * (uint64_t)p_sp;
+        uint64_t mod_lo = lo_u % (uint64_t)L;
+        uint64_t adj = ((uint64_t)r_val + (uint64_t)L - mod_lo) % (uint64_t)L;
+        uint64_t first = lo_u + adj;
+        uint64_t n_pts = B / (uint64_t)L;
+        uint64_t q_off = (n_pts > 0ULL) ? (ref_splitmix64(rng) % n_pts) : 0ULL;
+        uint64_t mag = first + q_off * (uint64_t)L;
+        if (mag == 0ULL) mag = (uint64_t)L;
+        U = (bench_rng32(rng) & 1u) ? -(int64_t)mag : (int64_t)mag;
+    }
+
+    int32_t a0 = 0;
+    memcpy(&a0, &sched[ia], sizeof(a0));
+
+    kng_affine_t pt;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        kng_jac_t jp;
+        kng_fe_zero(&jp.x); kng_fe_zero(&jp.y); kng_fe_one(&jp.z); jp.inf = 1u;
+        if (ia > 0u) {
+            jp.x = cohort_sp[ia].x;
+            jp.y = cohort_sp[ia].y;
+            kng_fe_one(&jp.z);
+            jp.inf = 0u;
+        }
+        bool neg_u = (U < 0);
+        uint64_t au = neg_u ? (uint64_t)(-U) : (uint64_t)U;
+        for (uint32_t b_off = 0u; b_off < 8u && au != 0ULL; ++b_off) {
+            uint32_t nib = (uint32_t)(au & 0xFFULL);
+            au >>= 8u;
+            if (nib != 0u) {
+                size_t gidx = (size_t)b_off * 256u + (size_t)nib;
+                kng_affine_t gp;
+                memcpy(gp.x.d, lut + 12416u + gidx * 8u, 32);
+                memcpy(gp.y.d, lut + 61568u + gidx * 8u, 32);
+                gp.inf = 0u;
+                if (neg_u) kng_fe_neg(&gp.y, &gp.y);
+                kng_jac_madd(&jp, &jp, &gp);
+            }
+        }
+        kng_batch_jac_to_affine(&pt, &jp, 1u);
+        if (!pt.inf) break;
+        U += (int64_t)L;
+    }
+
+    memset(w, 0, sizeof(*w));
+    i64_to_s192(&w->s0, U);
+    uint32_t eps_neg = pt.y.d[0] & 1u;
+    if (eps_neg) kng_fe_neg(&pt.y, &pt.y);
+    w->wx = pt.x;
+    w->wy = pt.y;
+    uint32_t rand_p1 = bench_rng32(rng) & 0xfffffu;
+    w->flags     = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, rand_p1, 0u);
+    w->tort_s    = ((uint64_t)w->wx.d[1] << 32) | (uint64_t)w->wx.d[0];
+    w->tort_f    = w->tort_s;
+    w->blam      = bench_rng32(rng) & 15u;
+    w->bpow_exp  = 1u + (bench_rng32(rng) % 11u);
+    w->prev_cmin = ref_splitmix64(rng);
+    w->reentry   = 0u;
+    w->trl       = 0ULL;
+    w->batch     = ref_splitmix64(rng) & 7ULL;
+}
+
+typedef struct {
+    uint64_t         k_secret;
+    kng_affine_t     q_target;
+    kng_affine_t     cohort_sp[BENCH_COHORTS][4];
+    int32_t          sigma_m[BENCH_COHORTS];
+    int64_t          beta_m[BENCH_COHORTS];
+    cpu_walker_t     walkers[BENCH_COHORTS];
+    bench_dp_table_t dp_table;
+    uint64_t         steps;
+    uint64_t         dps_collected;
+    uint64_t         rng;
+    uint32_t         trial_idx;
+    bool             active;
+} bench_trial_state_t;
+
+static void bench_batch_inv_inplace(
+    kng_fe256_t *out,
+    const kng_fe256_t *in,
+    kng_fe256_t *pref,
+    size_t n
+) {
+    if (n == 0u) return;
+    kng_fe256_t acc;
+    kng_fe_one(&acc);
+    for (size_t i = 0; i < n; ++i) {
+        pref[i] = acc;
+        if (!kng_fe_is_zero(&in[i])) {
+            kng_fe_mul(&acc, &acc, &in[i]);
+        }
+    }
+    kng_fe256_t inv_acc;
+    kng_fe_inv(&inv_acc, &acc);
+    for (size_t k = n; k > 0u; --k) {
+        size_t i = k - 1u;
+        if (kng_fe_is_zero(&in[i])) {
+            kng_fe_zero(&out[i]);
+        } else {
+            kng_fe_mul(&out[i], &inv_acc, &pref[i]);
+            kng_fe_mul(&inv_acc, &inv_acc, &in[i]);
+        }
+    }
+}
+
+static void bench_finish_walker_step(
+    cpu_walker_t *w,
+    const kng_affine_t *nxt,
+    const kng_u128_t *jmult
+) {
+    bool do_rare = ((w->batch & 7ULL) == 0ULL);
+    w->batch++;
+
+    uint32_t mode    = kng_flag_mode(w->flags);
+    uint32_t esc2    = kng_flag_esc2(w->flags);
+    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
+    int32_t  a0      = kng_flag_a0(w->flags);
+    uint32_t p1_old  = kng_flag_p1(w->flags);
+    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
+
+    kng_fe256_t ny = nxt->y;
+    kng_u128_add(&w->delta_l, &w->delta_l, jmult);
+    if ((ny.d[0] & 1u) != 0u) {
+        kng_fe_neg(&ny, &ny);
+        eps_neg ^= 1u;
+        kng_u128_neg(&w->delta_l, &w->delta_l);
+    }
+    w->wx = nxt->x;
+    w->wy = ny;
+
+    uint64_t cur64  = ((uint64_t)w->wx.d[1] << 32) | (uint64_t)w->wx.d[0];
+    uint32_t cur_lo = w->wx.d[0] & 0xfffffu;
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        w->flags    = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, cur_lo, 0u);
+        w->tort_s   = cur64;
+        w->tort_f   = cur64;
+        w->blam     = 0u;
+        w->bpow_exp = 1u;
+        if (do_rare) w->trl++;
+        return;
+    }
+
+    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
+    if (esc2 != 0u) {
+        next_esc2 = 0u;
+        next_p1   = cur_lo;
+    } else {
+        uint32_t old_lo = old_x0 & 0xfffffu;
+        bool cur_lt_old = (w->wx.d[1] < old_x1) || (w->wx.d[1] == old_x1 && w->wx.d[0] < old_x0);
+        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
+        next_esc2 = trig_2 ? 1u : 0u;
+        next_p1   = old_lo;
+    }
+
+    uint32_t next_mode = mode;
+    if (mode == KNG_MODE_CANON_FIND) {
+        w->cy_steps++;
+        if (next_esc2 == 0u) {
+            if (cur64 < w->tort_f) w->tort_f = cur64;
+            if (cur64 == w->tort_s) {
+                if (w->tort_f == w->prev_cmin) w->reentry = (w->reentry + 1u) & 31u;
+                else { w->reentry = 0u; w->prev_cmin = w->tort_f; }
+                if (cur64 == w->tort_f) next_mode = KNG_MODE_CANON_ESC;
+                else { next_mode = KNG_MODE_CANON_SEEK; w->cy_steps = 0u; }
+            } else if (w->cy_steps >= 512u) {
+                next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+                w->blam = 0u; w->bpow_exp = 1u;
+            }
+        } else if (w->cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+            w->blam = 0u; w->bpow_exp = 1u;
+        }
+        if (do_rare) w->trl++;
+    } else if (mode == KNG_MODE_CANON_SEEK) {
+        w->cy_steps++;
+        if (next_esc2 == 0u && cur64 == w->tort_f) {
+            next_mode = KNG_MODE_CANON_ESC;
+        } else if (w->cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
+            w->blam = 0u; w->bpow_exp = 1u;
+        }
+        if (do_rare) w->trl++;
+    } else if (do_rare) {
+        w->trl++;
+        w->blam++;
+        if (next_esc2 == 0u && (cur64 == w->tort_f || cur64 == w->tort_s)) {
+            next_mode = KNG_MODE_CANON_FIND;
+            w->tort_s = cur64; w->tort_f = cur64; w->cy_steps = 0u;
+        } else {
+            if ((w->trl & 7ULL) == 0ULL && next_esc2 == 0u) w->tort_f = cur64;
+            if (w->blam >= (1u << w->bpow_exp)) {
+                if (next_esc2 == 0u) w->tort_s = cur64;
+                w->bpow_exp = (w->bpow_exp >= 12u) ? 1u : (w->bpow_exp + 1u);
+                w->blam = 0u;
+            }
+        }
+    }
+    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
+}
+
+static int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+}
+
+typedef struct {
+    uint64_t *steps_per_trial;
+    uint32_t  solved_count;
+    uint32_t  total_trials;
+    uint64_t  total_dps;
+    double    wall_ms;
+    double    mean_steps;
+    double    median_steps;
+    double    mean_keff;
+    double    median_keff;
+} bench_regime_result_t;
+
+static bool run_bench_regime(
+    const kng_puzzle_config_t *base_puz,
+    const kng_tables_t *tables,
+    const uint64_t *trial_keys,
+    uint32_t trials,
+    bool use_blinded_cohorts,
+    bench_regime_result_t *out_res
+) {
+    memset(out_res, 0, sizeof(*out_res));
+    out_res->total_trials = trials;
+    out_res->steps_per_trial = (uint64_t *)calloc(trials, sizeof(uint64_t));
+    if (!out_res->steps_per_trial) return false;
+
+    const uint32_t batch_n = (trials < BENCH_BATCH_TRIALS) ? trials : BENCH_BATCH_TRIALS;
+    const size_t max_w = (size_t)batch_n * BENCH_COHORTS;
+    bench_trial_state_t *slots = (bench_trial_state_t *)calloc(batch_n, sizeof(bench_trial_state_t));
+    kng_fe256_t *dx_arr   = (kng_fe256_t *)malloc(max_w * sizeof(kng_fe256_t));
+    kng_fe256_t *dy_arr   = (kng_fe256_t *)malloc(max_w * sizeof(kng_fe256_t));
+    kng_fe256_t *inv_arr  = (kng_fe256_t *)malloc(max_w * sizeof(kng_fe256_t));
+    kng_fe256_t *pref_arr = (kng_fe256_t *)malloc(max_w * sizeof(kng_fe256_t));
+    kng_affine_t *jp_arr  = (kng_affine_t *)malloc(max_w * sizeof(kng_affine_t));
+    kng_u128_t   *jm_arr  = (kng_u128_t *)malloc(max_w * sizeof(kng_u128_t));
+    uint32_t *w_slot_idx  = (uint32_t *)malloc(max_w * sizeof(uint32_t));
+    uint32_t *w_coh_idx   = (uint32_t *)malloc(max_w * sizeof(uint32_t));
+    if (!slots || !dx_arr || !dy_arr || !inv_arr || !pref_arr ||
+        !jp_arr || !jm_arr || !w_slot_idx || !w_coh_idx) {
+        free(slots); free(dx_arr); free(dy_arr); free(inv_arr); free(pref_arr);
+        free(jp_arr); free(jm_arr); free(w_slot_idx); free(w_coh_idx);
+        return false;
+    }
+
+    const uint64_t N_u64 = 1ULL << (base_puz->bit_width - 1u);
+    const uint64_t max_beta_L = (N_u64 / 64ULL) / (uint64_t)base_puz->modulus_L;
+    const uint64_t safe_beta_L = (max_beta_L > 4ULL) ? max_beta_L : 4ULL;
+    const uint64_t max_trail_ticks = (uint64_t)ceil((24.0 * pow(2.0, base_puz->dp_shift)) / 8.0);
+    const uint32_t *lut = tables->lut_words;
+
+    kng_affine_t g;
+    kng_secp_gen_g(&g);
+
+    uint32_t next_trial = 0u;
+    uint32_t active_trials = 0u;
+    bool ok = true;
+
+    double t0 = bench_monotonic_ms();
+
+    for (;;) {
+        /* Fill any inactive slots with new trials */
+        for (uint32_t s = 0u; s < batch_n && next_trial < trials; ++s) {
+            if (slots[s].active) continue;
+            uint32_t tid = next_trial++;
+            bench_trial_state_t *ts = &slots[s];
+            memset(ts, 0, sizeof(*ts));
+            ts->trial_idx = tid;
+            ts->k_secret  = trial_keys[tid];
+            ts->rng       = 0x71c9e2a4b8d0f531ULL ^ ((uint64_t)tid * 0x9e3779b97f4a7c15ULL)
+                          ^ (use_blinded_cohorts ? 0xdeadbeef12345678ULL : 0x12345678deadbeefULL);
+
+            kng_fe256_t k_fe;
+            kng_fe_zero(&k_fe);
+            k_fe.d[0] = (uint32_t)(ts->k_secret & 0xFFFFFFFFULL);
+            k_fe.d[1] = (uint32_t)(ts->k_secret >> 32);
+            kng_scalar_mul_u256(&ts->q_target, &k_fe, &g);
+
+            char pub_hex[68];
+            compress_pubkey_hex(pub_hex, &ts->q_target);
+            kng_affine_t unb_sp[4];
+            if (!kng_build_species_points(unb_sp, pub_hex, base_puz->bit_width) ||
+                !bench_dp_table_init(&ts->dp_table, 256u)) {
+                ok = false;
+                break;
+            }
+
+            int32_t sign_flip = (ref_splitmix64(&ts->rng) & 1ULL) ? 1 : -1;
+            for (uint32_t c = 0u; c < BENCH_COHORTS; ++c) {
+                if (use_blinded_cohorts) {
+                    ts->sigma_m[c] = (c & 1u) ? -sign_flip : sign_flip;
+                    int64_t b_mult = (int64_t)(ref_splitmix64(&ts->rng) % (2ULL * safe_beta_L + 1ULL))
+                                   - (int64_t)safe_beta_L;
+                    if (b_mult == 0) b_mult = (int64_t)(c + 1u);
+                    ts->beta_m[c] = b_mult * (int64_t)base_puz->modulus_L;
+                    char bhex[3][68];
+                    if (!make_blinded_cohort(bhex, &unb_sp[1], ts->sigma_m[c], ts->beta_m[c]) ||
+                        !kng_build_species_points_from_blinded(ts->cohort_sp[c], (const char (*)[68])bhex)) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ts->sigma_m[c] = 1;
+                    ts->beta_m[c]  = 0;
+                    memcpy(ts->cohort_sp[c], unb_sp, sizeof(unb_sp));
+                }
+                bench_spawn_walker_from_sched(&ts->walkers[c], tables, ts->cohort_sp[c], 0u, &ts->rng);
+            }
+            if (!ok) break;
+            ts->active = true;
+            active_trials++;
+        }
+        if (!ok || active_trials == 0u) break;
+
+        /* Gather all active walkers across active trials for 1 batched Montgomery inversion */
+        size_t nw = 0u;
+        for (uint32_t s = 0u; s < batch_n; ++s) {
+            if (!slots[s].active) continue;
+            for (uint32_t c = 0u; c < BENCH_COHORTS; ++c) {
+                const cpu_walker_t *w = &slots[s].walkers[c];
+                uint32_t mode = kng_flag_mode(w->flags);
+                uint32_t esc2 = kng_flag_esc2(w->flags);
+                kng_affine_t jp;
+                jp.inf = 0u;
+                kng_u128_t jmult;
+                if (mode == KNG_MODE_CANON_ESC) {
+                    uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + w->reentry) & 31u;
+                    memcpy(jp.x.d,  lut + 11520u + (size_t)j_idx * 8u, 32);
+                    memcpy(jp.y.d,  lut + 11776u + (size_t)j_idx * 8u, 32);
+                    memcpy(jmult.w, lut + 12032u + (size_t)j_idx * 4u, 16);
+                } else if (esc2 != 0u) {
+                    uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
+                    memcpy(jp.x.d,  lut + 10240u + (size_t)j_idx * 8u, 32);
+                    memcpy(jp.y.d,  lut + 10752u + (size_t)j_idx * 8u, 32);
+                    memcpy(jmult.w, lut + 11264u + (size_t)j_idx * 4u, 16);
+                } else {
+                    uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
+                    memcpy(jp.x.d,  lut + 0u     + (size_t)j_idx * 8u, 32);
+                    memcpy(jp.y.d,  lut + 4096u  + (size_t)j_idx * 8u, 32);
+                    memcpy(jmult.w, lut + 8192u  + (size_t)j_idx * 4u, 16);
+                }
+                jp_arr[nw] = jp;
+                jm_arr[nw] = jmult;
+                kng_fe_sub(&dx_arr[nw], &jp.x, &w->wx);
+                kng_fe_sub(&dy_arr[nw], &jp.y, &w->wy);
+                w_slot_idx[nw] = s;
+                w_coh_idx[nw]  = c;
+                nw++;
+            }
+        }
+
+        bench_batch_inv_inplace(inv_arr, dx_arr, pref_arr, nw);
+
+        for (size_t i = 0u; i < nw; ++i) {
+            uint32_t s = w_slot_idx[i];
+            uint32_t c = w_coh_idx[i];
+            bench_trial_state_t *ts = &slots[s];
+            if (!ts->active) continue;
+
+            cpu_walker_t *w = &ts->walkers[c];
+            kng_affine_t nxt;
+            if (kng_fe_is_zero(&dx_arr[i])) {
+                kng_affine_t cur = { w->wx, w->wy, 0u };
+                kng_affine_add(&nxt, &cur, &jp_arr[i]);
+            } else {
+                kng_fe256_t lam, x3, y3, t;
+                kng_fe_mul(&lam, &dy_arr[i], &inv_arr[i]);
+                kng_fe_sqr(&x3, &lam);
+                kng_fe_sub(&x3, &x3, &w->wx);
+                kng_fe_sub(&x3, &x3, &jp_arr[i].x);
+                kng_fe_sub(&t, &w->wx, &x3);
+                kng_fe_mul(&y3, &lam, &t);
+                kng_fe_sub(&y3, &y3, &w->wy);
+                nxt.x = x3;
+                nxt.y = y3;
+                nxt.inf = 0u;
+            }
+
+            ts->steps++;
+            if (nxt.inf) {
+                double tau = (double)ts->steps / base_puz->expected_ops;
+                uint32_t stg = kng_stage_for_tau(tables, tau);
+                bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
+                continue;
+            }
+
+            bench_finish_walker_step(w, &nxt, &jm_arr[i]);
+
+            if (w->trl >= max_trail_ticks) {
+                double tau = (double)ts->steps / base_puz->expected_ops;
+                uint32_t stg = kng_stage_for_tau(tables, tau);
+                bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
+                continue;
+            }
+
+            if (kng_is_thresh_hit(&w->wx, base_puz->dp_thresh_hi, base_puz->dp_thresh_lo)) {
+                uint32_t eps_neg = kng_flag_eps_neg(w->flags);
+                int32_t  a0      = kng_flag_a0(w->flags);
+                int32_t  a_c     = eps_neg ? -a0 : a0;
+                kng_s192_t s_192;
+                kng_s192_reconstruct(&s_192, &w->s0, eps_neg, &w->delta_l, base_puz->modulus_L);
+                int64_t s_c = 0;
+                if (s192_to_i64_checked(&s_192, &s_c)) {
+                    /* Quotient canonicalization matching pool_client.c */
+                    if (a_c < 0 || (a_c == 0 && s_c < 0)) {
+                        a_c = -a_c;
+                        s_c = -s_c;
+                    }
+                    int32_t a_true = a_c * ts->sigma_m[c];
+                    int64_t s_true = s_c + (int64_t)a_c * ts->beta_m[c];
+                    ts->dps_collected++;
+                    bool solved = false;
+                    if (!bench_dp_table_insert_and_check(
+                            &ts->dp_table, &w->wx, a_true, s_true,
+                            base_puz->bit_width, &ts->q_target, ts->k_secret, &solved)) {
+                        ok = false;
+                        break;
+                    }
+                    if (solved) {
+                        out_res->steps_per_trial[ts->trial_idx] = ts->steps;
+                        out_res->solved_count++;
+                        out_res->total_dps += ts->dps_collected;
+                        bench_dp_table_free(&ts->dp_table);
+                        ts->active = false;
+                        active_trials--;
+                        continue;
+                    }
+                }
+                double tau = (double)ts->steps / base_puz->expected_ops;
+                uint32_t stg = kng_stage_for_tau(tables, tau);
+                bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
+            }
+        }
+        if (!ok) break;
+    }
+
+    double t1 = bench_monotonic_ms();
+    out_res->wall_ms = t1 - t0;
+
+    for (uint32_t s = 0u; s < batch_n; ++s) {
+        if (slots[s].active) bench_dp_table_free(&slots[s].dp_table);
+    }
+    free(slots); free(dx_arr); free(dy_arr); free(inv_arr); free(pref_arr);
+    free(jp_arr); free(jm_arr); free(w_slot_idx); free(w_coh_idx);
+
+    if (!ok || out_res->solved_count != trials) return false;
+
+    uint64_t *sorted = (uint64_t *)malloc(trials * sizeof(uint64_t));
+    if (!sorted) return false;
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < trials; ++i) {
+        sorted[i] = out_res->steps_per_trial[i];
+        sum += (double)out_res->steps_per_trial[i];
+    }
+    qsort(sorted, trials, sizeof(uint64_t), cmp_u64_asc);
+    double med = (trials & 1u)
+        ? (double)sorted[trials / 2u]
+        : 0.5 * ((double)sorted[trials / 2u - 1u] + (double)sorted[trials / 2u]);
+    free(sorted);
+
+    double sqrt_n = pow(2.0, 0.5 * (double)(base_puz->bit_width - 1u));
+    out_res->mean_steps   = sum / (double)trials;
+    out_res->median_steps = med;
+    out_res->mean_keff    = out_res->mean_steps / sqrt_n;
+    out_res->median_keff  = out_res->median_steps / sqrt_n;
+    return true;
+}
+
+static int run_bench_solve(const char *k13_path, uint32_t trials, uint32_t bit_width) {
+    if (trials < 1u || trials > 512u || bit_width < 28u || bit_width > 44u) {
+        fprintf(stderr, "[bench-solve] Invalid args: trials=%u (1..512), bit_width=%u (28..44)\n",
+                trials, bit_width);
+        return 2;
+    }
+
+    kng_puzzle_config_t puz;
+    kng_puzzle_default_140(&puz);
+    puz.bit_width          = bit_width;
+    /* Scale dp_shift and jump max_mult so L_DP << max_mult << N/L (matches Puzzle #140's
+     * cycle-free random-walk regime where trails hit DPs cleanly without self-looping). */
+    double dp_sh           = 0.5 * (double)bit_width - 11.0;
+    if (dp_sh < 6.0) dp_sh = 6.0;
+    puz.dp_shift           = dp_sh;
+    double n_val           = pow(2.0, (double)(bit_width - 1u));
+    double sqrt_ldp        = pow(2.0, 0.5 * dp_sh);
+    double target_bar      = n_val / (16.0 * sqrt_ldp);
+    uint64_t mm            = (uint64_t)llround((2.0 * target_bar) / (double)puz.modulus_L);
+    if (mm < 4096ULL) mm = 4096ULL;
+    puz.has_universal_jump    = true;
+    puz.universal_max_mult_hi = 0ULL;
+    puz.universal_max_mult_lo = mm;
+    puz.universal_seed        = KNG_UNIVERSAL_JUMP_SEED ^ ((uint64_t)bit_width << 16);
+    double thresh64        = pow(2.0, 64.0 - puz.dp_shift);
+    puz.dp_thresh_hi       = (uint32_t)(thresh64 / 4294967296.0);
+    puz.dp_thresh_lo       = (uint32_t)(thresh64 - (double)puz.dp_thresh_hi * 4294967296.0);
+    double sqrt_n          = pow(2.0, 0.5 * (double)(bit_width - 1u));
+    puz.expected_ops       = 0.9937 * sqrt_n;
+
+    /* Generate paired random secret keys in [2^(b-1), 2^b - 1] */
+    uint64_t *keys = (uint64_t *)malloc(trials * sizeof(uint64_t));
+    if (!keys) return 1;
+    uint64_t key_rng = 0x20261208b7c00140ULL ^ ((uint64_t)bit_width << 16) ^ (uint64_t)trials;
+    uint64_t base_k = 1ULL << (bit_width - 1u);
+    uint64_t mask_k = base_k - 1ULL;
+    for (uint32_t i = 0u; i < trials; ++i) {
+        keys[i] = base_k | (ref_splitmix64(&key_rng) & mask_k);
+    }
+
+    /* Build Design XIII K13B tables once per policy (tame-heavy vs balanced) */
+    kng_tables_t tbl_th, tbl_bal;
+    if (!kng_build_tables_from_file_with_blinded(&tbl_th, &puz, k13_path, "tame-heavy", NULL) ||
+        !kng_build_tables_from_file_with_blinded(&tbl_bal, &puz, k13_path, "balanced", NULL)) {
+        fprintf(stderr, "[bench-solve] FAIL: failed to build Design XIII tables\n");
+        free(keys);
+        return 1;
+    }
+
+    printf("=== BTCROO EMPIRICAL SOLVE-SPEED BENCHMARK (Breakthrough #1: Vault-Blinded Targets) ===\n");
+    printf("Config: trials=%u (paired keys) | bit_width=%u (N=2^%u, sqrt(N)=%.0f) | dp_shift=%.1f (L_DP=%.0f) | leases=%u | schedule=%s\n",
+           trials, bit_width, bit_width - 1u, sqrt_n, puz.dp_shift, pow(2.0, puz.dp_shift),
+           BENCH_COHORTS, tbl_bal.meta.from_k13b ? "design-xiii-k13b" : "fallback-flat");
+
+    bench_regime_result_t res_th, res_bl;
+    if (!run_bench_regime(&puz, &tbl_th, keys, trials, false, &res_th)) {
+        fprintf(stderr, "[bench-solve] FAIL: tame-heavy regime failed\n");
+        free(res_th.steps_per_trial);
+        kng_free_tables(&tbl_th);
+        kng_free_tables(&tbl_bal);
+        free(keys);
+        return 1;
+    }
+    if (!run_bench_regime(&puz, &tbl_bal, keys, trials, true, &res_bl)) {
+        fprintf(stderr, "[bench-solve] FAIL: Vault-Blinded balanced regime failed\n");
+        free(res_th.steps_per_trial);
+        free(res_bl.steps_per_trial);
+        kng_free_tables(&tbl_th);
+        kng_free_tables(&tbl_bal);
+        free(keys);
+        return 1;
+    }
+
+    double speedup_mean   = res_th.mean_steps / res_bl.mean_steps;
+    double speedup_median = res_th.median_steps / res_bl.median_steps;
+    double speedup_wall   = res_th.wall_ms / res_bl.wall_ms;
+
+    printf("\n[tame-heavy (legacy live policy, 70%% tame / 30%% wild, unblinded)]\n");
+    printf("  Recovered : %u/%u (100.0%% exact k*G == Q)\n", res_th.solved_count, res_th.total_trials);
+    printf("  Mean      : %.0f steps (K_eff = %.4f * sqrt(N))\n", res_th.mean_steps, res_th.mean_keff);
+    printf("  Median    : %.0f steps (K_eff = %.4f * sqrt(N))\n", res_th.median_steps, res_th.median_keff);
+    printf("  Wall time : %.1f ms (total DPs = %" PRIu64 ")\n", res_th.wall_ms, res_th.total_dps);
+
+    printf("\n[Vault-Blinded balanced (Breakthrough #1, 4 distinct blinded cohorts + Vault unblinding)]\n");
+    printf("  Recovered : %u/%u (100.0%% exact k*G == Q)\n", res_bl.solved_count, res_bl.total_trials);
+    printf("  Mean      : %.0f steps (K_eff = %.4f * sqrt(N))\n", res_bl.mean_steps, res_bl.mean_keff);
+    printf("  Median    : %.0f steps (K_eff = %.4f * sqrt(N))\n", res_bl.median_steps, res_bl.median_keff);
+    printf("  Wall time : %.1f ms (total DPs = %" PRIu64 ")\n", res_bl.wall_ms, res_bl.total_dps);
+
+    printf("\n[Empirical Speedup: Vault-Blinded balanced vs tame-heavy]\n");
+    printf("  Steps speedup (mean)   : %.3fx (K_eff %.4f -> %.4f)\n",
+           speedup_mean, res_th.mean_keff, res_bl.mean_keff);
+    printf("  Steps speedup (median) : %.3fx (K_eff %.4f -> %.4f)\n",
+           speedup_median, res_th.median_keff, res_bl.median_keff);
+    printf("  Wall-clock speedup     : %.3fx (%.1f ms -> %.1f ms)\n",
+           speedup_wall, res_th.wall_ms, res_bl.wall_ms);
+
+    free(res_th.steps_per_trial);
+    free(res_bl.steps_per_trial);
+    kng_free_tables(&tbl_th);
+    kng_free_tables(&tbl_bal);
+    free(keys);
+    return 0;
+}
+
+/* ==================== Test 13: Blackwell Unsigned Subtractive Karatsuba Parity ==================== */
+
+static void bwk_abs_diff128(
+    uint32_t d[4], uint32_t *br_out,
+    const uint32_t xh[4], const uint32_t xl[4]
+) {
+    uint64_t borrow = 0ULL;
+    uint32_t tmp[4];
+    for (int i = 0; i < 4; ++i) {
+        uint64_t rhs = (uint64_t)xl[i] + borrow;
+        uint64_t diff = (uint64_t)xh[i] - rhs;
+        tmp[i] = (uint32_t)diff;
+        borrow = ((uint64_t)xh[i] < rhs) ? 1ULL : 0ULL;
+    }
+    uint32_t br = borrow ? 0xFFFFFFFFu : 0u;
+    /* Exact mirror of PTX: xor _br; add.cc _cf, _br, 1; addc.cc d[i], tmp[i], 0; */
+    uint64_t cf = ((uint64_t)br + 1ULL) >> 32;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t s = (uint64_t)(tmp[i] ^ br) + cf;
+        d[i] = (uint32_t)s;
+        cf = s >> 32;
+    }
+    *br_out = br;
+}
+
+static void bwk_abs_diff64(
+    uint32_t d[2], uint32_t *br_out,
+    const uint32_t xh[2], const uint32_t xl[2]
+) {
+    uint64_t borrow = 0ULL;
+    uint32_t tmp[2];
+    for (int i = 0; i < 2; ++i) {
+        uint64_t rhs = (uint64_t)xl[i] + borrow;
+        uint64_t diff = (uint64_t)xh[i] - rhs;
+        tmp[i] = (uint32_t)diff;
+        borrow = ((uint64_t)xh[i] < rhs) ? 1ULL : 0ULL;
+    }
+    uint32_t br = borrow ? 0xFFFFFFFFu : 0u;
+    uint64_t cf = ((uint64_t)br + 1ULL) >> 32;
+    for (int i = 0; i < 2; ++i) {
+        uint64_t s = (uint64_t)(tmp[i] ^ br) + cf;
+        d[i] = (uint32_t)s;
+        cf = s >> 32;
+    }
+    *br_out = br;
+}
+
+static inline uint64_t bwk_addc64(uint64_t a, uint64_t b, uint64_t cin, uint64_t *cout) {
+    uint64_t s1 = a + b;
+    uint64_t c1 = (s1 < a) ? 1ULL : 0ULL;
+    uint64_t s2 = s1 + cin;
+    uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+    *cout = c1 + c2;
+    return s2;
+}
+
+static bool bwk_mul128_eo(uint32_t z[8], const uint32_t a[4], const uint32_t b[4]) {
+    uint64_t e0 = (uint64_t)a[0] * (uint64_t)b[0];
+    uint64_t e1 = (uint64_t)a[0] * (uint64_t)b[2];
+    uint64_t c = 0ULL, c_chk = 0ULL;
+    e1 = bwk_addc64(e1, (uint64_t)a[2] * (uint64_t)b[0], 0ULL, &c);
+    uint64_t e2 = bwk_addc64((uint64_t)a[2] * (uint64_t)b[2], 0ULL, c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    e1 = bwk_addc64(e1, (uint64_t)a[1] * (uint64_t)b[1], 0ULL, &c);
+    e2 = bwk_addc64(e2, (uint64_t)a[1] * (uint64_t)b[3], c, &c);
+    uint64_t e3 = bwk_addc64((uint64_t)a[3] * (uint64_t)b[3], 0ULL, c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    e2 = bwk_addc64(e2, (uint64_t)a[3] * (uint64_t)b[1], 0ULL, &c);
+    e3 = bwk_addc64(e3, 0ULL, c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    uint64_t o0 = (uint64_t)a[0] * (uint64_t)b[1];
+    uint64_t o1 = (uint64_t)a[0] * (uint64_t)b[3];
+    o0 = bwk_addc64(o0, (uint64_t)a[1] * (uint64_t)b[0], 0ULL, &c);
+    o1 = bwk_addc64(o1, (uint64_t)a[1] * (uint64_t)b[2], c, &c);
+    uint64_t o2 = c;
+
+    o1 = bwk_addc64(o1, (uint64_t)a[2] * (uint64_t)b[1], 0ULL, &c);
+    o2 = bwk_addc64(o2, (uint64_t)a[2] * (uint64_t)b[3], c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    o1 = bwk_addc64(o1, (uint64_t)a[3] * (uint64_t)b[0], 0ULL, &c);
+    o2 = bwk_addc64(o2, (uint64_t)a[3] * (uint64_t)b[2], c, &c);
+    uint32_t o7 = (uint32_t)c;
+
+    z[0] = (uint32_t)e0;
+    uint64_t m = (e0 >> 32) + (uint32_t)o0;                z[1] = (uint32_t)m; m >>= 32;
+    m += (uint32_t)e1 + (o0 >> 32);                        z[2] = (uint32_t)m; m >>= 32;
+    m += (e1 >> 32)   + (uint32_t)o1;                      z[3] = (uint32_t)m; m >>= 32;
+    m += (uint32_t)e2 + (o1 >> 32);                        z[4] = (uint32_t)m; m >>= 32;
+    m += (e2 >> 32)   + (uint32_t)o2;                      z[5] = (uint32_t)m; m >>= 32;
+    m += (uint32_t)e3 + (o2 >> 32);                        z[6] = (uint32_t)m; m >>= 32;
+    m += (e3 >> 32)   + (uint64_t)o7;                      z[7] = (uint32_t)m; m >>= 32;
+    return m == 0ULL;
+}
+
+static bool bwk_mul64(uint32_t z[4], const uint32_t u[2], const uint32_t v[2]) {
+    uint64_t e0 = (uint64_t)u[0] * (uint64_t)v[0];
+    uint64_t e1 = (uint64_t)u[1] * (uint64_t)v[1];
+    uint64_t o0 = (uint64_t)u[0] * (uint64_t)v[1];
+    uint64_t c = 0ULL;
+    o0 = bwk_addc64(o0, (uint64_t)u[1] * (uint64_t)v[0], 0ULL, &c);
+    uint32_t o3 = (uint32_t)c;
+
+    z[0] = (uint32_t)e0;
+    uint64_t m = (e0 >> 32) + (uint32_t)o0;                z[1] = (uint32_t)m; m >>= 32;
+    m += (uint32_t)e1 + (o0 >> 32);                        z[2] = (uint32_t)m; m >>= 32;
+    m += (e1 >> 32)   + (uint64_t)o3;                      z[3] = (uint32_t)m; m >>= 32;
+    return m == 0ULL;
+}
+
+static bool bwk_mul128_k2(uint32_t z[8], const uint32_t x[4], const uint32_t y[4]) {
+    uint32_t dx[2], dy[2], br_x = 0u, br_y = 0u;
+    bwk_abs_diff64(dx, &br_x, x + 2, x);
+    bwk_abs_diff64(dy, &br_y, y + 2, y);
+    uint32_t inv = ~(br_x ^ br_y);
+
+    uint32_t p[4];
+    if (!bwk_mul64(p, dx, dy)) return false;
+    if (!bwk_mul64(z, x, y)) return false;
+    if (!bwk_mul64(z + 4, x + 2, y + 2)) return false;
+
+    uint32_t s[5];
+    uint64_t cf = 0ULL;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t v = (uint64_t)z[i] + (uint64_t)z[i + 4] + cf;
+        s[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    s[4] = (uint32_t)cf;
+
+    cf = ((uint64_t)inv + 1ULL) >> 32;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t v = (uint64_t)s[i] + (uint64_t)(p[i] ^ inv) + cf;
+        s[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    s[4] = (uint32_t)((uint64_t)s[4] + (uint64_t)inv + cf);
+
+    cf = 0ULL;
+    for (int i = 0; i < 5; ++i) {
+        uint64_t v = (uint64_t)z[i + 2] + (uint64_t)s[i] + cf;
+        z[i + 2] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    uint64_t top = (uint64_t)z[7] + cf;
+    z[7] = (uint32_t)top;
+    return (top >> 32) == 0ULL;
+}
+
+static bool bwk_combine256(uint32_t t[16], const uint32_t p[8], uint32_t inv) {
+    uint32_t s[9];
+    uint64_t cf = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = (uint64_t)t[i] + (uint64_t)t[i + 8] + cf;
+        s[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    s[8] = (uint32_t)cf;
+
+    cf = ((uint64_t)inv + 1ULL) >> 32;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = (uint64_t)s[i] + (uint64_t)(p[i] ^ inv) + cf;
+        s[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    s[8] = (uint32_t)((uint64_t)s[8] + (uint64_t)inv + cf);
+
+    cf = 0ULL;
+    for (int i = 0; i < 9; ++i) {
+        uint64_t v = (uint64_t)t[i + 4] + (uint64_t)s[i] + cf;
+        t[i + 4] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    for (int i = 13; i < 16; ++i) {
+        uint64_t v = (uint64_t)t[i] + cf;
+        t[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    return cf == 0ULL;
+}
+
+static bool bwk_mul512_k1(uint32_t t[16], const kng_fe256_t *a, const kng_fe256_t *b) {
+    uint32_t da[4], db[4], br_a = 0u, br_b = 0u;
+    bwk_abs_diff128(da, &br_a, a->d + 4, a->d);
+    bwk_abs_diff128(db, &br_b, b->d + 4, b->d);
+    uint32_t inv = ~(br_a ^ br_b);
+
+    uint32_t p[8];
+    if (!bwk_mul128_eo(p, da, db)) return false;
+    if (!bwk_mul128_eo(t, a->d, b->d)) return false;
+    if (!bwk_mul128_eo(t + 8, a->d + 4, b->d + 4)) return false;
+    return bwk_combine256(t, p, inv);
+}
+
+static bool bwk_mul512_k2(uint32_t t[16], const kng_fe256_t *a, const kng_fe256_t *b) {
+    uint32_t da[4], db[4], br_a = 0u, br_b = 0u;
+    bwk_abs_diff128(da, &br_a, a->d + 4, a->d);
+    bwk_abs_diff128(db, &br_b, b->d + 4, b->d);
+    uint32_t inv = ~(br_a ^ br_b);
+
+    uint32_t p[8];
+    if (!bwk_mul128_k2(p, da, db)) return false;
+    if (!bwk_mul128_k2(t, a->d, b->d)) return false;
+    if (!bwk_mul128_k2(t + 8, a->d + 4, b->d + 4)) return false;
+    return bwk_combine256(t, p, inv);
+}
+
+static bool bwk_sqr128_eo(uint32_t u[8], const uint32_t a[4]) {
+    uint64_t e1 = (uint64_t)a[0] * (uint64_t)a[2];
+    uint64_t e2 = (uint64_t)a[1] * (uint64_t)a[3];
+    uint64_t o0 = (uint64_t)a[0] * (uint64_t)a[1];
+    uint64_t o1 = (uint64_t)a[0] * (uint64_t)a[3];
+    uint64_t c = 0ULL, c_chk = 0ULL;
+    o1 = bwk_addc64(o1, (uint64_t)a[1] * (uint64_t)a[2], 0ULL, &c);
+    uint64_t o2 = bwk_addc64((uint64_t)a[2] * (uint64_t)a[3], 0ULL, c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    uint32_t ol0 = (uint32_t)o0;
+    uint64_t m = (uint32_t)e1 + (o0 >> 32);                uint32_t el1 = (uint32_t)m; m >>= 32;
+    m += (e1 >> 32)   + (uint32_t)o1;                      uint32_t eh1 = (uint32_t)m; m >>= 32;
+    m += (uint32_t)e2 + (o1 >> 32);                        uint32_t el2 = (uint32_t)m; m >>= 32;
+    m += (e2 >> 32)   + (uint32_t)o2;                      uint32_t eh2 = (uint32_t)m; m >>= 32;
+    m += (o2 >> 32);                                       uint32_t e6  = (uint32_t)m; m >>= 32;
+    if (m != 0ULL) return false;
+
+    /* Double upper-tri [1..6] -> [1..7] */
+    m = (uint64_t)ol0 + (uint64_t)ol0;                     ol0 = (uint32_t)m; m >>= 32;
+    m += (uint64_t)el1 + (uint64_t)el1;                    el1 = (uint32_t)m; m >>= 32;
+    m += (uint64_t)eh1 + (uint64_t)eh1;                    eh1 = (uint32_t)m; m >>= 32;
+    m += (uint64_t)el2 + (uint64_t)el2;                    el2 = (uint32_t)m; m >>= 32;
+    m += (uint64_t)eh2 + (uint64_t)eh2;                    eh2 = (uint32_t)m; m >>= 32;
+    m += (uint64_t)e6  + (uint64_t)e6;                     e6  = (uint32_t)m; m >>= 32;
+    uint32_t u7 = (uint32_t)m;
+
+    /* Fused 4 diagonal squares */
+    uint64_t d0 = (uint64_t)a[0] * (uint64_t)a[0];
+    u[0] = (uint32_t)d0;
+    uint64_t w1 = (uint64_t)ol0 + (d0 >> 32);
+    u[1] = (uint32_t)w1;
+    c = w1 >> 32;
+
+    uint64_t q0 = ((uint64_t)eh1 << 32) | (uint64_t)el1;
+    uint64_t q1 = ((uint64_t)eh2 << 32) | (uint64_t)el2;
+    uint64_t q2 = ((uint64_t)u7  << 32) | (uint64_t)e6;
+    q0 = bwk_addc64(q0, (uint64_t)a[1] * (uint64_t)a[1], c, &c);
+    q1 = bwk_addc64(q1, (uint64_t)a[2] * (uint64_t)a[2], c, &c);
+    q2 = bwk_addc64(q2, (uint64_t)a[3] * (uint64_t)a[3], c, &c_chk);
+    if (c_chk != 0ULL) return false;
+
+    u[2] = (uint32_t)q0; u[3] = (uint32_t)(q0 >> 32);
+    u[4] = (uint32_t)q1; u[5] = (uint32_t)(q1 >> 32);
+    u[6] = (uint32_t)q2; u[7] = (uint32_t)(q2 >> 32);
+    return true;
+}
+
+static bool bwk_sqr512_k1(uint32_t u[16], const kng_fe256_t *a) {
+    uint32_t d[4], br_unused = 0u;
+    bwk_abs_diff128(d, &br_unused, a->d + 4, a->d);
+    (void)br_unused;
+
+    uint32_t p[8];
+    if (!bwk_sqr128_eo(p, d)) return false;
+    if (!bwk_sqr128_eo(u, a->d)) return false;
+    if (!bwk_sqr128_eo(u + 8, a->d + 4)) return false;
+
+    uint32_t s[9];
+    uint64_t cf = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = (uint64_t)u[i] + (uint64_t)u[i + 8] + cf;
+        s[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    s[8] = (uint32_t)cf;
+
+    uint64_t borrow = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t rhs = (uint64_t)p[i] + borrow;
+        uint64_t diff = (uint64_t)s[i] - rhs;
+        borrow = ((uint64_t)s[i] < rhs) ? 1ULL : 0ULL;
+        s[i] = (uint32_t)diff;
+    }
+    if ((uint64_t)s[8] < borrow) return false;
+    s[8] -= (uint32_t)borrow;
+
+    cf = 0ULL;
+    for (int i = 0; i < 9; ++i) {
+        uint64_t v = (uint64_t)u[i + 4] + (uint64_t)s[i] + cf;
+        u[i + 4] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    for (int i = 13; i < 16; ++i) {
+        uint64_t v = (uint64_t)u[i] + cf;
+        u[i] = (uint32_t)v;
+        cf = v >> 32;
+    }
+    return cf == 0ULL;
+}
+
+static void bwk_schoolbook_mul512(uint32_t p[16], const kng_fe256_t *a, const kng_fe256_t *b) {
+    memset(p, 0, 16u * sizeof(uint32_t));
+    for (int i = 0; i < 8; ++i) {
+        uint64_t carry = 0ULL;
+        for (int j = 0; j < 8; ++j) {
+            uint64_t prod = (uint64_t)a->d[j] * (uint64_t)b->d[i] + (uint64_t)p[i + j] + carry;
+            p[i + j] = (uint32_t)prod;
+            carry = prod >> 32;
+        }
+        p[i + 8] = (uint32_t)carry;
+    }
+}
+
+static void bwk_reduce512_lazy(kng_fe256_t *out, const uint32_t p[16]) {
+    uint32_t t[8];
+    uint64_t c = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t v = (uint64_t)p[i] + (uint64_t)p[8 + i] * 977ULL + c;
+        t[i] = (uint32_t)v;
+        c = v >> 32;
+    }
+    uint64_t c2 = 0ULL;
+    for (int i = 0; i < 7; ++i) {
+        uint64_t v = (uint64_t)t[i + 1] + (uint64_t)p[8 + i] + c2;
+        t[i + 1] = (uint32_t)v;
+        c2 = v >> 32;
+    }
+    uint64_t carry_top = c + (uint64_t)p[15] + c2;
+    uint64_t c977 = carry_top * 977ULL;
+    uint32_t f0 = (uint32_t)c977;
+    uint32_t f1 = (uint32_t)(c977 >> 32);
+    uint32_t c_lo = (uint32_t)carry_top;
+    uint32_t c_hi = (uint32_t)(carry_top >> 32);
+
+    uint64_t ov = 0ULL;
+    uint64_t s = (uint64_t)t[0] + f0;          t[0] = (uint32_t)s; ov = s >> 32;
+    s = (uint64_t)t[1] + f1 + ov;              t[1] = (uint32_t)s; ov = s >> 32;
+    for (int i = 2; i < 8; ++i) {
+        s = (uint64_t)t[i] + ov;               t[i] = (uint32_t)s; ov = s >> 32;
+    }
+    uint64_t ov2 = 0ULL;
+    s = (uint64_t)t[1] + c_lo;                 t[1] = (uint32_t)s; ov2 = s >> 32;
+    s = (uint64_t)t[2] + c_hi + ov2;           t[2] = (uint32_t)s; ov2 = s >> 32;
+    for (int i = 3; i < 8; ++i) {
+        s = (uint64_t)t[i] + ov2;              t[i] = (uint32_t)s; ov2 = s >> 32;
+    }
+    if ((ov + ov2) != 0ULL) {
+        uint64_t w = (uint64_t)t[0] + 0x3d1ULL; t[0] = (uint32_t)w; w >>= 32;
+        w += (uint64_t)t[1] + 1ULL;             t[1] = (uint32_t)w; w >>= 32;
+        for (int i = 2; i < 8; ++i) {
+            w += (uint64_t)t[i]; t[i] = (uint32_t)w; w >>= 32;
+        }
+    }
+    memcpy(out->d, t, sizeof(t));
+}
+
+static bool bwk_check_pair(const kng_fe256_t *a, const kng_fe256_t *b, const char *tag, int idx) {
+    uint32_t p_ref[16], p_k1[16], p_k2[16];
+    bwk_schoolbook_mul512(p_ref, a, b);
+    if (!bwk_mul512_k1(p_k1, a, b) || memcmp(p_ref, p_k1, sizeof(p_ref)) != 0) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba-1 mul512 mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    if (!bwk_mul512_k2(p_k2, a, b) || memcmp(p_ref, p_k2, sizeof(p_ref)) != 0) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba-2 mul512 mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+
+    /* Solinas 512->256 lazy parity + canonical kng_fe_mul parity */
+    kng_fe256_t r_ref_lazy, r_k1_lazy, r_k2_lazy;
+    bwk_reduce512_lazy(&r_ref_lazy, p_ref);
+    bwk_reduce512_lazy(&r_k1_lazy, p_k1);
+    bwk_reduce512_lazy(&r_k2_lazy, p_k2);
+    if (!kng_fe_eq(&r_ref_lazy, &r_k1_lazy) || !kng_fe_eq(&r_ref_lazy, &r_k2_lazy)) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba lazy Solinas mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    kng_fe256_t a_norm, b_norm, r_host, r_k1_norm;
+    cuda_ref_fe_norm(&a_norm, a);
+    cuda_ref_fe_norm(&b_norm, b);
+    kng_fe_mul(&r_host, &a_norm, &b_norm);
+    cuda_ref_fe_norm(&r_k1_norm, &r_k1_lazy);
+    if (!kng_fe_eq(&r_host, &r_k1_norm)) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba canonical fe_mul mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    return true;
+}
+
+static bool bwk_check_sqr(const kng_fe256_t *a, const char *tag, int idx) {
+    uint32_t u_ref[16], u_k1[16];
+    bwk_schoolbook_mul512(u_ref, a, a);
+    if (!bwk_sqr512_k1(u_k1, a) || memcmp(u_ref, u_k1, sizeof(u_ref)) != 0) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba-1 sqr512 mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    kng_fe256_t r_ref_lazy, r_k1_lazy, a_norm, r_host, r_k1_norm;
+    bwk_reduce512_lazy(&r_ref_lazy, u_ref);
+    bwk_reduce512_lazy(&r_k1_lazy, u_k1);
+    if (!kng_fe_eq(&r_ref_lazy, &r_k1_lazy)) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba-1 sqr lazy Solinas mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    cuda_ref_fe_norm(&a_norm, a);
+    kng_fe_sqr(&r_host, &a_norm);
+    cuda_ref_fe_norm(&r_k1_norm, &r_k1_lazy);
+    if (!kng_fe_eq(&r_host, &r_k1_norm)) {
+        fprintf(stderr, "[FAIL] Blackwell Karatsuba-1 canonical fe_sqr mismatch (%s #%d)\n", tag, idx);
+        return false;
+    }
+    return true;
+}
+
+static int test_blackwell_karatsuba_parity(void) {
+    static const char *ADV_HEX[24] = {
+        "0000000000000000000000000000000000000000000000000000000000000000", /* 0 */
+        "0000000000000000000000000000000000000000000000000000000000000001", /* 1 */
+        "00000000000000000000000000000000000000000000000000000000ffffffff", /* 2^32 - 1 */
+        "0000000000000000000000000000000000000000000000000000000100000000", /* 2^32 */
+        "000000000000000000000000000000000000000000000000ffffffffffffffff", /* 2^64 - 1 */
+        "0000000000000000000000000000000000000000000000010000000000000000", /* 2^64 */
+        "00000000000000000000000000000000ffffffffffffffffffffffffffffffff", /* 2^128 - 1 */
+        "0000000000000000000000000000000100000000000000000000000000000000", /* 2^128 */
+        "ffffffffffffffffffffffffffffffff00000000000000000000000000000000", /* (2^128 - 1) << 128 */
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", /* 2^256 - 1 (lazy max) */
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e", /* p - 1 */
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", /* p (unnormalized) */
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc30", /* p + 1 (unnormalized) */
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe", /* 2^256 - 2 (lazy) */
+        "0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff", /* A_H == A_L, max L2 diff */
+        "ffffffffffffffff0000000000000000ffffffffffffffff0000000000000000", /* A_H == A_L, neg L2 diff */
+        "800000000000000000000000000000007fffffffffffffffffffffffffffffff", /* A_H == A_L + 1 (carry chain) */
+        "7fffffffffffffffffffffffffffffff80000000000000000000000000000000", /* A_H == A_L - 1 (borrow chain) */
+        "00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff", /* alternating even=FF */
+        "ffffffff00000000ffffffff00000000ffffffff00000000ffffffff00000000", /* alternating odd=FF */
+        "8000000080000000800000008000000080000000800000008000000080000000", /* MSB set every limb */
+        "7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff7fffffff", /* 2^31 - 1 every limb */
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", /* Gx */
+        "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"  /* Gy */
+    };
+
+    kng_fe256_t adv[24];
+    for (int i = 0; i < 24; ++i) {
+        if (!kng_fe_from_hex(&adv[i], ADV_HEX[i])) {
+            fprintf(stderr, "[FAIL] Test 12: failed to parse ADV_HEX[%d]\n", i);
+            return 1;
+        }
+    }
+
+    int mul_checked = 0;
+    int sqr_checked = 0;
+    for (int i = 0; i < 24; ++i) {
+        if (!bwk_check_sqr(&adv[i], "adv", i)) return 1;
+        sqr_checked++;
+        for (int j = 0; j < 24; ++j) {
+            if (!bwk_check_pair(&adv[i], &adv[j], "adv", i * 24 + j)) return 1;
+            mul_checked++;
+        }
+    }
+
+    uint64_t rng = 0x5b1a0c4e11f00d25ULL;
+    const int n_prng = 25000;
+    for (int i = 0; i < n_prng; ++i) {
+        kng_fe256_t a, b;
+        for (int w = 0; w < 8; ++w) {
+            a.d[w] = (uint32_t)ref_splitmix64(&rng);
+            b.d[w] = (uint32_t)ref_splitmix64(&rng);
+        }
+        int mode = i % 10;
+        if (mode == 0) {
+            /* Force lazy unnormalized [p, 2^256 - 1] inputs */
+            for (int w = 2; w < 8; ++w) {
+                a.d[w] = 0xFFFFFFFFu;
+                b.d[w] = 0xFFFFFFFFu;
+            }
+            a.d[1] = 0xFFFFFFFEu | (a.d[1] & 1u);
+            b.d[1] = 0xFFFFFFFEu | (b.d[1] & 1u);
+        } else if (mode == 1) {
+            /* Equal halves A_H == A_L (zero top-level diff) */
+            for (int w = 0; w < 4; ++w) a.d[w + 4] = a.d[w];
+        } else if (mode == 2) {
+            /* Equal 64-bit sub-halves inside 128-bit halves */
+            a.d[2] = a.d[0]; a.d[3] = a.d[1];
+            b.d[6] = b.d[4]; b.d[7] = b.d[5];
+        } else if (mode == 3) {
+            /* Sparse 0x00000000 / 0xFFFFFFFF limb stress */
+            uint64_t mask = ref_splitmix64(&rng);
+            for (int w = 0; w < 8; ++w) {
+                if ((mask >> w) & 1ULL) a.d[w] = ((mask >> (w + 8)) & 1ULL) ? 0xFFFFFFFFu : 0u;
+                if ((mask >> (w + 16)) & 1ULL) b.d[w] = ((mask >> (w + 24)) & 1ULL) ? 0xFFFFFFFFu : 0u;
+            }
+        } else if (mode == 4) {
+            /* Near-equal halves (|A_H - A_L| <= 1) to stress full 4-limb borrow/carry */
+            for (int w = 0; w < 4; ++w) a.d[w + 4] = a.d[w];
+            if (a.d[4] > 0u) a.d[4] -= 1u;
+            for (int w = 0; w < 4; ++w) b.d[w + 4] = b.d[w];
+            b.d[4] += 1u;
+        }
+
+        if (!bwk_check_pair(&a, &b, "prng", i)) return 1;
+        mul_checked++;
+        if (!bwk_check_sqr(&a, "prng", i)) return 1;
+        sqr_checked++;
+    }
+
+    printf("[PASS] Test 12: Blackwell Subtractive Karatsuba K1/K2 mul512 (%d pairs) & K1 sqr512 (%d vecs) + Solinas 100%% bit-exact\n",
+           mul_checked, sqr_checked);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
+    bool bench_solve = false;
+    uint32_t bench_trials = 64u;
+    uint32_t bench_bits   = 36u;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-json") == 0) {
             dump_json = true;
         } else if (strcmp(argv[i], "--k13") == 0 && i + 1 < argc) {
             k13_path = argv[++i];
+        } else if (strcmp(argv[i], "--bench-solve") == 0) {
+            bench_solve = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                bench_trials = (uint32_t)strtoul(argv[++i], NULL, 10);
+            }
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                bench_bits = (uint32_t)strtoul(argv[++i], NULL, 10);
+            }
         }
     }
 
     if (dump_json) {
         return test_lut_and_k13b(k13_path, true);
+    }
+    if (bench_solve) {
+        return run_bench_solve(k13_path, bench_trials, bench_bits);
     }
 
     printf("=== BTCROO NATIVE CLIENT PARITY & SAFETY VERIFICATION ===\n");
@@ -1775,9 +3535,11 @@ int main(int argc, char **argv) {
     fails += test_semver_compare();
     fails += test_supervisor_helpers();
     fails += test_v031_hardening();
+    fails += test_vault_blinded_targets();
+    fails += test_blackwell_karatsuba_parity();
 
     if (fails == 0) {
-        printf("=== ALL 11 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 13 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);
