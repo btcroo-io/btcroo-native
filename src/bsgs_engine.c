@@ -750,7 +750,7 @@ static fe64_t fe64_pow_u32x8(fe64_t base, const uint32_t exp[8]) {
     return acc;
 }
 
-/* Native 4x64 Montgomery batch inversion with zero-free fast path */
+/* Native 4x64 Montgomery batch inversion with 4-way ILP zero-free fast path */
 static inline void fe64_batch_inv_scratch(
     fe64_t *out,
     const fe64_t *in,
@@ -760,18 +760,66 @@ static inline void fe64_batch_inv_scratch(
 ) {
     if (n == 0u) return;
     if (!has_zeros) {
-        fe64_t acc = in[0];
+        if (n < 8u) {
+            fe64_t acc = in[0];
+            pref[0] = fe64_one();
+            for (size_t i = 1u; i < n; ++i) {
+                pref[i] = acc;
+                acc = fe64_mul(acc, in[i]);
+            }
+            fe64_t inv_acc = fe64_inv(acc);
+            for (size_t i = n - 1u; i > 0u; --i) {
+                out[i] = fe64_mul(inv_acc, pref[i]);
+                inv_acc = fe64_mul(inv_acc, in[i]);
+            }
+            out[0] = inv_acc;
+            return;
+        }
+
+        const size_t m = n & ~(size_t)3u;
+        fe64_t acc0 = in[0], acc1 = in[1], acc2 = in[2], acc3 = in[3];
         pref[0] = fe64_one();
-        for (size_t i = 1u; i < n; ++i) {
-            pref[i] = acc;
-            acc = fe64_mul(acc, in[i]);
+        pref[1] = fe64_one();
+        pref[2] = fe64_one();
+        pref[3] = fe64_one();
+        for (size_t i = 4u; i < m; i += 4u) {
+            pref[i]      = acc0; acc0 = fe64_mul(acc0, in[i]);
+            pref[i + 1u] = acc1; acc1 = fe64_mul(acc1, in[i + 1u]);
+            pref[i + 2u] = acc2; acc2 = fe64_mul(acc2, in[i + 2u]);
+            pref[i + 3u] = acc3; acc3 = fe64_mul(acc3, in[i + 3u]);
         }
-        fe64_t inv_acc = fe64_inv(acc);
-        for (size_t i = n - 1u; i > 0u; --i) {
-            out[i] = fe64_mul(inv_acc, pref[i]);
-            inv_acc = fe64_mul(inv_acc, in[i]);
+        for (size_t i = m; i < n; ++i) {
+            pref[i] = acc0;
+            acc0 = fe64_mul(acc0, in[i]);
         }
-        out[0] = inv_acc;
+
+        fe64_t p01 = fe64_mul(acc0, acc1);
+        fe64_t p23 = fe64_mul(acc2, acc3);
+        fe64_t tot = fe64_mul(p01, p23);
+        fe64_t inv_tot = fe64_inv(tot);
+        fe64_t inv_01 = fe64_mul(inv_tot, p23);
+        fe64_t inv_23 = fe64_mul(inv_tot, p01);
+        fe64_t inv0 = fe64_mul(inv_01, acc1);
+        fe64_t inv1 = fe64_mul(inv_01, acc0);
+        fe64_t inv2 = fe64_mul(inv_23, acc3);
+        fe64_t inv3 = fe64_mul(inv_23, acc2);
+
+        for (size_t i = n; i > m; --i) {
+            size_t idx = i - 1u;
+            out[idx] = fe64_mul(inv0, pref[idx]);
+            inv0 = fe64_mul(inv0, in[idx]);
+        }
+        for (size_t i = m; i > 4u; i -= 4u) {
+            size_t k = i - 4u;
+            out[k]      = fe64_mul(inv0, pref[k]);      inv0 = fe64_mul(inv0, in[k]);
+            out[k + 1u] = fe64_mul(inv1, pref[k + 1u]); inv1 = fe64_mul(inv1, in[k + 1u]);
+            out[k + 2u] = fe64_mul(inv2, pref[k + 2u]); inv2 = fe64_mul(inv2, in[k + 2u]);
+            out[k + 3u] = fe64_mul(inv3, pref[k + 3u]); inv3 = fe64_mul(inv3, in[k + 3u]);
+        }
+        out[0] = inv0;
+        out[1] = inv1;
+        out[2] = inv2;
+        out[3] = inv3;
         return;
     }
 
