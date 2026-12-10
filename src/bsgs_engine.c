@@ -155,12 +155,6 @@ static void u256_set_pow2(kng_fe256_t *out, uint32_t bit) {
     }
 }
 
-static void u256_set_u64(kng_fe256_t *out, uint64_t v) {
-    kng_fe_zero(out);
-    out->d[0] = (uint32_t)(v & 0xFFFFFFFFULL);
-    out->d[1] = (uint32_t)(v >> 32);
-}
-
 static void u256_add_u128(kng_fe256_t *out, const kng_fe256_t *base, bsgs_u128_t addend) {
     uint32_t rhs[8] = {
         (uint32_t)(addend.lo & 0xFFFFFFFFULL),
@@ -328,6 +322,39 @@ static inline fe64_t fe64_norm(fe64_t r) {
 }
 
 static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    fe64_t out;
+    uint64_t t0, t1, t2, t3, c1, c2;
+    const uint64_t c64 = BSGS_SECP_C64;
+    __asm__ (
+        "adds  %[r0], %[a0], %[b0]\n\t"
+        "adcs  %[r1], %[a1], %[b1]\n\t"
+        "adcs  %[r2], %[a2], %[b2]\n\t"
+        "adcs  %[r3], %[a3], %[b3]\n\t"
+        "adc   %[c1], xzr, xzr\n\t"
+        "adds  %[t0], %[r0], %[c64]\n\t"
+        "adcs  %[t1], %[r1], xzr\n\t"
+        "adcs  %[t2], %[r2], xzr\n\t"
+        "adcs  %[t3], %[r3], xzr\n\t"
+        "adc   %[c2], xzr, xzr\n\t"
+        "orr   %[c1], %[c1], %[c2]\n\t"
+        "cmp   %[c1], #0\n\t"
+        "csel  %[r0], %[t0], %[r0], ne\n\t"
+        "csel  %[r1], %[t1], %[r1], ne\n\t"
+        "csel  %[r2], %[t2], %[r2], ne\n\t"
+        "csel  %[r3], %[t3], %[r3], ne\n\t"
+        : [r0] "=&r" (out.v[0]), [r1] "=&r" (out.v[1]),
+          [r2] "=&r" (out.v[2]), [r3] "=&r" (out.v[3]),
+          [t0] "=&r" (t0), [t1] "=&r" (t1),
+          [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [c1] "=&r" (c1), [c2] "=&r" (c2)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [b0] "r" (b.v[0]), [b1] "r" (b.v[1]), [b2] "r" (b.v[2]), [b3] "r" (b.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    return out;
+#else
     bsgs_u128_nat_t t;
     t = (bsgs_u128_nat_t)a.v[0] + b.v[0]; uint64_t s0 = (uint64_t)t; t >>= 64;
     t += (bsgs_u128_nat_t)a.v[1] + b.v[1]; uint64_t s1 = (uint64_t)t; t >>= 64;
@@ -348,9 +375,36 @@ static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
     out.v[2] = ge ? p2 : s2;
     out.v[3] = ge ? p3 : s3;
     return out;
+#endif
 }
 
 static inline fe64_t fe64_sub(fe64_t a, fe64_t b) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    fe64_t out;
+    uint64_t t0, t1, t2, t3, adj;
+    const uint64_t c64 = BSGS_SECP_C64;
+    __asm__ (
+        "subs  %[t0], %[a0], %[b0]\n\t"
+        "sbcs  %[t1], %[a1], %[b1]\n\t"
+        "sbcs  %[t2], %[a2], %[b2]\n\t"
+        "sbcs  %[t3], %[a3], %[b3]\n\t"
+        "csel  %[adj], %[c64], xzr, cc\n\t"
+        "subs  %[r0], %[t0], %[adj]\n\t"
+        "sbcs  %[r1], %[t1], xzr\n\t"
+        "sbcs  %[r2], %[t2], xzr\n\t"
+        "sbc   %[r3], %[t3], xzr\n\t"
+        : [r0] "=&r" (out.v[0]), [r1] "=&r" (out.v[1]),
+          [r2] "=&r" (out.v[2]), [r3] "=&r" (out.v[3]),
+          [t0] "=&r" (t0), [t1] "=&r" (t1),
+          [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [adj] "=&r" (adj)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [b0] "r" (b.v[0]), [b1] "r" (b.v[1]), [b2] "r" (b.v[2]), [b3] "r" (b.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    return out;
+#else
     uint64_t d0 = a.v[0] - b.v[0];
     uint64_t br = (a.v[0] < b.v[0]) ? 1ULL : 0ULL;
     uint64_t sub1 = b.v[1] + br;
@@ -375,12 +429,203 @@ static inline fe64_t fe64_sub(fe64_t a, fe64_t b) {
     out.v[2] = br3 ? p2 : d2;
     out.v[3] = br3 ? p3 : d3;
     return out;
+#endif
 }
 
 static inline fe64_t fe64_neg(fe64_t a) {
     return fe64_sub(fe64_zero(), a);
 }
 
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#define BSGS_ARM64_REDUCE512_ASM \
+    "mul   %[lo], %[t4], %[c64]\n\t" \
+    "mul   %[hi], %[t5], %[c64]\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adcs  %[t1], %[t1], %[hi]\n\t" \
+    "mul   %[lo], %[t6], %[c64]\n\t" \
+    "mul   %[hi], %[t7], %[c64]\n\t" \
+    "adcs  %[t2], %[t2], %[lo]\n\t" \
+    "adcs  %[t3], %[t3], %[hi]\n\t" \
+    "adc   %[r4], xzr, xzr\n\t" \
+    "umulh %[lo], %[t4], %[c64]\n\t" \
+    "umulh %[hi], %[t5], %[c64]\n\t" \
+    "adds  %[t1], %[t1], %[lo]\n\t" \
+    "adcs  %[t2], %[t2], %[hi]\n\t" \
+    "umulh %[lo], %[t6], %[c64]\n\t" \
+    "umulh %[hi], %[t7], %[c64]\n\t" \
+    "adcs  %[t3], %[t3], %[lo]\n\t" \
+    "adc   %[r4], %[r4], %[hi]\n\t" \
+    "mul   %[lo], %[r4], %[c64]\n\t" \
+    "umulh %[hi], %[r4], %[c64]\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adcs  %[t1], %[t1], %[hi]\n\t" \
+    "adcs  %[t2], %[t2], xzr\n\t" \
+    "adcs  %[t3], %[t3], xzr\n\t" \
+    "csel  %[lo], %[c64], xzr, cs\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adcs  %[t1], %[t1], xzr\n\t" \
+    "adcs  %[t2], %[t2], xzr\n\t" \
+    "adcs  %[t3], %[t3], xzr\n\t" \
+    "adds  %[t4], %[t0], %[c64]\n\t" \
+    "adcs  %[t5], %[t1], xzr\n\t" \
+    "adcs  %[t6], %[t2], xzr\n\t" \
+    "adcs  %[t7], %[t3], xzr\n\t" \
+    "csel  %[t0], %[t4], %[t0], cs\n\t" \
+    "csel  %[t1], %[t5], %[t1], cs\n\t" \
+    "csel  %[t2], %[t6], %[t2], cs\n\t" \
+    "csel  %[t3], %[t7], %[t3], cs\n\t"
+
+static inline fe64_t fe64_mul(fe64_t a, fe64_t b) {
+    fe64_t out;
+    uint64_t t4, t5, t6, t7, lo, hi, r4;
+    const uint64_t c64 = BSGS_SECP_C64;
+    __asm__ (
+        /* Row 0: a0 * b */
+        "mul   %[t0], %[a0], %[b0]\n\t"
+        "mul   %[t1], %[a0], %[b1]\n\t"
+        "mul   %[t2], %[a0], %[b2]\n\t"
+        "mul   %[t3], %[a0], %[b3]\n\t"
+        "umulh %[lo], %[a0], %[b0]\n\t"
+        "umulh %[hi], %[a0], %[b1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "umulh %[lo], %[a0], %[b2]\n\t"
+        "umulh %[hi], %[a0], %[b3]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adc   %[t4], %[hi], xzr\n\t"
+        /* Row 1: a1 * b */
+        "mul   %[lo], %[a1], %[b0]\n\t"
+        "mul   %[hi], %[a1], %[b1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "mul   %[lo], %[a1], %[b2]\n\t"
+        "mul   %[hi], %[a1], %[b3]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adc   %[t5], xzr, xzr\n\t"
+        "umulh %[lo], %[a1], %[b0]\n\t"
+        "umulh %[hi], %[a1], %[b1]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "umulh %[lo], %[a1], %[b2]\n\t"
+        "umulh %[hi], %[a1], %[b3]\n\t"
+        "adcs  %[t4], %[t4], %[lo]\n\t"
+        "adc   %[t5], %[t5], %[hi]\n\t"
+        /* Row 2: a2 * b */
+        "mul   %[lo], %[a2], %[b0]\n\t"
+        "mul   %[hi], %[a2], %[b1]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[b2]\n\t"
+        "mul   %[hi], %[a2], %[b3]\n\t"
+        "adcs  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "adc   %[t6], xzr, xzr\n\t"
+        "umulh %[lo], %[a2], %[b0]\n\t"
+        "umulh %[hi], %[a2], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a2], %[b2]\n\t"
+        "umulh %[hi], %[a2], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[t6], %[hi]\n\t"
+        /* Row 3: a3 * b */
+        "mul   %[lo], %[a3], %[b0]\n\t"
+        "mul   %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "mul   %[lo], %[a3], %[b2]\n\t"
+        "mul   %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adcs  %[t6], %[t6], %[hi]\n\t"
+        "adc   %[t7], xzr, xzr\n\t"
+        "umulh %[lo], %[a3], %[b0]\n\t"
+        "umulh %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "umulh %[lo], %[a3], %[b2]\n\t"
+        "umulh %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t6], %[t6], %[lo]\n\t"
+        "adc   %[t7], %[t7], %[hi]\n\t"
+        BSGS_ARM64_REDUCE512_ASM
+        : [t0] "=&r" (out.v[0]), [t1] "=&r" (out.v[1]),
+          [t2] "=&r" (out.v[2]), [t3] "=&r" (out.v[3]),
+          [t4] "=&r" (t4), [t5] "=&r" (t5),
+          [t6] "=&r" (t6), [t7] "=&r" (t7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [r4] "=&r" (r4)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [b0] "r" (b.v[0]), [b1] "r" (b.v[1]), [b2] "r" (b.v[2]), [b3] "r" (b.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    return out;
+}
+
+static inline fe64_t fe64_sqr(fe64_t a) {
+    fe64_t out;
+    uint64_t t4, t5, t6, t7, lo, hi, r4;
+    const uint64_t c64 = BSGS_SECP_C64;
+    __asm__ (
+        /* Off-diagonal products */
+        "mul   %[t1], %[a0], %[a1]\n\t"
+        "mul   %[t2], %[a0], %[a2]\n\t"
+        "mul   %[t3], %[a0], %[a3]\n\t"
+        "umulh %[lo], %[a0], %[a1]\n\t"
+        "umulh %[hi], %[a0], %[a2]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "umulh %[lo], %[a0], %[a3]\n\t"
+        "adc   %[t4], %[lo], xzr\n\t"
+        "mul   %[lo], %[a1], %[a2]\n\t"
+        "mul   %[hi], %[a1], %[a3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adc   %[t5], xzr, xzr\n\t"
+        "umulh %[lo], %[a1], %[a2]\n\t"
+        "umulh %[hi], %[a1], %[a3]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adc   %[t5], %[t5], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[a3]\n\t"
+        "umulh %[hi], %[a2], %[a3]\n\t"
+        "adds  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[hi], xzr\n\t"
+        /* Double off-diagonal */
+        "adds  %[t1], %[t1], %[t1]\n\t"
+        "adcs  %[t2], %[t2], %[t2]\n\t"
+        "adcs  %[t3], %[t3], %[t3]\n\t"
+        "adcs  %[t4], %[t4], %[t4]\n\t"
+        "adcs  %[t5], %[t5], %[t5]\n\t"
+        "adcs  %[t6], %[t6], %[t6]\n\t"
+        "adc   %[t7], xzr, xzr\n\t"
+        /* Add 4 diagonal squares */
+        "mul   %[t0], %[a0], %[a0]\n\t"
+        "umulh %[lo], %[a0], %[a0]\n\t"
+        "mul   %[hi], %[a1], %[a1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "umulh %[lo], %[a1], %[a1]\n\t"
+        "mul   %[hi], %[a2], %[a2]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a2], %[a2]\n\t"
+        "mul   %[hi], %[a3], %[a3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adcs  %[t6], %[t6], %[hi]\n\t"
+        "umulh %[lo], %[a3], %[a3]\n\t"
+        "adc   %[t7], %[t7], %[lo]\n\t"
+        BSGS_ARM64_REDUCE512_ASM
+        : [t0] "=&r" (out.v[0]), [t1] "=&r" (out.v[1]),
+          [t2] "=&r" (out.v[2]), [t3] "=&r" (out.v[3]),
+          [t4] "=&r" (t4), [t5] "=&r" (t5),
+          [t6] "=&r" (t6), [t7] "=&r" (t7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [r4] "=&r" (r4)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    return out;
+}
+#else
 static inline fe64_t fe64_reduce512(const uint64_t t[8]) {
     bsgs_u128_nat_t acc;
     acc  = (bsgs_u128_nat_t)t[4] * BSGS_SECP_C64 + t[0]; uint64_t r0 = (uint64_t)acc; acc >>= 64;
@@ -480,6 +725,7 @@ static inline fe64_t fe64_sqr(fe64_t a) {
 
     return fe64_reduce512(t);
 }
+#endif
 
 /* Bernstein-Yang SafeGCD62 variable-time modular inverse mod secp256k1 p */
 #define BSGS_M62_MASK 0x3FFFFFFFFFFFFFFFULL
@@ -978,6 +1224,63 @@ static void batch_jac64_to_aff64(aff64_t *out, const jac64_t *in, size_t n) {
     free(zs); free(invs); free(pref);
 }
 
+static inline uint32_t bsgs_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#else
+    uint32_t c = 0u;
+    while ((x & 1ULL) == 0ULL) { x >>= 1; ++c; }
+    return c;
+#endif
+}
+
+static inline jac64_t jac64_add_u64_pow(jac64_t acc, const aff64_t pow64[64], uint64_t mult) {
+    while (mult != 0ULL) {
+        uint32_t tz = bsgs_ctz64(mult);
+        acc = jac64_madd(acc, pow64[tz]);
+        mult &= (mult - 1ULL);
+    }
+    return acc;
+}
+
+static void build_pow64_table(aff64_t out[64], aff64_t base) {
+    jac64_t jp[64];
+    jp[0].x   = base.x;
+    jp[0].y   = base.y;
+    jp[0].z   = fe64_one();
+    jp[0].inf = base.inf;
+    for (uint32_t bit = 1u; bit < 64u; ++bit) {
+        jp[bit] = jac64_double(jp[bit - 1u]);
+    }
+    batch_jac64_to_aff64(out, jp, 64u);
+}
+
+static aff64_t aff64_scalar_mul_u64(aff64_t base, uint64_t k) {
+    if (k == 0ULL || base.inf) {
+        aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
+        return inf;
+    }
+    if (k == 1ULL) return base;
+    uint32_t top = 63u;
+    while (top > 0u && ((k >> top) & 1ULL) == 0ULL) --top;
+    jac64_t acc = { base.x, base.y, fe64_one(), 0u };
+    for (int32_t bit = (int32_t)top - 1; bit >= 0; --bit) {
+        acc = jac64_double(acc);
+        if ((k >> (uint32_t)bit) & 1ULL) {
+            acc = jac64_madd(acc, base);
+        }
+    }
+    if (acc.inf || fe64_is_zero(acc.z)) {
+        aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
+        return inf;
+    }
+    fe64_t iz  = fe64_inv(acc.z);
+    fe64_t iz2 = fe64_sqr(iz);
+    fe64_t iz3 = fe64_mul(iz2, iz);
+    aff64_t out = { fe64_mul(acc.x, iz2), fe64_mul(acc.y, iz3), 0u };
+    return out;
+}
+
 /* ============================================================================
  * Round 5 Theorem U3.1: Cubic-Rescaled Completed-Square Weierstrass x-Only
  * Differential Addition (3M + 1S = 3.8000 M-equiv/step)
@@ -1000,14 +1303,16 @@ bool bsgs_cubic_stride_init(bsgs_cubic_stride_t *out, uint64_t stride_S, bool re
     memset(out, 0, sizeof(*out));
 
     kng_affine_t G, J;
-    kng_fe256_t s_fe;
     kng_secp_gen_g(&G);
-    u256_set_u64(&s_fe, stride_S);
-    kng_scalar_mul_u256(&J, &s_fe, &G);
-    if (J.inf || kng_fe_is_zero(&J.y)) return false;
+    aff64_t J64 = aff64_scalar_mul_u64(aff64_from_kng(&G), stride_S);
+    if (J64.inf || fe64_is_zero(J64.y)) return false;
 
-    fe64_t jx = fe64_from_fe256(&J.x);
-    fe64_t jy = fe64_from_fe256(&J.y);
+    J.inf = 0u;
+    fe64_to_fe256(&J.x, J64.x);
+    fe64_to_fe256(&J.y, J64.y);
+
+    fe64_t jx = J64.x;
+    fe64_t jy = J64.y;
 
     /* w = 4 * b^2 mod p */
     fe64_t b2 = fe64_sqr(jy);
@@ -1678,20 +1983,21 @@ typedef struct {
     pthread_mutex_t     shard_mu[BSGS_MAX_SHARDS];
     pthread_mutex_t     result_mu;
 #endif
+    aff64_t             j_pow64[64];
 } bsgs_ctx_t;
 
-static inline aff64_t rescale_point_to_zw64(
-    const kng_affine_t *in,
+static inline aff64_t rescale_aff64_to_zw64(
+    aff64_t in,
     fe64_t inv_gamma,
     fe64_t inv_sigma3
 ) {
-    if (in->inf) {
+    if (in.inf) {
         aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
         return inf;
     }
     aff64_t out;
-    out.x   = fe64_mul(fe64_from_fe256(&in->x), inv_gamma);
-    out.y   = fe64_mul(fe64_from_fe256(&in->y), inv_sigma3);
+    out.x   = fe64_mul(in.x, inv_gamma);
+    out.y   = fe64_mul(in.y, inv_sigma3);
     out.inf = 0u;
     return out;
 }
@@ -2140,37 +2446,47 @@ static void *giant_worker_fn(void *arg_ptr) {
     const bsgs_cubic_stride64_t st64 = ctx->stride64;
     const aff64_t p_base64 = aff64_from_kng(&ctx->P_base);
 
-    /* Precompute 64 powers of J = S * G for O(log j) lane initialization */
-    aff64_t j_pow[64];
-    {
-        jac64_t jp[64];
-        jp[0].x   = st64.J.x;
-        jp[0].y   = st64.J.y;
-        jp[0].z   = fe64_one();
-        jp[0].inf = st64.J.inf;
-        for (uint32_t bit = 1u; bit < 64u; ++bit) {
-            jp[bit] = jac64_double(jp[bit - 1u]);
-        }
-        batch_jac64_to_aff64(j_pow, jp, 64u);
+    /* Compute initial P_{i, 0} = P_base + j0[i]*J and P_{i, 1} = P_{i, 0} + J
+     * incrementally using shared ctx->j_pow64 and a single 3-point step precompute. */
+    const uint64_t lane_q = my_giants / (uint64_t)B;
+    jac64_t inf_jac = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+    jac64_t base_jac = inf_jac;
+    if (!p_base64.inf) {
+        base_jac.x = p_base64.x;
+        base_jac.y = p_base64.y;
+        base_jac.inf = 0u;
     }
+    jac64_t step_jacs[3];
+    aff64_t step_affs[3];
+    step_jacs[0] = jac64_add_u64_pow(base_jac, ctx->j_pow64, lane_j0[0]);
+    step_jacs[1] = (lane_q > 0ULL) ? jac64_add_u64_pow(inf_jac, ctx->j_pow64, lane_q) : inf_jac;
+    if (lane_q > 0ULL) {
+        step_jacs[2] = jac64_madd(step_jacs[1], st64.J);
+    } else {
+        step_jacs[2].x = st64.J.x;
+        step_jacs[2].y = st64.J.y;
+        step_jacs[2].z = fe64_one();
+        step_jacs[2].inf = st64.J.inf;
+    }
+    batch_jac64_to_aff64(step_affs, step_jacs, 3u);
 
-    /* Compute initial P_{i, 0} = P_base + j0[i]*J and P_{i, 1} = P_{i, 0} + J in 1 batch inv */
+    jac64_t cur = inf_jac;
+    if (!step_affs[0].inf) {
+        cur.x = step_affs[0].x;
+        cur.y = step_affs[0].y;
+        cur.inf = 0u;
+    }
     for (size_t i = 0u; i < B; ++i) {
-        jac64_t acc;
-        if (p_base64.inf) {
-            acc.x = fe64_zero(); acc.y = fe64_zero(); acc.z = fe64_one(); acc.inf = 1u;
-        } else {
-            acc.x = p_base64.x; acc.y = p_base64.y; acc.z = fe64_one(); acc.inf = 0u;
-        }
-        uint64_t mult = lane_j0[i];
-        for (uint32_t bit = 0u; bit < 64u && mult != 0ULL; ++bit) {
-            if (mult & 1ULL) {
-                acc = jac64_madd(acc, j_pow[bit]);
+        if (i > 0u) {
+            uint64_t delta = lane_j0[i] - lane_j0[i - 1u];
+            if (delta == lane_q) {
+                if (lane_q > 0ULL) cur = jac64_madd(cur, step_affs[1]);
+            } else {
+                cur = jac64_madd(cur, step_affs[2]);
             }
-            mult >>= 1;
         }
-        init_jacs[2u * i] = acc;
-        init_jacs[2u * i + 1u] = jac64_madd(acc, st64.J);
+        init_jacs[2u * i] = cur;
+        init_jacs[2u * i + 1u] = jac64_madd(cur, st64.J);
     }
     batch_jac64_to_aff64(init_affs, init_jacs, 2u * B);
 
@@ -2531,34 +2847,8 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     const fe64_t inv_gamma64  = ctx.stride64.inv_gamma;
     const fe64_t inv_sigma364 = fe64_from_fe256(&ctx.stride.inv_sigma3);
 
-    {
-        kng_affine_t step_aff;
-        kng_fe256_t sc;
-        for (uint32_t r = 0u; r < ctx.d_tree; ++r) {
-            u256_set_u64(&sc, (uint64_t)ctx.pow3[r]);
-            kng_scalar_mul_u256(&step_aff, &sc, &ctx.G);
-            ctx.steps_zw64[r] = rescale_point_to_zw64(&step_aff, inv_gamma64, inv_sigma364);
-        }
-        u256_set_u64(&sc, (uint64_t)ctx.W_block);
-        kng_scalar_mul_u256(&step_aff, &sc, &ctx.G);
-        ctx.block_step_zw64 = rescale_point_to_zw64(&step_aff, inv_gamma64, inv_sigma364);
-
-        jac64_t bjac[BSGS_BABY_CHUNK];
-        aff64_t baff[BSGS_BABY_CHUNK];
-        bjac[0].x   = ctx.block_step_zw64.x;
-        bjac[0].y   = ctx.block_step_zw64.y;
-        bjac[0].z   = fe64_one();
-        bjac[0].inf = ctx.block_step_zw64.inf;
-        for (uint32_t k = 1u; k < BSGS_BABY_CHUNK; ++k) {
-            bjac[k] = jac64_madd(bjac[k - 1u], ctx.block_step_zw64);
-        }
-        batch_jac64_to_aff64(baff, bjac, BSGS_BABY_CHUNK);
-        for (uint32_t k = 0u; k < BSGS_BABY_CHUNK; ++k) {
-            ctx.block_mult_zw64[k] = baff[k];
-        }
-    }
-
-    /* Precompute segment boundaries & starting rescaled root checkpoints */
+    /* Precompute shared doubling tables and segment boundaries & roots in batched Jacobian ops */
+    build_pow64_table(ctx.j_pow64, ctx.stride64.J);
     ctx.seg_blk_start  = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
     ctx.seg_blk_end    = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
     ctx.seg_roots_zw64 = (aff64_t *)malloc((size_t)ctx.n_segments * sizeof(aff64_t));
@@ -2573,15 +2863,46 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
 
     {
         aff64_t g_pow[64];
-        jac64_t gp[64];
-        gp[0].x = fe64_from_fe256(&ctx.G.x);
-        gp[0].y = fe64_from_fe256(&ctx.G.y);
-        gp[0].z = fe64_one();
-        gp[0].inf = 0u;
-        for (uint32_t bit = 1u; bit < 64u; ++bit) {
-            gp[bit] = jac64_double(gp[bit - 1u]);
+        build_pow64_table(g_pow, aff64_from_kng(&ctx.G));
+
+        const uint64_t blk_q = ctx.n_blocks / (uint64_t)ctx.n_segments;
+        jac64_t inf_jac = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+        jac64_t pre_jacs[BSGS_MAX_TREE_DEPTH + 4u];
+        aff64_t pre_affs[BSGS_MAX_TREE_DEPTH + 4u];
+        const size_t idx_block = (size_t)ctx.d_tree;
+        const size_t idx_base0 = (size_t)ctx.d_tree + 1u;
+        const size_t idx_step0 = (size_t)ctx.d_tree + 2u;
+        const size_t idx_step1 = (size_t)ctx.d_tree + 3u;
+
+        for (uint32_t r = 0u; r < ctx.d_tree; ++r) {
+            pre_jacs[r] = jac64_add_u64_pow(inf_jac, g_pow, (uint64_t)ctx.pow3[r]);
         }
-        batch_jac64_to_aff64(g_pow, gp, 64u);
+        pre_jacs[idx_block] = jac64_add_u64_pow(inf_jac, g_pow, (uint64_t)ctx.W_block);
+        pre_jacs[idx_base0] = jac64_add_u64_pow(inf_jac, g_pow, 1ULL + (uint64_t)ctx.half_blk);
+        pre_jacs[idx_step0] = (blk_q > 0ULL)
+            ? jac64_add_u64_pow(inf_jac, g_pow, blk_q * (uint64_t)ctx.W_block)
+            : inf_jac;
+        pre_jacs[idx_step1] = jac64_add_u64_pow(inf_jac, g_pow, (blk_q + 1ULL) * (uint64_t)ctx.W_block);
+        batch_jac64_to_aff64(pre_affs, pre_jacs, (size_t)ctx.d_tree + 4u);
+
+        for (uint32_t r = 0u; r < ctx.d_tree; ++r) {
+            ctx.steps_zw64[r] = rescale_aff64_to_zw64(pre_affs[r], inv_gamma64, inv_sigma364);
+        }
+        ctx.block_step_zw64 = rescale_aff64_to_zw64(pre_affs[idx_block], inv_gamma64, inv_sigma364);
+
+        jac64_t bjac[BSGS_BABY_CHUNK];
+        aff64_t baff[BSGS_BABY_CHUNK];
+        bjac[0].x   = ctx.block_step_zw64.x;
+        bjac[0].y   = ctx.block_step_zw64.y;
+        bjac[0].z   = fe64_one();
+        bjac[0].inf = ctx.block_step_zw64.inf;
+        for (uint32_t k = 1u; k < BSGS_BABY_CHUNK; ++k) {
+            bjac[k] = jac64_madd(bjac[k - 1u], ctx.block_step_zw64);
+        }
+        batch_jac64_to_aff64(baff, bjac, BSGS_BABY_CHUNK);
+        for (uint32_t k = 0u; k < BSGS_BABY_CHUNK; ++k) {
+            ctx.block_mult_zw64[k] = baff[k];
+        }
 
         jac64_t *sjac = (jac64_t *)malloc((size_t)ctx.n_segments * sizeof(jac64_t));
         aff64_t *saff = (aff64_t *)malloc((size_t)ctx.n_segments * sizeof(aff64_t));
@@ -2592,26 +2913,28 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
             snprintf(out->error_msg, sizeof(out->error_msg), "out of memory computing segment roots");
             return false;
         }
+        jac64_t s_cur = inf_jac;
+        if (!pre_affs[idx_base0].inf) {
+            s_cur.x = pre_affs[idx_base0].x;
+            s_cur.y = pre_affs[idx_base0].y;
+            s_cur.inf = 0u;
+        }
         for (uint32_t s = 0u; s < ctx.n_segments; ++s) {
             ctx.seg_blk_start[s] = ((uint64_t)s * ctx.n_blocks) / (uint64_t)ctx.n_segments;
             ctx.seg_blk_end[s]   = ((uint64_t)(s + 1u) * ctx.n_blocks) / (uint64_t)ctx.n_segments;
-            uint64_t scalar = 1ULL + (uint64_t)ctx.half_blk + ctx.seg_blk_start[s] * (uint64_t)ctx.W_block;
-            jac64_t acc = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
-            for (uint32_t bit = 0u; bit < 64u && scalar != 0ULL; ++bit) {
-                if (scalar & 1ULL) acc = jac64_madd(acc, g_pow[bit]);
-                scalar >>= 1;
+            if (s > 0u) {
+                uint64_t delta = ctx.seg_blk_start[s] - ctx.seg_blk_start[s - 1u];
+                if (delta == blk_q) {
+                    if (blk_q > 0ULL) s_cur = jac64_madd(s_cur, pre_affs[idx_step0]);
+                } else {
+                    s_cur = jac64_madd(s_cur, pre_affs[idx_step1]);
+                }
             }
-            sjac[s] = acc;
+            sjac[s] = s_cur;
         }
         batch_jac64_to_aff64(saff, sjac, (size_t)ctx.n_segments);
         for (uint32_t s = 0u; s < ctx.n_segments; ++s) {
-            if (saff[s].inf) {
-                ctx.seg_roots_zw64[s] = saff[s];
-            } else {
-                ctx.seg_roots_zw64[s].x   = fe64_mul(saff[s].x, inv_gamma64);
-                ctx.seg_roots_zw64[s].y   = fe64_mul(saff[s].y, inv_sigma364);
-                ctx.seg_roots_zw64[s].inf = 0u;
-            }
+            ctx.seg_roots_zw64[s] = rescale_aff64_to_zw64(saff[s], inv_gamma64, inv_sigma364);
         }
         free(sjac);
         free(saff);
