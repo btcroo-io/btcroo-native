@@ -23,7 +23,7 @@ extern "C" {
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
 
 #ifndef KNG_NATIVE_CLIENT_VERSION
-#define KNG_NATIVE_CLIENT_VERSION       "0.3.3"
+#define KNG_NATIVE_CLIENT_VERSION       "0.3.4"
 #endif
 #define KNG_VERSION_CHECK_INTERVAL_SEC  3600u
 #define KNG_UPDATE_NOTICE_INTERVAL_SEC  1800u
@@ -342,6 +342,12 @@ bool kng_build_tables_from_file(
 void kng_free_tables(kng_tables_t *tables);
 const uint8_t *kng_embedded_k13_bytes(size_t *out_len);
 uint32_t kng_stage_for_tau(const kng_tables_t *tables, double tau);
+void kng_calibrated_tame_hub_halfwidth(
+    kng_fe256_t *out,
+    uint32_t n_bits,
+    uint32_t dp_shift_x2,
+    uint32_t L
+);
 
 /* Bitcoin Address Validator & SHA-256 API (src/btc_addr.c) */
 void kng_sha256(uint8_t out32[32], const uint8_t *data, size_t len);

@@ -8,6 +8,7 @@
 #  endif
 #endif
 
+#include "bsgs_engine.h"
 #include "ed25519_internal.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
@@ -3493,6 +3494,523 @@ static int test_blackwell_karatsuba_parity(void) {
     return 0;
 }
 
+/* ==================== Test 13: Small-b Shot-Noise Hub Calibration & p140-v3 Parity ==================== */
+
+static int test_small_b_hub_calibration_and_p140_parity(const char *k13_path) {
+    /* (a) Bit-exact Puzzle #140 (b=140, n_bits=139) LUT & Schedule SHA-256 parity */
+    static const char EXPECTED_P140_LUT_SHA[65] =
+        "ff653f34d626a5678ab53d6034bf8c51d8946d7251286a5fadeca0512a78eb7c";
+    static const char EXPECTED_P140_SCHED_SHA[65] =
+        "546f0cf9ad5c96a7b6bbebedead3c3e1e783b5360e3081d8a2fa3a36f113ae43";
+
+    kng_puzzle_config_t p140;
+    kng_puzzle_default_140(&p140);
+    kng_tables_t t140;
+    if (!kng_build_tables_from_file(&t140, &p140, k13_path)) {
+        fprintf(stderr, "[FAIL] Test 13: kng_build_tables_from_file(p140) failed\n");
+        return 1;
+    }
+    char lut_sha[65], sched_sha[65];
+    sha256_hex(lut_sha, (const uint8_t *)t140.lut_words, t140.lut_word_count * sizeof(uint32_t));
+    sha256_hex(sched_sha, (const uint8_t *)t140.sched_words, t140.sched_word_count * sizeof(uint32_t));
+    kng_free_tables(&t140);
+
+    if (strcmp(lut_sha, EXPECTED_P140_LUT_SHA) != 0) {
+        fprintf(stderr, "[FAIL] Test 13: p140 LUT SHA mismatch: got %s expected %s\n",
+                lut_sha, EXPECTED_P140_LUT_SHA);
+        return 1;
+    }
+    if (strcmp(sched_sha, EXPECTED_P140_SCHED_SHA) != 0) {
+        fprintf(stderr, "[FAIL] Test 13: p140 Sched SHA mismatch: got %s expected %s\n",
+                sched_sha, EXPECTED_P140_SCHED_SHA);
+        return 1;
+    }
+
+    /* Verify n_bits >= 55 (55, 64, 139) gives exact N >> 9 bit-for-bit */
+    const uint32_t big_nbits[3] = { 55u, 64u, 139u };
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint32_t nb = big_nbits[i];
+        kng_fe256_t ht, expected;
+        kng_calibrated_tame_hub_halfwidth(&ht, nb, KNG_DP_SHIFT_X2, KNG_MODULUS_L);
+        kng_fe_zero(&expected);
+        uint32_t bit = nb - 9u;
+        expected.d[bit / 32u] = 1u << (bit % 32u);
+        if (!kng_fe_eq(&ht, &expected)) {
+            fprintf(stderr, "[FAIL] Test 13: n_bits=%u did not match exact N>>9\n", nb);
+            return 1;
+        }
+    }
+
+    /* (b) Small b = 32, 36, 40 smooth shot-noise hub expansion */
+    const uint32_t small_b[3] = { 32u, 36u, 40u };
+    const uint32_t dp_x2[3]   = { 12u, 16u, 20u }; /* dp_shift = 6, 8, 10 => K_trails = 2^9.5 */
+    uint64_t ht_vals[3] = { 0ULL, 0ULL, 0ULL };
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint32_t nb = small_b[i] - 1u;
+        kng_fe256_t ht_cal, ht_more_trails;
+        kng_calibrated_tame_hub_halfwidth(&ht_cal, nb, dp_x2[i], KNG_MODULUS_L);
+        kng_calibrated_tame_hub_halfwidth(&ht_more_trails, nb, dp_x2[i] - 4u, KNG_MODULUS_L);
+
+        uint64_t ht64 = ((uint64_t)ht_cal.d[1] << 32) | ht_cal.d[0];
+        uint64_t ht_more64 = ((uint64_t)ht_more_trails.d[1] << 32) | ht_more_trails.d[0];
+        uint64_t n_div_512 = 1ULL << (nb - 9u);
+        uint64_t half_n = 1ULL << (nb - 1u);
+        uint64_t max_ht = (uint64_t)llround((double)half_n * 0.45);
+        uint64_t min_ht = (uint64_t)KNG_MODULUS_L * 64ULL;
+
+        if (ht64 <= n_div_512 || ht64 > max_ht || ht64 < min_ht) {
+            fprintf(stderr, "[FAIL] Test 13: b=%u calibrated H_T=%" PRIu64 " out of expected (%" PRIu64 ", %" PRIu64 "]\n",
+                    small_b[i], ht64, n_div_512, max_ht);
+            return 1;
+        }
+        /* More trails (smaller dp_shift) must smoothly shrink H_T toward N/512 */
+        if (ht_more64 >= ht64 || ht_more64 < n_div_512) {
+            fprintf(stderr, "[FAIL] Test 13: b=%u non-monotonic H_T shrinkage (%" PRIu64 " -> %" PRIu64 ")\n",
+                    small_b[i], ht64, ht_more64);
+            return 1;
+        }
+        ht_vals[i] = ht64;
+
+        /* Verify write_sched_header embeds the calibrated ht192 at header offset 118 */
+        kng_puzzle_config_t syn;
+        kng_puzzle_default_140(&syn);
+        syn.bit_width = small_b[i];
+        syn.dp_shift  = (double)dp_x2[i] * 0.5;
+        syn.has_universal_jump = false;
+        kng_tables_t tsyn;
+        if (!kng_build_tables(&tsyn, &syn, NULL, 0u)) {
+            fprintf(stderr, "[FAIL] Test 13: fallback table build failed for b=%u\n", small_b[i]);
+            return 1;
+        }
+        uint64_t hdr_ht = ((uint64_t)tsyn.sched_words[119u] << 32) | tsyn.sched_words[118u];
+        kng_free_tables(&tsyn);
+        if (hdr_ht != ht64) {
+            fprintf(stderr, "[FAIL] Test 13: b=%u header ht192=%" PRIu64 " != calibrated %" PRIu64 "\n",
+                    small_b[i], hdr_ht, ht64);
+            return 1;
+        }
+    }
+
+    printf("[PASS] Test 13: Small-b Shot-Noise Hub Calibration (p140-v3 SHA-256 bit-exact; b=32/36/40 H_T=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ")\n",
+           ht_vals[0], ht_vals[1], ht_vals[2]);
+    return 0;
+}
+
+/* ==================== Test 14: Sub-70-Bit BSGS + 3M+1S Cubic-Rescaled + Twin-Leaf + Filter ==================== */
+
+typedef struct {
+    const bsgs_cubic_stride_t *stride;
+    kng_affine_t               G;
+    size_t                     checked;
+    bool                       failed;
+} bsgs_tree_parity_ctx_t;
+
+static bool bsgs_tree_parity_cb(const kng_fe256_t *z, int64_t idx, void *user) {
+    bsgs_tree_parity_ctx_t *ctx = (bsgs_tree_parity_ctx_t *)user;
+    kng_fe256_t k_fe, x_rec;
+    kng_fe_zero(&k_fe);
+    k_fe.d[0] = (uint32_t)((uint64_t)idx & 0xFFFFFFFFULL);
+    k_fe.d[1] = (uint32_t)((uint64_t)idx >> 32);
+    kng_affine_t ref;
+    kng_scalar_mul_u256(&ref, &k_fe, &ctx->G);
+    kng_fe_mul(&x_rec, z, &ctx->stride->gamma);
+    if (ref.inf || !kng_fe_eq(&x_rec, &ref.x)) {
+        ctx->failed = true;
+        return true;
+    }
+    ctx->checked++;
+    return false;
+}
+
+static int test_bsgs_engine_and_cubic_xonly_parity(void) {
+    /* 1. Round 5 3M+1S Cubic-Rescaled Completed-Square Weierstrass x-Only Parity */
+    bsgs_cubic_stride_t st;
+    if (!bsgs_cubic_stride_find(&st, 25000ULL, true) || !st.has_sigma) {
+        fprintf(stderr, "[FAIL] Test 14: bsgs_cubic_stride_find failed\n");
+        return 1;
+    }
+
+    /* Cross-check C_tilde against explicit formula (2*a - 9*a^4/(4*b^2)) * gamma^{-1} */
+    {
+        kng_fe256_t b2, four_b2, inv_4b2, a2, a4, nine_a4, frac, two_a, c_j, c_tilde_ref;
+        kng_fe_sqr(&b2, &st.J.y);
+        kng_fe_add(&four_b2, &b2, &b2);
+        kng_fe_add(&four_b2, &four_b2, &four_b2);
+        kng_fe_inv(&inv_4b2, &four_b2);
+        kng_fe_sqr(&a2, &st.J.x);
+        kng_fe_sqr(&a4, &a2);
+        kng_fe_add(&nine_a4, &a4, &a4);      /* 2 */
+        kng_fe_add(&nine_a4, &nine_a4, &nine_a4); /* 4 */
+        kng_fe_add(&nine_a4, &nine_a4, &nine_a4); /* 8 */
+        kng_fe_add(&nine_a4, &nine_a4, &a4); /* 9 */
+        kng_fe_mul(&frac, &nine_a4, &inv_4b2);
+        kng_fe_add(&two_a, &st.J.x, &st.J.x);
+        kng_fe_sub(&c_j, &two_a, &frac);
+        kng_fe_mul(&c_tilde_ref, &c_j, &st.inv_gamma);
+        if (!kng_fe_eq(&c_tilde_ref, &st.C_tilde)) {
+            fprintf(stderr, "[FAIL] Test 14: C_tilde formula mismatch\n");
+            return 1;
+        }
+    }
+
+    kng_affine_t G;
+    kng_secp_gen_g(&G);
+    const size_t B = 64u, STEPS = 32u;
+    kng_fe256_t z_prev[64], z_cur[64], dx[64], inv[64], pref[64];
+    kng_affine_t ref_pts[64];
+    for (size_t i = 0u; i < B; ++i) {
+        kng_fe256_t k;
+        kng_fe_zero(&k);
+        k.d[0] = (uint32_t)(777u + i * 3571u);
+        kng_affine_t p0, p1;
+        kng_scalar_mul_u256(&p0, &k, &G);
+        kng_affine_add(&p1, &p0, &st.J);
+        kng_fe_mul(&z_prev[i], &p0.x, &st.inv_gamma);
+        kng_fe_mul(&z_cur[i], &p1.x, &st.inv_gamma);
+        ref_pts[i] = p1;
+    }
+    for (size_t s = 0u; s < STEPS; ++s) {
+        size_t zeros[64], nz = 0u;
+        bsgs_cubic_xonly_batch_step(z_prev, z_cur, B, &st, dx, inv, pref, zeros, &nz);
+        if (nz != 0u) {
+            fprintf(stderr, "[FAIL] Test 14: unexpected zero denom in 3M+1S test\n");
+            return 1;
+        }
+        for (size_t i = 0u; i < B; ++i) {
+            kng_affine_t nxt;
+            kng_affine_add(&nxt, &ref_pts[i], &st.J);
+            ref_pts[i] = nxt;
+            kng_fe256_t x_rec;
+            kng_fe_mul(&x_rec, &z_cur[i], &st.gamma);
+            if (!kng_fe_eq(&x_rec, &ref_pts[i].x)) {
+                fprintf(stderr, "[FAIL] Test 14: 3M+1S mismatch lane=%zu step=%zu\n", i, s);
+                return 1;
+            }
+        }
+    }
+
+    /* 2. Ternary Signed-Digit Twin-Leaf Baby-Step Tree on Isomorphic E' (243/243 exact) */
+    {
+        const uint32_t d_tree = 5u;
+        const int64_t pow3[6] = { 1, 3, 9, 27, 81, 243 };
+        kng_affine_t steps_zw[5];
+        for (uint32_t r = 0u; r < d_tree; ++r) {
+            kng_fe256_t sc;
+            kng_fe_zero(&sc);
+            sc.d[0] = (uint32_t)pow3[r];
+            kng_affine_t p;
+            kng_scalar_mul_u256(&p, &sc, &G);
+            kng_fe_mul(&steps_zw[r].x, &p.x, &st.inv_gamma);
+            kng_fe_mul(&steps_zw[r].y, &p.y, &st.inv_sigma3);
+            steps_zw[r].inf = 0u;
+        }
+        bsgs_tree_node_t root;
+        kng_fe256_t rc;
+        kng_fe_zero(&rc);
+        rc.d[0] = 122u; /* covers [1..243] */
+        kng_affine_t r_aff;
+        kng_scalar_mul_u256(&r_aff, &rc, &G);
+        kng_fe_mul(&root.pt.x, &r_aff.x, &st.inv_gamma);
+        kng_fe_mul(&root.pt.y, &r_aff.y, &st.inv_sigma3);
+        root.pt.inf = 0u;
+        root.idx = 122;
+
+        bsgs_tree_node_t cur_buf[243], nxt_buf[243];
+        kng_fe256_t tdx[243], tinv[243], tpref[243];
+        bsgs_tree_parity_ctx_t pctx = { &st, G, 0u, false };
+        uint64_t emitted = 0ULL;
+        bsgs_ternary_expand_batch(
+            &root, 1u, d_tree, steps_zw, pow3,
+            cur_buf, nxt_buf, tdx, tinv, tpref,
+            bsgs_tree_parity_cb, &pctx, &emitted
+        );
+        if (pctx.failed || pctx.checked != 243u || emitted != 243ULL) {
+            fprintf(stderr, "[FAIL] Test 14: Ternary Twin-Leaf tree parity failed (checked=%zu emitted=%" PRIu64 ")\n",
+                    pctx.checked, emitted);
+            return 1;
+        }
+    }
+
+    /* 3. Compact Segmented Fingerprint Filter lossless recall across 16/24/32-bit modes */
+    {
+        const uint32_t hints[3] = { 24u, 32u, 40u };
+        for (size_t m = 0u; m < 3u; ++m) {
+            bsgs_seg_filter_t flt;
+            if (!bsgs_seg_filter_init(&flt, 512u, hints[m], 32u)) {
+                fprintf(stderr, "[FAIL] Test 14: filter init failed for hint=%u\n", hints[m]);
+                return 1;
+            }
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                kng_fe256_t z;
+                kng_fe_zero(&z);
+                z.d[0] = i * 2654435761u + 17u;
+                z.d[1] = i ^ 0xA5A55A5Au;
+                z.d[2] = i * 1140071481u;
+                bsgs_seg_filter_insert(&flt, &z, i & 31u);
+            }
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                kng_fe256_t z;
+                kng_fe_zero(&z);
+                z.d[0] = i * 2654435761u + 17u;
+                z.d[1] = i ^ 0xA5A55A5Au;
+                z.d[2] = i * 1140071481u;
+                uint32_t segs[32];
+                size_t nh = bsgs_seg_filter_query(&flt, &z, segs, 32u);
+                bool found_seg = false;
+                for (size_t j = 0u; j < nh; ++j) {
+                    if (segs[j] == (i & 31u)) found_seg = true;
+                }
+                if (!found_seg) {
+                    fprintf(stderr, "[FAIL] Test 14: filter false negative hint=%u idx=%u\n", hints[m], i);
+                    bsgs_seg_filter_free(&flt);
+                    return 1;
+                }
+            }
+            bsgs_seg_filter_free(&flt);
+        }
+    }
+
+    /* 4. End-to-end BSGS solve on Bitcoin Puzzle #28 & #32 + boundary + b>68 rejection */
+    {
+        bsgs_config_t cfg;
+        bsgs_result_t res;
+
+        /* Reject b = 69 & b = 140 */
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", KNG_PUBKEY_COMPRESSED_HEX);
+        cfg.bits = 69u;
+        if (bsgs_solve(&cfg, &res) || strstr(res.error_msg, "Design XIII") == NULL) {
+            fprintf(stderr, "[FAIL] Test 14: b=69 was not rejected cleanly\n");
+            return 1;
+        }
+
+        /* Real Bitcoin Puzzle #28 (k = 0xd916ce8) */
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex),
+                 "03e9e661838a96a65331637e2a3e948dc0756e5009e7cb5c36664d9b72dd18c0a7");
+        cfg.bits = 28u;
+        cfg.threads = 2u;
+        if (!bsgs_solve(&cfg, &res) || strcmp(res.privkey_hex, "d916ce8") != 0) {
+            fprintf(stderr, "[FAIL] Test 14: Puzzle #28 solve failed (%s)\n", res.error_msg);
+            return 1;
+        }
+
+        /* Real Bitcoin Puzzle #32 (k = 0xb862a62e) */
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex),
+                 "0209c58240e50e3ba3f833c82655e8725c037a2294e14cf5d73a5df8d56159de69");
+        cfg.bits = 32u;
+        cfg.threads = 2u;
+        if (!bsgs_solve(&cfg, &res) || strcmp(res.privkey_hex, "b862a62e") != 0) {
+            fprintf(stderr, "[FAIL] Test 14: Puzzle #32 solve failed (%s)\n", res.error_msg);
+            return 1;
+        }
+
+        printf("[PASS] Test 14: Sub-70-Bit BSGS Engine (2048/2048 3M+1S cubic x-only exact, 243/243 E' twin-leaf exact, 16/24/32b filter lossless, Puzzle #28 & #32 solved in %.1f ms @ %.2f B/baby)\n",
+               res.total_ms, res.bytes_per_baby);
+    }
+    return 0;
+}
+
+/* ==================== Test 15: Generalized K13B Modulus Factoring (L = 2^e2 * 3^e3 * 5^e5) ==================== */
+
+static void k13_put_le_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void k13_put_le_f32(uint8_t *p, float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    k13_put_le_u32(p, u);
+}
+
+static void k13_put_le_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static uint8_t *build_synth_k13b(
+    uint32_t L, uint32_t R, uint32_t NbT, uint32_t NbW, uint32_t S, size_t *out_len
+) {
+    uint32_t K = 4u;
+    uint32_t NV = NbT * R + (K - 1u) * NbW * R;
+    size_t n_edges = (size_t)S + 1u;
+    size_t body_off = 64u + n_edges * 4u;
+    size_t stage_bytes = (size_t)K * 4u + (size_t)NV * 2u;
+    size_t total = body_off + (size_t)S * stage_bytes;
+    uint8_t *buf = (uint8_t *)calloc(total, 1u);
+    if (!buf) return NULL;
+
+    k13_put_le_u32(buf + 0u,  KNG_K13B_MAGIC);
+    k13_put_le_u32(buf + 4u,  1u);
+    k13_put_le_u32(buf + 8u,  L);
+    k13_put_le_u32(buf + 12u, R);
+    k13_put_le_u32(buf + 16u, K);
+    k13_put_le_u32(buf + 20u, NbT);
+    k13_put_le_u32(buf + 24u, NbW);
+    k13_put_le_u32(buf + 28u, S);
+    k13_put_le_u32(buf + 32u, NV);
+    k13_put_le_u32(buf + 36u, 0u);
+    k13_put_le_f32(buf + 40u, 1.0f);
+    k13_put_le_f32(buf + 44u, 0.5f);
+    k13_put_le_u32(buf + 48u, 0u);
+    k13_put_le_u32(buf + 52u, 1u);
+    k13_put_le_u32(buf + 56u, 3u);
+    k13_put_le_u32(buf + 60u, 9u);
+
+    for (size_t i = 0u; i < n_edges; ++i) {
+        k13_put_le_f32(buf + 64u + i * 4u, (float)i * 2.5f);
+    }
+    for (uint32_t s = 0u; s < S; ++s) {
+        size_t off = body_off + (size_t)s * stage_bytes;
+        for (uint32_t ia = 0u; ia < K; ++ia) {
+            k13_put_le_f32(buf + off + (size_t)ia * 4u, 0.25f);
+        }
+        size_t q_off = off + (size_t)K * 4u;
+        for (uint32_t i = 0u; i < NV; ++i) {
+            k13_put_le_u16(buf + q_off + (size_t)i * 2u, 32768u);
+        }
+    }
+    *out_len = total;
+    return buf;
+}
+
+static int k13_test_vp(uint32_t x, uint32_t p, int max_e) {
+    if (x == 0u) return max_e;
+    int v = 0;
+    while (v < max_e && (x % p) == 0u) { x /= p; v++; }
+    return v;
+}
+
+static int test_generalized_k13b_modulus_parser(void) {
+    typedef struct {
+        uint32_t L;
+        uint32_t R;
+        int      e2;
+        int      e3;
+        int      e5;
+        bool     full_3prime;
+        uint32_t expected_rflat;
+    } k13_case_t;
+
+    static const k13_case_t CASES[5] = {
+        /* L = 7200 = 2^5*3^2*5^2: Mode 1 (R=18) & Mode 2 (R=54) */
+        {  7200u, 18u, 5, 2, 2, false, 7200u / 9u + 7200u + 7200u / 3u + 7200u / 9u },
+        {  7200u, 54u, 5, 2, 2, true,  4u * 7200u },
+        /* L = 14400 = 2^6*3^2*5^2: Mode 1 (R=21) */
+        { 14400u, 21u, 6, 2, 2, false, 14400u / 9u + 14400u + 14400u / 3u + 14400u / 9u },
+        /* L = 4320 = 2^5*3^3*5^1: Mode 1 (R=12, L3=27) & Mode 2 (R=48) */
+        {  4320u, 12u, 5, 3, 1, false, 4320u / 27u + 4320u + 4320u / 3u + 4320u / 9u },
+        {  4320u, 48u, 5, 3, 1, true,  4u * 4320u }
+    };
+
+    for (size_t ci = 0u; ci < 5u; ++ci) {
+        const k13_case_t *c = &CASES[ci];
+        size_t k13_len = 0u;
+        uint8_t *k13 = build_synth_k13b(c->L, c->R, 1u, 4u, 2u, &k13_len);
+        if (!k13) return 1;
+
+        kng_puzzle_config_t puz;
+        kng_puzzle_default_140(&puz);
+        puz.modulus_L = c->L;
+        puz.has_universal_jump = false;
+
+        kng_tables_t tbl;
+        if (!kng_build_tables(&tbl, &puz, k13, k13_len)) {
+            fprintf(stderr, "[FAIL] Test 15: kng_build_tables failed for L=%u R=%u\n", c->L, c->R);
+            free(k13);
+            return 1;
+        }
+        free(k13);
+
+        size_t snv = (size_t)tbl.meta.S * (size_t)tbl.meta.NV;
+        size_t rflat_off = (size_t)KNG_SCHED_HEADER_WORDS + 2u * snv;
+        uint32_t tot_rflat = tbl.sched_words[124u + 4u * c->R];
+        if (tbl.meta.L != c->L || tbl.meta.R != c->R || tot_rflat != c->expected_rflat ||
+            rflat_off + (size_t)tot_rflat != tbl.sched_word_count) {
+            fprintf(stderr, "[FAIL] Test 15: L=%u R=%u metadata/rflat mismatch (got %u expected %u)\n",
+                    c->L, c->R, tot_rflat, c->expected_rflat);
+            kng_free_tables(&tbl);
+            return 1;
+        }
+
+        /* Verify every residue in rflat maps back to its exact (v2, v5) or (v2, v3, v5) shell */
+        int R2 = c->e2 + 1;
+        int R3 = c->e3 + 1;
+        for (uint32_t ia = 0u; ia < 4u; ++ia) {
+            for (uint32_t d = 0u; d < c->R; ++d) {
+                uint32_t slot = ia * c->R + d;
+                uint32_t lo = tbl.sched_words[124u + slot];
+                uint32_t hi = tbl.sched_words[124u + slot + 1u];
+                for (uint32_t idx = lo; idx < hi; ++idx) {
+                    uint32_t r = tbl.sched_words[rflat_off + idx];
+                    int v2 = k13_test_vp(r, 2u, c->e2);
+                    int v5 = k13_test_vp(r, 5u, c->e5);
+                    uint32_t got_d;
+                    if (c->full_3prime) {
+                        int v3 = k13_test_vp(r, 3u, c->e3);
+                        got_d = (uint32_t)(v2 + R2 * (v3 + R3 * v5));
+                    } else {
+                        got_d = (uint32_t)(v2 + R2 * v5);
+                    }
+                    if (r >= c->L || got_d != d) {
+                        fprintf(stderr, "[FAIL] Test 15: L=%u R=%u ia=%u d=%u bad r=%u (got_d=%u)\n",
+                                c->L, c->R, ia, d, r, got_d);
+                        kng_free_tables(&tbl);
+                        return 1;
+                    }
+                }
+            }
+        }
+        kng_free_tables(&tbl);
+
+        /* Also verify fallback schedule builds cleanly for generalized Mode 1 L=14400 & L=4320 */
+        if (!c->full_3prime && c->L != 7200u) {
+            kng_tables_t fb;
+            if (!kng_build_tables(&fb, &puz, NULL, 0u) || fb.meta.R != c->R) {
+                fprintf(stderr, "[FAIL] Test 15: fallback build failed for L=%u\n", c->L);
+                kng_free_tables(&fb);
+                return 1;
+            }
+            kng_free_tables(&fb);
+        }
+    }
+
+    /* Negative tests: reject non-5-smooth L=10080 (7|L) and invalid R=19 for L=7200 */
+    {
+        size_t len = 0u;
+        uint8_t *bad_L = build_synth_k13b(10080u, 18u, 1u, 4u, 1u, &len);
+        kng_puzzle_config_t puz;
+        kng_puzzle_default_140(&puz);
+        puz.modulus_L = 10080u;
+        puz.has_universal_jump = false;
+        kng_tables_t tbl;
+        bool ok_bad_L = kng_build_tables(&tbl, &puz, bad_L, len);
+        free(bad_L);
+        if (ok_bad_L) {
+            kng_free_tables(&tbl);
+            fprintf(stderr, "[FAIL] Test 15: expected rejection of non-5-smooth L=10080\n");
+            return 1;
+        }
+
+        uint8_t *bad_R = build_synth_k13b(7200u, 19u, 1u, 4u, 1u, &len);
+        puz.modulus_L = 7200u;
+        bool ok_bad_R = kng_build_tables(&tbl, &puz, bad_R, len);
+        free(bad_R);
+        if (ok_bad_R) {
+            kng_free_tables(&tbl);
+            fprintf(stderr, "[FAIL] Test 15: expected rejection of invalid R=19 for L=7200\n");
+            return 1;
+        }
+    }
+
+    printf("[PASS] Test 15: Generalized K13B Modulus Factoring (L=7200/14400/4320 Mode 1 g3-fixed & Mode 2 full-3prime exact, non-5-smooth & invalid R rejected)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -3537,9 +4055,12 @@ int main(int argc, char **argv) {
     fails += test_v031_hardening();
     fails += test_vault_blinded_targets();
     fails += test_blackwell_karatsuba_parity();
+    fails += test_small_b_hub_calibration_and_p140_parity(k13_path);
+    fails += test_bsgs_engine_and_cubic_xonly_parity();
+    fails += test_generalized_k13b_modulus_parser();
 
     if (fails == 0) {
-        printf("=== ALL 13 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 16 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

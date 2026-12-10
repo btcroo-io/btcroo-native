@@ -394,26 +394,64 @@ static bool build_vose_alias(
     return true;
 }
 
+typedef struct {
+    int      e2;
+    int      e3;
+    int      e5;
+    int      L3;
+    int      R2;
+    int      R3;
+    int      R5;
+    uint32_t R_g3; /* Mode 1: (e2 + 1) * (e5 + 1) */
+    uint32_t R_3p; /* Mode 2: (e2 + 1) * (e3 + 1) * (e5 + 1) */
+} k13_mod_factors_t;
+
+static bool factor_modulus_235(uint32_t L, k13_mod_factors_t *out) {
+    if (L == 0u || !out) return false;
+    uint32_t rem = L;
+    int e2 = 0, e3 = 0, e5 = 0;
+    int L3 = 1;
+    while ((rem % 2u) == 0u) { rem /= 2u; e2++; }
+    while ((rem % 3u) == 0u) { rem /= 3u; e3++; L3 *= 3; }
+    while ((rem % 5u) == 0u) { rem /= 5u; e5++; }
+    if (rem != 1u) return false;
+    out->e2   = e2;
+    out->e3   = e3;
+    out->e5   = e5;
+    out->L3   = L3;
+    out->R2   = e2 + 1;
+    out->R3   = e3 + 1;
+    out->R5   = e5 + 1;
+    out->R_g3 = (uint32_t)(out->R2 * out->R5);
+    out->R_3p = (uint32_t)(out->R2 * out->R3 * out->R5);
+    return true;
+}
+
 static void build_residue_offsets(
     int32_t roffs[1024],
     const int32_t *a_arr,
     uint32_t K,
     uint32_t L,
-    int L3,
-    int e2,
-    int e5,
-    int R2,
+    const k13_mod_factors_t *mf,
+    bool full_3prime,
     uint32_t R
 ) {
     memset(roffs, 0, 1024 * sizeof(int32_t));
     for (uint32_t ia = 0; ia < K; ++ia) {
-        int g3 = (ia == 0u) ? L3 : gcd_int(a_arr[ia], L3);
+        int g3 = (ia == 0u) ? mf->L3 : gcd_int(a_arr[ia], mf->L3);
         for (uint32_t r = 0; r < L; ++r) {
-            if ((int)r % g3 == 0) {
-                uint32_t slot = ia * R + (uint32_t)vp_int((int)r, 2, e2)
-                              + (uint32_t)(R2 * vp_int((int)r, 5, e5)) + 1u;
-                if (slot < 1024u) roffs[slot] += 1;
+            if (!full_3prime && ((int)r % g3 != 0)) continue;
+            uint32_t v2 = (uint32_t)vp_int((int)r, 2, mf->e2);
+            uint32_t v5 = (uint32_t)vp_int((int)r, 5, mf->e5);
+            uint32_t d;
+            if (full_3prime) {
+                uint32_t v3 = (uint32_t)vp_int((int)r, 3, mf->e3);
+                d = v2 + (uint32_t)mf->R2 * (v3 + (uint32_t)mf->R3 * v5);
+            } else {
+                d = v2 + (uint32_t)mf->R2 * v5;
             }
+            uint32_t slot = ia * R + d + 1u;
+            if (slot < 1024u) roffs[slot] += 1;
         }
     }
     for (uint32_t i = 1; i <= K * R && i < 1024u; ++i) {
@@ -428,20 +466,25 @@ static void fill_residue_table(
     const int32_t *a_arr,
     uint32_t K,
     uint32_t L,
-    int L3,
-    int e2,
-    int e5,
-    int R2,
+    const k13_mod_factors_t *mf,
+    bool full_3prime,
     uint32_t R
 ) {
     int32_t cur[1024];
     memset(cur, 0, sizeof(cur));
     for (uint32_t ia = 0; ia < K; ++ia) {
-        int g3 = (ia == 0u) ? L3 : gcd_int(a_arr[ia], L3);
+        int g3 = (ia == 0u) ? mf->L3 : gcd_int(a_arr[ia], mf->L3);
         for (uint32_t r = 0; r < L; ++r) {
-            if ((int)r % g3 != 0) continue;
-            uint32_t d = (uint32_t)vp_int((int)r, 2, e2)
-                       + (uint32_t)(R2 * vp_int((int)r, 5, e5));
+            if (!full_3prime && ((int)r % g3 != 0)) continue;
+            uint32_t v2 = (uint32_t)vp_int((int)r, 2, mf->e2);
+            uint32_t v5 = (uint32_t)vp_int((int)r, 5, mf->e5);
+            uint32_t d;
+            if (full_3prime) {
+                uint32_t v3 = (uint32_t)vp_int((int)r, 3, mf->e3);
+                d = v2 + (uint32_t)mf->R2 * (v3 + (uint32_t)mf->R3 * v5);
+            } else {
+                d = v2 + (uint32_t)mf->R2 * v5;
+            }
             uint32_t slot = ia * R + d;
             int32_t pos = roffs[slot] + cur[slot];
             cur[slot]++;
@@ -450,23 +493,59 @@ static void fill_residue_table(
     }
 }
 
+void kng_calibrated_tame_hub_halfwidth(
+    kng_fe256_t *out,
+    uint32_t n_bits,
+    uint32_t dp_shift_x2,
+    uint32_t L
+) {
+    uint64_t min_ht64 = (uint64_t)L * 64ULL;
+    if (n_bits < 55u) {
+        double dp_shift = (double)dp_shift_x2 * 0.5;
+        double exp_trails = 0.5 * (double)n_bits - dp_shift;
+        double frac = 0.45;
+        if (exp_trails > 0.0) {
+            double k_trails = pow(2.0, exp_trails);
+            if (k_trails > 0.0) {
+                frac = 160.0 / k_trails;
+            }
+        }
+        if (frac > 0.45) frac = 0.45;
+        if (frac < (1.0 / 256.0)) frac = 1.0 / 256.0;
+        uint64_t half_n64 = (n_bits > 0u) ? (1ULL << (n_bits - 1u)) : 0ULL;
+        uint64_t ht64 = (uint64_t)llround((double)half_n64 * frac);
+        if (ht64 < min_ht64) ht64 = min_ht64;
+        kng_fe_zero(out);
+        out->d[0] = (uint32_t)(ht64 & 0xFFFFFFFFULL);
+        out->d[1] = (uint32_t)(ht64 >> 32);
+        return;
+    }
+
+    kng_fe256_t N_u256, ht_u256, min_ht;
+    u256_set_pow2(&N_u256, n_bits);
+    u256_shr(&ht_u256, &N_u256, 9u); /* H_T = N / 512 (exact for n_bits >= 55) */
+    kng_fe_zero(&min_ht);
+    min_ht.d[0] = (uint32_t)(min_ht64 & 0xFFFFFFFFULL);
+    min_ht.d[1] = (uint32_t)(min_ht64 >> 32);
+    if (kng_fe_cmp(&ht_u256, &min_ht) <= 0) ht_u256 = min_ht;
+    *out = ht_u256;
+}
+
 static void write_sched_header(
     uint32_t *buf,
     const int32_t *a_arr,
     uint32_t K,
     const int32_t roffs[1024],
     uint32_t n_bits,
+    uint32_t dp_shift_x2,
     uint32_t L,
     uint32_t NbT,
     uint32_t NbW,
     double wild_half_span
 ) {
-    kng_fe256_t N_u256, ht_u256, min_ht, half_N, L_u256;
+    kng_fe256_t N_u256, ht_u256, half_N, L_u256;
     u256_set_pow2(&N_u256, n_bits);
-    u256_shr(&ht_u256, &N_u256, 9u); /* H_T = N / 512 */
-    kng_fe_zero(&min_ht);
-    min_ht.d[0] = L * 64u;
-    if (kng_fe_cmp(&ht_u256, &min_ht) <= 0) ht_u256 = min_ht;
+    kng_calibrated_tame_hub_halfwidth(&ht_u256, n_bits, dp_shift_x2, L);
 
     u256_shr(&half_N, &N_u256, 1u);
     kng_fe_zero(&L_u256);
@@ -557,7 +636,18 @@ static bool build_sched_from_k13(
     uint32_t NV        = read_le_u32(bytes + 32);
     uint32_t tame_mode = read_le_u32(bytes + 36);
 
-    if (L != puzzle->modulus_L || K != 4u || R != 18u) return false;
+    if (L != puzzle->modulus_L || K != 4u) return false;
+    k13_mod_factors_t mf;
+    if (!factor_modulus_235(L, &mf)) return false;
+    bool full_3prime = false;
+    if (R == mf.R_g3) {
+        full_3prime = false;
+    } else if (mf.e3 > 0 && R == mf.R_3p) {
+        full_3prime = true;
+    } else {
+        return false;
+    }
+    if ((uint64_t)K * (uint64_t)R >= 1024ULL) return false;
     if (NbT == 0u || NbT > 65536u || NbW == 0u || NbW > 65536u) return false;
     if (S == 0u || S > 1024u || NV == 0u) return false;
 
@@ -591,7 +681,7 @@ static bool build_sched_from_k13(
     }
 
     int32_t roffs[1024];
-    build_residue_offsets(roffs, a_arr, K, L, 9, 5, 2, 6, R);
+    build_residue_offsets(roffs, a_arr, K, L, &mf, full_3prime, R);
     if (roffs[K * R] < 0) {
         free(tau_edges);
         return false;
@@ -618,7 +708,8 @@ static bool build_sched_from_k13(
         return false;
     }
 
-    write_sched_header(buf, a_arr, K, roffs, puzzle->bit_width - 1u, L, NbT, NbW, wild_half_span);
+    uint32_t dp_shift_x2 = (puzzle->dp_shift > 0.0) ? (uint32_t)llround(puzzle->dp_shift * 2.0) : 0u;
+    write_sched_header(buf, a_arr, K, roffs, puzzle->bit_width - 1u, dp_shift_x2, L, NbT, NbW, wild_half_span);
 
     size_t cursor = body_off;
     uint32_t tame_slots = NbT * R;
@@ -654,7 +745,7 @@ static bool build_sched_from_k13(
     }
 
     fill_residue_table(buf, (size_t)KNG_SCHED_HEADER_WORDS + 2u * snv,
-                       roffs, a_arr, K, L, 9, 5, 2, 6, R);
+                       roffs, a_arr, K, L, &mf, full_3prime, R);
 
     free(weights);
     out->sched_words      = buf;
@@ -683,12 +774,15 @@ static bool build_fallback_sched(
     const char *species_policy
 ) {
     uint32_t L = puzzle->modulus_L;
-    uint32_t R = 18u, K = 4u, NbT = 1u, NbW = 64u, S = 1u;
+    k13_mod_factors_t mf;
+    if (!factor_modulus_235(L, &mf)) return false;
+    uint32_t R = mf.R_g3, K = 4u, NbT = 1u, NbW = 64u, S = 1u;
+    if ((uint64_t)K * (uint64_t)R >= 1024ULL) return false;
     uint32_t NV = NbT * R + (K - 1u) * NbW * R;
     int32_t a_arr[4] = { 0, 1, 3, 9 };
 
     int32_t roffs[1024];
-    build_residue_offsets(roffs, a_arr, K, L, 9, 5, 2, 6, R);
+    build_residue_offsets(roffs, a_arr, K, L, &mf, false, R);
     uint32_t tot_rflat = (uint32_t)roffs[K * R];
     size_t total_words = (size_t)KNG_SCHED_HEADER_WORDS + 2u * (size_t)NV + (size_t)tot_rflat;
 
@@ -702,22 +796,23 @@ static bool build_fallback_sched(
 
     tau_edges[0] = 0.0f;
     tau_edges[1] = 5.0f;
-    write_sched_header(buf, a_arr, K, roffs, puzzle->bit_width - 1u, L, NbT, NbW, wild_half_span);
+    uint32_t dp_shift_x2 = (puzzle->dp_shift > 0.0) ? (uint32_t)llround(puzzle->dp_shift * 2.0) : 0u;
+    write_sched_header(buf, a_arr, K, roffs, puzzle->bit_width - 1u, dp_shift_x2, L, NbT, NbW, wild_half_span);
 
     static const double WILD_W[4] = { 0.0, 0.25, 0.30, 0.19 };
-    static const double WILD_D[4] = { 1.0, 1.0, 3.0, 9.0 };
     for (uint32_t lo = 0; lo < NV; ++lo) {
         if (lo < NbT * R) {
             uint32_t d = lo % R;
             int32_t cnt = roffs[d + 1u] - roffs[d];
-            weights[lo] = (cnt > 0) ? (0.26 * ((double)cnt / ((double)L / 9.0))) : 0.0;
+            weights[lo] = (cnt > 0) ? (0.26 * ((double)cnt / ((double)L / (double)mf.L3))) : 0.0;
         } else {
             uint32_t t = lo - NbT * R;
             uint32_t ia = 1u + t / (NbW * R);
             uint32_t d = (t % (NbW * R)) % R;
             int32_t cnt = roffs[ia * R + d + 1u] - roffs[ia * R + d];
+            double g3_d = (double)gcd_int(a_arr[ia], mf.L3);
             weights[lo] = (cnt > 0)
-                ? ((WILD_W[ia] / (double)NbW) * ((double)cnt / ((double)L / WILD_D[ia])))
+                ? ((WILD_W[ia] / (double)NbW) * ((double)cnt / ((double)L / g3_d)))
                 : 0.0;
         }
     }
@@ -730,7 +825,7 @@ static bool build_fallback_sched(
         return false;
     }
     fill_residue_table(buf, (size_t)KNG_SCHED_HEADER_WORDS + 2u * (size_t)NV,
-                       roffs, a_arr, K, L, 9, 5, 2, 6, R);
+                       roffs, a_arr, K, L, &mf, false, R);
 
     free(weights);
     out->sched_words         = buf;
