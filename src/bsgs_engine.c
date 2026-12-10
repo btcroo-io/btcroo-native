@@ -1863,6 +1863,9 @@ bool bsgs_seg_filter_init(
     if (bits_hint >= 53u && expected_items >= 131072ULL) {
         /* 1.12x load factor (89.3% occupancy, 5.60 B/baby): safe at >500k items/shard */
         slots64 = expected_items + (expected_items * 3ULL + 24ULL) / 25ULL + 64ULL;
+    } else if (bits_hint <= 52u && expected_items >= 131072ULL) {
+        /* 1.33x load factor (75% occupancy, ~6.5 miss probes in 1 cache line) */
+        slots64 = expected_items + (expected_items + 2ULL) / 3ULL + 16ULL;
     } else {
         /* 1.25x load factor (80% occupancy): radix-sharded for contention-free parallel build */
         slots64 = expected_items + (expected_items + 3ULL) / 4ULL + 16ULL;
@@ -2749,27 +2752,87 @@ static void *giant_worker_fn(void *arg_ptr) {
                 }
                 if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
 
-                const uint8_t *fdata = ctx->filter.data;
-                const size_t sb = (size_t)ctx->filter.slot_bytes;
-                for (size_t i = 0u; i < B; ++i) {
-                    if (!lane_active[i]) continue;
-                    filter_hash_fe64(&ctx->filter, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
-                }
-                size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
-                for (size_t i = 0u; i < pf_init; ++i) {
-                    if (lane_active[i]) BSGS_PREFETCH_R(fdata + g_slot[i] * sb);
-                }
-                for (size_t i = 0u; i < B; ++i) {
-                    size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
-                    if (pf < B && lane_active[pf]) {
-                        BSGS_PREFETCH_R(fdata + g_slot[pf] * sb);
+                if (n_zeros == 0u && ctx->filter.slot_bytes == 4u) {
+                    const bsgs_seg_filter_t *flt = &ctx->filter;
+                    const uint32_t *fdata32 = (const uint32_t *)flt->data;
+                    const size_t shard_slots = flt->shard_slots;
+                    const uint32_t seg_bits  = flt->seg_bits;
+                    const uint32_t seg_mask  = (uint32_t)flt->seg_mask;
+
+                    for (size_t i = 0u; i < B; ++i) {
+                        filter_hash_fe64(flt, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
                     }
-                    if (!lane_active[i]) continue;
-                    local_steps++;
-                    if (probe_giant_prehashed(
-                            ctx, z_cur[i], g_shard[i], g_slot[i], g_fp[i],
-                            lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
-                        break;
+                    size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
+                    for (size_t i = 0u; i < pf_init; ++i) {
+                        BSGS_PREFETCH_R(fdata32 + g_slot[i]);
+                    }
+                    bool hit_found = false;
+                    for (size_t i = 0u; i < B; ++i) {
+                        size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
+                        if (pf < B) {
+                            BSGS_PREFETCH_R(fdata32 + g_slot[pf]);
+                        }
+                        local_steps++;
+                        size_t pos = g_slot[i];
+                        uint32_t cur = fdata32[pos];
+                        if (cur == 0u) continue;
+                        const uint32_t fp32 = (uint32_t)g_fp[i];
+                        const size_t shard_start = g_shard[i] * shard_slots;
+                        const size_t shard_end   = shard_start + shard_slots;
+                        uint32_t seg_ids[64];
+                        size_t n_hits = 0u;
+                        for (size_t steps = 0u; steps < shard_slots; ++steps) {
+                            if (steps > 0u) {
+                                cur = fdata32[pos];
+                                if (cur == 0u) break;
+                            }
+                            if ((cur >> seg_bits) == fp32) {
+                                uint32_t sid = cur & seg_mask;
+                                bool dup = false;
+                                for (size_t j = 0u; j < n_hits; ++j) {
+                                    if (seg_ids[j] == sid) { dup = true; break; }
+                                }
+                                if (!dup && n_hits < 64u) seg_ids[n_hits++] = sid;
+                            }
+                            pos++;
+                            if (pos == shard_end) pos = shard_start;
+                        }
+                        if (n_hits > 0u) {
+                            local_hits += (uint64_t)n_hits;
+                            for (size_t h = 0u; h < n_hits; ++h) {
+                                if (rescan_segment_for_hit(ctx, seg_ids[h], z_cur[i],
+                                                           lane_j0[i] + step, &sc, &local_resc)) {
+                                    hit_found = true;
+                                    break;
+                                }
+                            }
+                            if (hit_found) break;
+                        }
+                    }
+                    if (hit_found) break;
+                } else {
+                    const uint8_t *fdata = ctx->filter.data;
+                    const size_t sb = (size_t)ctx->filter.slot_bytes;
+                    for (size_t i = 0u; i < B; ++i) {
+                        if (!lane_active[i]) continue;
+                        filter_hash_fe64(&ctx->filter, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
+                    }
+                    size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
+                    for (size_t i = 0u; i < pf_init; ++i) {
+                        if (lane_active[i]) BSGS_PREFETCH_R(fdata + g_slot[i] * sb);
+                    }
+                    for (size_t i = 0u; i < B; ++i) {
+                        size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
+                        if (pf < B && lane_active[pf]) {
+                            BSGS_PREFETCH_R(fdata + g_slot[pf] * sb);
+                        }
+                        if (!lane_active[i]) continue;
+                        local_steps++;
+                        if (probe_giant_prehashed(
+                                ctx, z_cur[i], g_shard[i], g_slot[i], g_fp[i],
+                                lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -2910,6 +2973,8 @@ static uint64_t compute_2pass_filter_bytes(uint32_t bits, uint64_t L, uint32_t s
     uint64_t slots64;
     if (bits >= 53u && L >= 131072ULL) {
         slots64 = L + (L * 3ULL + 24ULL) / 25ULL + 64ULL; /* 1.12x (5.60 B/baby) */
+    } else if (bits <= 52u && L >= 131072ULL) {
+        slots64 = L + (L + 2ULL) / 3ULL + 16ULL;          /* 1.33x */
     } else {
         slots64 = L + (L + 3ULL) / 4ULL + 16ULL;          /* 1.25x */
     }
@@ -2970,7 +3035,7 @@ static void bsgs_compute_sizing(
 
     if (max_ram_mb > 0ULL) {
         double max_bytes = (double)max_ram_mb * 1024.0 * 1024.0;
-        double est_bpb = use_stream ? 2.26 : ((bits >= 53u) ? 5.60 : (1.25 * (double)s->slot_bytes));
+        double est_bpb = use_stream ? 2.26 : ((bits >= 53u) ? 5.60 : (1.3334 * (double)s->slot_bytes));
         uint64_t cap_L = (uint64_t)floor(max_bytes / est_bpb);
         if (cap_L < s->W_block) cap_L = s->W_block;
         if (target_L > cap_L) target_L = cap_L;
