@@ -82,6 +82,7 @@ typedef struct {
     uint32_t    threads;      /* 0 = auto-detect CPU cores */
     uint64_t    max_ram_mb;   /* 0 = unconstrained optimal L*; >0 = cap filter RAM to MiB */
     bool        verbose;
+    bool        force_streaming; /* Force 2-epoch 16-bit Cuckoo streaming (e.g. self-tests) */
 } bsgs_config_t;
 
 typedef struct {

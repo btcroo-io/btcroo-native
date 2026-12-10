@@ -220,6 +220,51 @@ static int run_self_test(uint32_t threads) {
                i + 1u, v->label, res.privkey_hex, res.total_ms, res.bytes_per_baby, res.slot_bits);
     }
 
+    /* 5. Verify 2-epoch streaming 16-bit Cuckoo path (Epoch 1 + Epoch 2) */
+    for (size_t i = 0u; i < 2u; ++i) {
+        const bsgs_puzzle_vec_t *v = &REAL_PUZZLE_VECS[i];
+        bsgs_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", v->pubkey_hex);
+        cfg.bits            = v->bits;
+        cfg.threads         = threads;
+        cfg.force_streaming = true;
+        bsgs_result_t res;
+        if (!bsgs_solve(&cfg, &res) || strcmp(res.privkey_hex, v->privkey_hex) != 0 ||
+            res.slot_bits != 16u || res.bytes_per_baby > 2.40) {
+            fprintf(stderr, "[FAIL] 5.%zu streaming %s: solved=%d key=0x%s slot_bits=%u B/baby=%.2f (%s)\n",
+                    i + 1u, v->label, res.solved, res.privkey_hex, res.slot_bits,
+                    res.bytes_per_baby, res.error_msg);
+            return 1;
+        }
+        printf("[PASS] 5.%zu Streaming 2-epoch %s solved: k=0x%s (%.2f ms, %.2f B/baby, %u-bit Cuckoo)\n",
+               i + 1u, v->label, res.privkey_hex, res.total_ms, res.bytes_per_baby, res.slot_bits);
+    }
+    {
+        kng_affine_t G, Q;
+        kng_secp_gen_g(&G);
+        kng_fe256_t k_ep2;
+        if (!kng_fe_from_hex(&k_ep2, "fef123")) return 1;
+        kng_scalar_mul_u256(&Q, &k_ep2, &G);
+        char pub[67];
+        encode_compressed_pubkey(pub, &Q);
+        bsgs_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", pub);
+        cfg.bits            = 24u;
+        cfg.threads         = 1u;
+        cfg.force_streaming = true;
+        bsgs_result_t res;
+        if (!bsgs_solve(&cfg, &res) || !kng_fe_eq(&res.privkey, &k_ep2) ||
+            res.slot_bits != 16u || res.bytes_per_baby > 2.40) {
+            fprintf(stderr, "[FAIL] 5.3 streaming Epoch-2 b=24 tail key: solved=%d (%s)\n",
+                    res.solved, res.error_msg);
+            return 1;
+        }
+        printf("[PASS] 5.3 Streaming Epoch-2 tail key (k=0xfef123) exact (%.2f ms, %.2f B/baby)\n",
+               res.total_ms, res.bytes_per_baby);
+    }
+
     printf("=== btcroo-bsgs SELF-TEST PASSED ===\n");
     return 0;
 }
