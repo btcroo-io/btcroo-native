@@ -46,6 +46,12 @@ BSGS_SRCS = \
 	src/bsgs_engine.c \
 	src/bsgs_main.c
 
+P71_SRCS = \
+	src/secp256k1_host.c \
+	src/btc_addr.c \
+	src/p71_engine.c \
+	src/p71_main.c
+
 CLIENT_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
@@ -90,9 +96,9 @@ else
   SYS_LIBS = -lm -lpthread
 endif
 
-.PHONY: all verify host bsgs cuda cuda-fatbin clean
+.PHONY: all verify host bsgs p71 p71-cuda p71-cuda-fatbin cuda cuda-fatbin clean
 
-all: verify host bsgs
+all: verify host bsgs p71
 
 K13_ASSET = assets/sched_xiii_bal_7200_nb128.k13
 
@@ -105,6 +111,29 @@ host: $(CLIENT_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h inclu
 
 bsgs: $(BSGS_SRCS) include/protocol.h include/bsgs_engine.h
 	$(CC) $(CFLAGS) $(BSGS_SRCS) -o btcroo-bsgs $(SYS_LIBS)
+
+p71: $(P71_SRCS) include/protocol.h include/p71_engine.h
+	$(CC) $(CFLAGS) $(P71_SRCS) -o btcroo-p71 $(SYS_LIBS)
+
+p71-cuda: $(P71_SRCS) src/p71_cuda.cu include/protocol.h include/p71_engine.h
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/secp256k1_host.c -o build_p71_secp.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/btc_addr.c       -o build_p71_addr.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/p71_engine.c     -o build_p71_engine.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/p71_main.c       -o build_p71_main.o
+	$(NVCC) $(NVCC_FLAGS) -DP71_ENABLE_CUDA -c src/p71_cuda.cu -o build_p71_cuda.o
+	$(NVCC) -arch=$(ARCH) $(NVCC_LINK_EXTRA) \
+		build_p71_secp.o build_p71_addr.o build_p71_engine.o build_p71_main.o build_p71_cuda.o \
+		-o btcroo-p71-cuda $(SYS_LIBS)
+
+p71-cuda-fatbin: $(P71_SRCS) src/p71_cuda.cu include/protocol.h include/p71_engine.h
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/secp256k1_host.c -o build_p71_secp.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/btc_addr.c       -o build_p71_addr.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/p71_engine.c     -o build_p71_engine.o
+	$(CC) $(CFLAGS) -DP71_ENABLE_CUDA -c src/p71_main.c       -o build_p71_main.o
+	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -c src/p71_cuda.cu -o build_p71_cuda.o
+	$(NVCC) $(FATBIN_GENCODE) $(NVCC_LINK_EXTRA) \
+		build_p71_secp.o build_p71_addr.o build_p71_engine.o build_p71_main.o build_p71_cuda.o \
+		-o btcroo-p71-cuda $(SYS_LIBS)
 
 cuda: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/secp256k1_host.c  -o build_secp256k1_host.o
@@ -137,4 +166,4 @@ cuda-fatbin: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h 
 		-o btcroo-native $(NET_LIBS) $(SYS_LIBS)
 
 clean:
-	rm -f verify_parity btcroo-native-host btcroo-native btcroo-bsgs kangaroo-native-host kangaroo-native build_*.o
+	rm -f verify_parity btcroo-native-host btcroo-native btcroo-bsgs btcroo-p71 btcroo-p71-cuda kangaroo-native-host kangaroo-native build_*.o
