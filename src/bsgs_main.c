@@ -264,6 +264,25 @@ static int run_self_test(uint32_t threads) {
         printf("[PASS] 5.3 Streaming Epoch-2 tail key (k=0xfef123) exact (%.2f ms, %.2f B/baby)\n",
                res.total_ms, res.bytes_per_baby);
     }
+    /* 5.4 Verify multi-step all_active cubic path in streaming 16-bit Cuckoo (Puzzle #36) */
+    {
+        const bsgs_puzzle_vec_t *v = &REAL_PUZZLE_VECS[2]; /* Puzzle #36 */
+        bsgs_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", v->pubkey_hex);
+        cfg.bits            = v->bits;
+        cfg.threads         = threads;
+        cfg.force_streaming = true;
+        bsgs_result_t res;
+        if (!bsgs_solve(&cfg, &res) || strcmp(res.privkey_hex, v->privkey_hex) != 0 ||
+            res.slot_bits != 16u || res.bytes_per_baby > 2.40) {
+            fprintf(stderr, "[FAIL] 5.4 streaming %s: solved=%d key=0x%s (%s)\n",
+                    v->label, res.solved, res.privkey_hex, res.error_msg);
+            return 1;
+        }
+        printf("[PASS] 5.4 Streaming 2-epoch %s (all_active cubic) solved: k=0x%s (%.2f ms, %.2f B/baby)\n",
+               v->label, res.privkey_hex, res.total_ms, res.bytes_per_baby);
+    }
 
     printf("=== btcroo-bsgs SELF-TEST PASSED ===\n");
     return 0;

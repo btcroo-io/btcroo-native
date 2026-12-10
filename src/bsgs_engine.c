@@ -1529,15 +1529,15 @@ static inline void bsgs_cubic_xonly_batch_step_fe64(
             fe64_t s1 = fe64_sqr_nr(v1);
             fe64_t s2 = fe64_sqr_nr(v2);
             fe64_t s3 = fe64_sqr_nr(v3);
-            z_prev[i]      = fe64_add(fe64_sub(C_tilde, z_prev[i]),      s0);
-            z_prev[i + 1u] = fe64_add(fe64_sub(C_tilde, z_prev[i + 1u]), s1);
-            z_prev[i + 2u] = fe64_add(fe64_sub(C_tilde, z_prev[i + 2u]), s2);
-            z_prev[i + 3u] = fe64_add(fe64_sub(C_tilde, z_prev[i + 3u]), s3);
+            z_prev[i]      = fe64_norm(fe64_add_nr(fe64_sub(C_tilde, z_prev[i]),      s0));
+            z_prev[i + 1u] = fe64_norm(fe64_add_nr(fe64_sub(C_tilde, z_prev[i + 1u]), s1));
+            z_prev[i + 2u] = fe64_norm(fe64_add_nr(fe64_sub(C_tilde, z_prev[i + 2u]), s2));
+            z_prev[i + 3u] = fe64_norm(fe64_add_nr(fe64_sub(C_tilde, z_prev[i + 3u]), s3));
         }
         for (; i < count; ++i) {
             fe64_t v = fe64_add_nr(inv_buf[i], D_tilde);
             fe64_t s = fe64_sqr_nr(v);
-            z_prev[i] = fe64_add(fe64_sub(C_tilde, z_prev[i]), s);
+            z_prev[i] = fe64_norm(fe64_add_nr(fe64_sub(C_tilde, z_prev[i]), s));
         }
     } else {
         for (size_t i = 0u; i < count; ++i) {
@@ -3349,8 +3349,25 @@ static void bsgs_compute_sizing(
     uint64_t opt_blocks_2p = (opt_L_2p + s->W_block - 1ULL) / s->W_block;
     uint64_t opt_bytes_2p = compute_2pass_filter_bytes(bits, opt_blocks_2p * s->W_block, sb_2p);
 
-    bool use_stream = force_streaming ||
-        (bits >= 53u && max_ram_mb > 0ULL && (double)opt_bytes_2p > (double)max_ram_mb * 1024.0 * 1024.0);
+    bool use_stream = force_streaming;
+    if (!use_stream && bits >= 53u && max_ram_mb > 0ULL) {
+        double max_bytes = (double)max_ram_mb * 1024.0 * 1024.0;
+        if ((double)opt_bytes_2p > max_bytes) {
+            double N_d = sqrt_N * sqrt_N;
+            double cap_L_2p = floor(max_bytes / 5.30);
+            if (cap_L_2p < (double)s->W_block) cap_L_2p = (double)s->W_block;
+            double L_2p_d = ((double)opt_L_2p < cap_L_2p) ? (double)opt_L_2p : cap_L_2p;
+            double cost_2p = L_2p_d * c_B + 0.50 * (N_d / (2.0 * L_2p_d)) * c_G;
+
+            double opt_L_st = ceil(sqrt((0.75 * c_G) / (4.0 * c_B)) * sqrt_N);
+            double cap_L_st = floor(max_bytes / 2.10);
+            if (cap_L_st < (double)s->W_block) cap_L_st = (double)s->W_block;
+            double L_st_d = (opt_L_st < cap_L_st) ? opt_L_st : cap_L_st;
+            double cost_st = 2.00 * L_st_d * c_B + 0.75 * (N_d / (2.0 * L_st_d)) * c_G;
+
+            use_stream = (cost_st < cost_2p);
+        }
+    }
 
     s->use_streaming = use_stream;
     s->c_B_unit      = c_B;
@@ -4359,6 +4376,11 @@ static BSGS_NOINLINE void *stream_giant_worker_fn(void *arg_ptr) {
                 z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
                 g_dx, g_inv, g_pref, zero_idx, &n_zeros
             );
+            {
+                fe64_t *tmp_z = z_prev;
+                z_prev = z_cur;
+                z_cur  = tmp_z;
+            }
             for (size_t zi = 0u; zi < n_zeros; ++zi) {
                 size_t i = zero_idx[zi];
                 uint64_t j_cur = lane_j0[i] + step;
@@ -5239,6 +5261,11 @@ static BSGS_NOINLINE void *cuckoo40_giant_worker_fn(void *arg_ptr) {
                 z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
                 g_dx, g_inv, g_pref, zero_idx, &n_zeros
             );
+            {
+                fe64_t *tmp_z = z_prev;
+                z_prev = z_cur;
+                z_cur  = tmp_z;
+            }
             for (size_t zi = 0u; zi < n_zeros; ++zi) {
                 size_t i = zero_idx[zi];
                 uint64_t j_cur = lane_j0[i] + step;
