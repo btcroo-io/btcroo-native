@@ -23,11 +23,11 @@ The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — 
 ### 1. Download and verify the latest release
 
 ```bash
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.3/btcroo-native-v0.3.3-linux-x86_64.tar.gz
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.3/SHA256SUMS.txt
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.4/btcroo-native-v0.3.4-linux-x86_64.tar.gz
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.4/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-tar -xzf btcroo-native-v0.3.3-linux-x86_64.tar.gz
-cd btcroo-native-v0.3.3-linux-x86_64
+tar -xzf btcroo-native-v0.3.4-linux-x86_64.tar.gz
+cd btcroo-native-v0.3.4-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*

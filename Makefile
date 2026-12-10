@@ -38,7 +38,13 @@ VERIFY_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
 	src/supervisor.c \
+	src/bsgs_engine.c \
 	src/verify_parity.c
+
+BSGS_SRCS = \
+	src/secp256k1_host.c \
+	src/bsgs_engine.c \
+	src/bsgs_main.c
 
 CLIENT_SRCS = \
 	$(HOST_CORE_SRCS) \
@@ -84,18 +90,21 @@ else
   SYS_LIBS = -lm -lpthread
 endif
 
-.PHONY: all verify host cuda cuda-fatbin clean
+.PHONY: all verify host bsgs cuda cuda-fatbin clean
 
-all: verify host
+all: verify host bsgs
 
 K13_ASSET = assets/sched_xiii_bal_7200_nb128.k13
 
-verify: $(VERIFY_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
+verify: $(VERIFY_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h include/bsgs_engine.h
 	$(CC) $(CFLAGS) $(SANFLAGS) $(NET_CFLAGS) $(VERIFY_SRCS) -o verify_parity $(NET_LIBS) $(SYS_LIBS)
 	./verify_parity
 
 host: $(CLIENT_SRCS) $(K13_ASSET) include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) $(CLIENT_SRCS) -o btcroo-native-host $(NET_LIBS) $(SYS_LIBS)
+
+bsgs: $(BSGS_SRCS) include/protocol.h include/bsgs_engine.h
+	$(CC) $(CFLAGS) $(BSGS_SRCS) -o btcroo-bsgs $(SYS_LIBS)
 
 cuda: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h include/gpu_backend.h include/safety_watchdog.h include/supervisor.h include/ed25519_internal.h
 	$(CC) $(CFLAGS) -DKNG_ENABLE_CUDA $(NET_CFLAGS) -c src/secp256k1_host.c  -o build_secp256k1_host.o
@@ -128,4 +137,4 @@ cuda-fatbin: $(CLIENT_SRCS) $(K13_ASSET) src/cuda_backend.cu include/protocol.h 
 		-o btcroo-native $(NET_LIBS) $(SYS_LIBS)
 
 clean:
-	rm -f verify_parity btcroo-native-host btcroo-native kangaroo-native-host kangaroo-native build_*.o
+	rm -f verify_parity btcroo-native-host btcroo-native btcroo-bsgs kangaroo-native-host kangaroo-native build_*.o

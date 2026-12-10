@@ -62,7 +62,7 @@ void kng_puzzle_default_140(kng_puzzle_config_t *cfg) {
     cfg->universal_max_mult_lo = KNG_UNIVERSAL_JUMP_MAX_MULT_LO;
     cfg->universal_seed        = KNG_UNIVERSAL_JUMP_SEED;
     cfg->has_universal_jump    = true;
-    cfg->expected_ops          = 0.9937 * 834804648918480560000.0; /* 0.9937 * 2^69.5 */
+    cfg->expected_ops          = 0.992491 * 834804648918480560000.0; /* 0.992491 * 2^69.5 */
 }
 
 static inline void fe_to_u64(uint64_t out[4], const kng_fe256_t *a) {

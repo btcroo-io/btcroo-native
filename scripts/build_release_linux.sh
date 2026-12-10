@@ -20,7 +20,7 @@ docker run --rm \
   bash -euo pipefail -c '
     cp -a /src /tmp/build-src
     cd /tmp/build-src
-    rm -rf dist .git .auto build_*.o btcroo-native btcroo-native-host kangaroo-native kangaroo-native-host verify_parity
+    rm -rf dist .git .auto build_*.o btcroo-native btcroo-native-host btcroo-bsgs kangaroo-native kangaroo-native-host verify_parity
     export PATH="/usr/local/cuda/bin:$PATH"
     nvcc --version | tail -n 2
     ldd --version | awk 'NR==1'
@@ -142,11 +142,16 @@ docker run --rm \
     ./btcroo-native --version
     ./btcroo-native --selftest
 
+    # 3b. Build & verify standalone sub-70-bit BSGS engine (btcroo-bsgs)
+    make PORTABLE=1 bsgs
+    strip --strip-unneeded ./btcroo-bsgs
+    ./btcroo-bsgs --self-test
+
     # 4. Package release archive + SHA256SUMS.txt
     PKG_NAME="btcroo-native-v${RELEASE_VERSION}-linux-x86_64"
     mkdir -p "/tmp/${PKG_NAME}"
-    cp -a ./btcroo-native ./README.md ./GPU_OPTIMIZATION_MATRIX.md ./LICENSE ./SECURITY.md "/tmp/${PKG_NAME}/"
-    chmod 0755 "/tmp/${PKG_NAME}" "/tmp/${PKG_NAME}/btcroo-native"
+    cp -a ./btcroo-native ./btcroo-bsgs ./README.md ./GPU_OPTIMIZATION_MATRIX.md ./LICENSE ./SECURITY.md "/tmp/${PKG_NAME}/"
+    chmod 0755 "/tmp/${PKG_NAME}" "/tmp/${PKG_NAME}/btcroo-native" "/tmp/${PKG_NAME}/btcroo-bsgs"
     chmod 0644 "/tmp/${PKG_NAME}/README.md" "/tmp/${PKG_NAME}/GPU_OPTIMIZATION_MATRIX.md" \
                "/tmp/${PKG_NAME}/LICENSE" "/tmp/${PKG_NAME}/SECURITY.md"
     tar --owner=0 --group=0 --numeric-owner -C /tmp -czf "/out/${PKG_NAME}.tar.gz" "${PKG_NAME}"
