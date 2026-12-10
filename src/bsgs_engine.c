@@ -1317,9 +1317,18 @@ static inline uint64_t bsgs_mix64(uint64_t x) {
     return x;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define BSGS_PREFETCH_R(ptr) __builtin_prefetch((ptr), 0, 0)
+#  define BSGS_PREFETCH_W(ptr) __builtin_prefetch((ptr), 1, 0)
+#else
+#  define BSGS_PREFETCH_R(ptr) ((void)(ptr))
+#  define BSGS_PREFETCH_W(ptr) ((void)(ptr))
+#endif
+
 static inline void filter_hash_fe64(
     const bsgs_seg_filter_t *f,
     fe64_t z,
+    size_t *out_shard,
     size_t *out_slot,
     uint64_t *out_fp
 ) {
@@ -1327,23 +1336,38 @@ static inline void filter_hash_fe64(
     uint64_t hi = z.v[1];
     uint64_t h_slot = bsgs_mix64(lo ^ (hi * 0x9e3779b97f4a7c15ULL));
     uint64_t h_fp   = bsgs_mix64(hi ^ (lo * 0x94d049bb133111ebULL) ^ 0x517cc1b727220a95ULL);
-    *out_slot = (size_t)bsgs_mulhi64(h_slot, (uint64_t)f->n_slots);
+    size_t shard    = (size_t)((h_fp >> 32) & (uint64_t)f->shard_mask);
+    size_t local    = (size_t)bsgs_mulhi64(h_slot, (uint64_t)f->shard_slots);
+    *out_shard = shard;
+    *out_slot  = shard * f->shard_slots + local;
     uint64_t fp = h_fp & f->fp_mask;
     if (fp == 0ULL) fp = 1ULL; /* 0 is reserved for empty slots */
     *out_fp = fp;
 }
 
-static inline void filter_hash_z(
-    const bsgs_seg_filter_t *f,
-    const kng_fe256_t *z,
-    size_t *out_slot,
-    uint64_t *out_fp
-) {
-    filter_hash_fe64(f, fe64_from_fe256(z), out_slot, out_fp);
-}
-
 static inline uint64_t filter_read_slot(const bsgs_seg_filter_t *f, size_t idx) {
     const uint8_t *p = f->data + idx * (size_t)f->slot_bytes;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    switch (f->slot_bytes) {
+        case 2u: {
+            uint16_t v = 0;
+            memcpy(&v, p, 2);
+            return (uint64_t)v;
+        }
+        case 3u:
+            return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16);
+        case 4u: {
+            uint32_t v = 0;
+            memcpy(&v, p, 4);
+            return (uint64_t)v;
+        }
+        default: {
+            uint32_t lo = 0;
+            memcpy(&lo, p, 4);
+            return (uint64_t)lo | ((uint64_t)p[4] << 32);
+        }
+    }
+#else
     switch (f->slot_bytes) {
         case 2u:
             return (uint64_t)p[0] | ((uint64_t)p[1] << 8);
@@ -1356,15 +1380,42 @@ static inline uint64_t filter_read_slot(const bsgs_seg_filter_t *f, size_t idx) 
             return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16)
                  | ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32);
     }
+#endif
 }
 
 static inline void filter_write_slot(bsgs_seg_filter_t *f, size_t idx, uint64_t val) {
     uint8_t *p = f->data + idx * (size_t)f->slot_bytes;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    switch (f->slot_bytes) {
+        case 2u: {
+            uint16_t v = (uint16_t)val;
+            memcpy(p, &v, 2);
+            break;
+        }
+        case 3u:
+            p[0] = (uint8_t)(val & 0xFFu);
+            p[1] = (uint8_t)((val >> 8) & 0xFFu);
+            p[2] = (uint8_t)((val >> 16) & 0xFFu);
+            break;
+        case 4u: {
+            uint32_t v = (uint32_t)val;
+            memcpy(p, &v, 4);
+            break;
+        }
+        default: {
+            uint32_t lo = (uint32_t)val;
+            memcpy(p, &lo, 4);
+            p[4] = (uint8_t)((val >> 32) & 0xFFu);
+            break;
+        }
+    }
+#else
     p[0] = (uint8_t)(val & 0xFFu);
     p[1] = (uint8_t)((val >> 8) & 0xFFu);
     if (f->slot_bytes >= 3u) p[2] = (uint8_t)((val >> 16) & 0xFFu);
     if (f->slot_bytes >= 4u) p[3] = (uint8_t)((val >> 24) & 0xFFu);
     if (f->slot_bytes >= 5u) p[4] = (uint8_t)((val >> 32) & 0xFFu);
+#endif
 }
 
 static void choose_filter_geometry(
@@ -1405,9 +1456,19 @@ bool bsgs_seg_filter_init(
     choose_filter_geometry(bits_hint, &slot_bytes, &fp_bits, &seg_bits);
     if (n_segments > (1u << seg_bits)) return false;
 
-    /* 1.25x load factor (80% occupancy): 1 cache-line probe, 2.50-6.25 B/baby */
+    /* 1.25x load factor (80% occupancy): radix-sharded for contention-free parallel build */
+    uint32_t n_shards = 1u;
+    if (expected_items >= 131072ULL) {
+        n_shards = 64u;
+    } else if (expected_items >= 8192ULL) {
+        n_shards = 16u;
+    }
+
     uint64_t slots64 = expected_items + (expected_items + 3ULL) / 4ULL + 16ULL;
     if (slots64 < 64ULL) slots64 = 64ULL;
+    uint64_t shard_slots64 = (slots64 + (uint64_t)n_shards - 1ULL) / (uint64_t)n_shards;
+    if (shard_slots64 < 16ULL) shard_slots64 = 16ULL;
+    slots64 = shard_slots64 * (uint64_t)n_shards;
     if (slots64 > (uint64_t)(SIZE_MAX / (size_t)slot_bytes)) return false;
 
     size_t n_slots = (size_t)slots64;
@@ -1415,15 +1476,18 @@ bool bsgs_seg_filter_init(
     uint8_t *data = (uint8_t *)calloc(total_bytes, 1u);
     if (!data) return false;
 
-    f->data       = data;
-    f->n_slots    = n_slots;
-    f->slot_bytes = slot_bytes;
-    f->fp_bits    = fp_bits;
-    f->seg_bits   = seg_bits;
-    f->n_segments = n_segments;
-    f->fp_mask    = (1ULL << fp_bits) - 1ULL;
-    f->seg_mask   = (1ULL << seg_bits) - 1ULL;
-    f->inserted   = 0ULL;
+    f->data        = data;
+    f->n_slots     = n_slots;
+    f->shard_slots = (size_t)shard_slots64;
+    f->n_shards    = n_shards;
+    f->shard_mask  = n_shards - 1u;
+    f->slot_bytes  = slot_bytes;
+    f->fp_bits     = fp_bits;
+    f->seg_bits    = seg_bits;
+    f->n_segments  = n_segments;
+    f->fp_mask     = (1ULL << fp_bits) - 1ULL;
+    f->seg_mask    = (1ULL << seg_bits) - 1ULL;
+    f->inserted    = 0ULL;
     return true;
 }
 
@@ -1433,44 +1497,52 @@ void bsgs_seg_filter_free(bsgs_seg_filter_t *f) {
     memset(f, 0, sizeof(*f));
 }
 
-static inline void filter_insert_prehashed(bsgs_seg_filter_t *f, size_t slot, uint64_t entry) {
+static inline bool filter_insert_sharded(
+    bsgs_seg_filter_t *f,
+    size_t shard_start,
+    size_t slot,
+    uint64_t entry
+) {
+    const size_t shard_end = shard_start + f->shard_slots;
     size_t pos = slot;
-    for (size_t steps = 0u; steps < f->n_slots; ++steps) {
+    for (size_t steps = 0u; steps < f->shard_slots; ++steps) {
         uint64_t cur = filter_read_slot(f, pos);
         if (cur == 0ULL) {
             filter_write_slot(f, pos, entry);
-            f->inserted++;
-            return;
+            return true;
         }
         if (cur == entry) {
-            return;
+            return false;
         }
         pos++;
-        if (pos == f->n_slots) pos = 0u;
+        if (pos == shard_end) pos = shard_start;
     }
+    return false;
 }
 
 void bsgs_seg_filter_insert(bsgs_seg_filter_t *f, const kng_fe256_t *z, uint32_t seg_id) {
-    size_t slot = 0u;
+    size_t shard = 0u, slot = 0u;
     uint64_t fp = 0ULL;
-    filter_hash_z(f, z, &slot, &fp);
+    filter_hash_fe64(f, fe64_from_fe256(z), &shard, &slot, &fp);
     uint64_t entry = (fp << f->seg_bits) | ((uint64_t)seg_id & f->seg_mask);
-    filter_insert_prehashed(f, slot, entry);
+    if (filter_insert_sharded(f, shard * f->shard_slots, slot, entry)) {
+        f->inserted++;
+    }
 }
 
-static size_t filter_query_fe64(
+static inline size_t filter_query_prehashed(
     const bsgs_seg_filter_t *f,
-    fe64_t z,
+    size_t shard,
+    size_t slot,
+    uint64_t fp,
     uint32_t *out_seg_ids,
     size_t max_out
 ) {
-    size_t slot = 0u;
-    uint64_t fp = 0ULL;
-    filter_hash_fe64(f, z, &slot, &fp);
-
+    const size_t shard_start = shard * f->shard_slots;
+    const size_t shard_end   = shard_start + f->shard_slots;
     size_t hits = 0u;
     size_t pos = slot;
-    for (size_t steps = 0u; steps < f->n_slots; ++steps) {
+    for (size_t steps = 0u; steps < f->shard_slots; ++steps) {
         uint64_t cur = filter_read_slot(f, pos);
         if (cur == 0ULL) break;
         if ((cur >> f->seg_bits) == fp) {
@@ -1487,7 +1559,7 @@ static size_t filter_query_fe64(
             }
         }
         pos++;
-        if (pos == f->n_slots) pos = 0u;
+        if (pos == shard_end) pos = shard_start;
     }
     return hits;
 }
@@ -1498,17 +1570,22 @@ size_t bsgs_seg_filter_query(
     uint32_t *out_seg_ids,
     size_t max_out
 ) {
-    return filter_query_fe64(f, fe64_from_fe256(z), out_seg_ids, max_out);
+    size_t shard = 0u, slot = 0u;
+    uint64_t fp = 0ULL;
+    filter_hash_fe64(f, fe64_from_fe256(z), &shard, &slot, &fp);
+    return filter_query_prehashed(f, shard, slot, fp, out_seg_ids, max_out);
 }
 
 /* ============================================================================
  * Multi-Threaded Production Sub-70-Bit BSGS Solver Context & Workers
  * ============================================================================ */
 
-#define BSGS_MAX_TREE_DEPTH 6u
-#define BSGS_BABY_CHUNK     16u
-#define BSGS_GIANT_LANES    256u
-#define BSGS_FLUSH_CAP      4096u
+#define BSGS_MAX_TREE_DEPTH   6u
+#define BSGS_BABY_CHUNK       16u
+#define BSGS_GIANT_LANES      256u
+#define BSGS_MAX_SHARDS       64u
+#define BSGS_SHARD_FLUSH_CAP  64u
+#define BSGS_GIANT_PREFETCH_D 24u
 
 typedef struct {
     size_t   slot;
@@ -1550,7 +1627,7 @@ typedef struct {
     bool                solved;
     kng_fe256_t         privkey;
 #if !defined(_WIN32)
-    pthread_mutex_t     filter_mu;
+    pthread_mutex_t     shard_mu[BSGS_MAX_SHARDS];
     pthread_mutex_t     result_mu;
 #endif
 } bsgs_ctx_t;
@@ -1674,40 +1751,60 @@ typedef struct {
     bsgs_ctx_t         *ctx;
     uint32_t            seg_id;
     bsgs_pending_ins_t *buf;
-    size_t              buf_count;
+    size_t              buf_counts[BSGS_MAX_SHARDS];
 } baby_cb_state_t;
 
-static void flush_pending_inserts(baby_cb_state_t *st) {
-    if (st->buf_count == 0u) return;
+static void flush_shard_inserts(baby_cb_state_t *st, size_t shard) {
+    size_t cnt = st->buf_counts[shard];
+    if (cnt == 0u) return;
     bsgs_ctx_t *ctx = st->ctx;
-#if !defined(_WIN32)
-    if (ctx->n_threads > 1u) pthread_mutex_lock(&ctx->filter_mu);
-#endif
-    for (size_t i = 0u; i < st->buf_count; ++i) {
-        filter_insert_prehashed(&ctx->filter, st->buf[i].slot, st->buf[i].entry);
+    bsgs_seg_filter_t *f = &ctx->filter;
+    const size_t base_idx = shard * BSGS_SHARD_FLUSH_CAP;
+    const size_t shard_start = shard * f->shard_slots;
+    const size_t sb = (size_t)f->slot_bytes;
+    for (size_t i = 0u; i < cnt; ++i) {
+        BSGS_PREFETCH_W(f->data + st->buf[base_idx + i].slot * sb);
     }
 #if !defined(_WIN32)
-    if (ctx->n_threads > 1u) pthread_mutex_unlock(&ctx->filter_mu);
+    if (ctx->n_threads > 1u) pthread_mutex_lock(&ctx->shard_mu[shard]);
 #endif
-    st->buf_count = 0u;
+    for (size_t i = 0u; i < cnt; ++i) {
+        filter_insert_sharded(f, shard_start, st->buf[base_idx + i].slot, st->buf[base_idx + i].entry);
+    }
+#if !defined(_WIN32)
+    if (ctx->n_threads > 1u) pthread_mutex_unlock(&ctx->shard_mu[shard]);
+#endif
+    st->buf_counts[shard] = 0u;
+}
+
+static void flush_all_shards(baby_cb_state_t *st) {
+    uint32_t n_shards = st->ctx->filter.n_shards;
+    for (uint32_t sh = 0u; sh < n_shards; ++sh) {
+        if (st->buf_counts[sh] > 0u) {
+            flush_shard_inserts(st, (size_t)sh);
+        }
+    }
 }
 
 static inline void baby_emit_fe64(baby_cb_state_t *st, fe64_t z) {
     bsgs_ctx_t *ctx = st->ctx;
-    size_t slot = 0u;
+    size_t shard = 0u, slot = 0u;
     uint64_t fp = 0ULL;
-    filter_hash_fe64(&ctx->filter, z, &slot, &fp);
+    filter_hash_fe64(&ctx->filter, z, &shard, &slot, &fp);
     uint64_t entry = (fp << ctx->filter.seg_bits)
                    | ((uint64_t)st->seg_id & ctx->filter.seg_mask);
     if (ctx->n_threads == 1u) {
-        filter_insert_prehashed(&ctx->filter, slot, entry);
+        filter_insert_sharded(&ctx->filter, shard * ctx->filter.shard_slots, slot, entry);
         return;
     }
-    st->buf[st->buf_count].slot  = slot;
-    st->buf[st->buf_count].entry = entry;
-    st->buf_count++;
-    if (st->buf_count == BSGS_FLUSH_CAP) {
-        flush_pending_inserts(st);
+    size_t cnt = st->buf_counts[shard];
+    size_t idx = shard * BSGS_SHARD_FLUSH_CAP + cnt;
+    st->buf[idx].slot  = slot;
+    st->buf[idx].entry = entry;
+    cnt++;
+    st->buf_counts[shard] = cnt;
+    if (cnt == BSGS_SHARD_FLUSH_CAP) {
+        flush_shard_inserts(st, shard);
     }
 }
 
@@ -1726,13 +1823,14 @@ static void *baby_worker_fn(void *arg_ptr) {
     if (seg_begin >= seg_end) return NULL;
 
     size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
+    size_t pbuf_cap  = (size_t)ctx->filter.n_shards * (size_t)BSGS_SHARD_FLUSH_CAP;
     tree_node64_t *cur_buf = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
     tree_node64_t *nxt_buf = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
     tree_node64_t *roots   = (tree_node64_t *)malloc(BSGS_BABY_CHUNK * sizeof(tree_node64_t));
     fe64_t *dx_buf         = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
     fe64_t *inv_buf        = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
     fe64_t *pref_buf       = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
-    bsgs_pending_ins_t *pbuf = (bsgs_pending_ins_t *)malloc(BSGS_FLUSH_CAP * sizeof(bsgs_pending_ins_t));
+    bsgs_pending_ins_t *pbuf = (bsgs_pending_ins_t *)malloc(pbuf_cap * sizeof(bsgs_pending_ins_t));
 
     if (!cur_buf || !nxt_buf || !roots || !dx_buf || !inv_buf || !pref_buf || !pbuf) {
         free(cur_buf); free(nxt_buf); free(roots);
@@ -1740,7 +1838,10 @@ static void *baby_worker_fn(void *arg_ptr) {
         return NULL;
     }
 
-    baby_cb_state_t cb_st = { ctx, 0u, pbuf, 0u };
+    baby_cb_state_t cb_st;
+    memset(&cb_st, 0, sizeof(cb_st));
+    cb_st.ctx = ctx;
+    cb_st.buf = pbuf;
     uint64_t local_pts = 0ULL;
 
     for (uint32_t s = seg_begin; s < seg_end; ++s) {
@@ -1761,7 +1862,7 @@ static void *baby_worker_fn(void *arg_ptr) {
             );
             rem -= (uint64_t)cnt;
         }
-        flush_pending_inserts(&cb_st);
+        flush_all_shards(&cb_st);
     }
 
     BSGS_ATOMIC_ADD_U64(&ctx->total_baby_pts, local_pts);
@@ -1876,16 +1977,19 @@ static bool rescan_segment_for_hit(
     return false;
 }
 
-static bool probe_giant_z(
+static inline bool probe_giant_prehashed(
     bsgs_ctx_t *ctx,
     fe64_t z,
+    size_t shard,
+    size_t slot,
+    uint64_t fp,
     uint64_t giant_j,
     rescan_scratch_t *sc,
     uint64_t *io_hits,
     uint64_t *io_rescan_pts
 ) {
     uint32_t seg_ids[64];
-    size_t n_hits = filter_query_fe64(&ctx->filter, z, seg_ids, 64u);
+    size_t n_hits = filter_query_prehashed(&ctx->filter, shard, slot, fp, seg_ids, 64u);
     if (n_hits == 0u) return false;
     *io_hits += (uint64_t)n_hits;
     for (size_t h = 0u; h < n_hits; ++h) {
@@ -1894,6 +1998,20 @@ static bool probe_giant_z(
         }
     }
     return false;
+}
+
+static bool probe_giant_z(
+    bsgs_ctx_t *ctx,
+    fe64_t z,
+    uint64_t giant_j,
+    rescan_scratch_t *sc,
+    uint64_t *io_hits,
+    uint64_t *io_rescan_pts
+) {
+    size_t shard = 0u, slot = 0u;
+    uint64_t fp = 0ULL;
+    filter_hash_fe64(&ctx->filter, z, &shard, &slot, &fp);
+    return probe_giant_prehashed(ctx, z, shard, slot, fp, giant_j, sc, io_hits, io_rescan_pts);
 }
 
 static bool check_exact_center_j(bsgs_ctx_t *ctx, uint64_t j) {
@@ -1942,17 +2060,22 @@ static void *giant_worker_fn(void *arg_ptr) {
     fe64_t   *g_inv       = (fe64_t *)malloc(B * sizeof(fe64_t));
     fe64_t   *g_pref      = (fe64_t *)malloc(B * sizeof(fe64_t));
     size_t   *zero_idx    = (size_t *)malloc(B * sizeof(size_t));
+    size_t   *g_shard     = (size_t *)malloc(B * sizeof(size_t));
+    size_t   *g_slot      = (size_t *)malloc(B * sizeof(size_t));
+    uint64_t *g_fp        = (uint64_t *)malloc(B * sizeof(uint64_t));
     jac64_t  *init_jacs   = (jac64_t *)malloc(2u * B * sizeof(jac64_t));
     aff64_t  *init_affs   = (aff64_t *)malloc(2u * B * sizeof(aff64_t));
 
     if (!sc.cur_buf || !sc.nxt_buf || !sc.roots || !sc.dx_buf || !sc.inv_buf || !sc.pref_buf ||
         !lane_j0 || !lane_len || !lane_active || !z_prev || !z_cur ||
-        !g_dx || !g_inv || !g_pref || !zero_idx || !init_jacs || !init_affs) {
+        !g_dx || !g_inv || !g_pref || !zero_idx || !g_shard || !g_slot || !g_fp ||
+        !init_jacs || !init_affs) {
         free(sc.cur_buf); free(sc.nxt_buf); free(sc.roots);
         free(sc.dx_buf); free(sc.inv_buf); free(sc.pref_buf);
         free(lane_j0); free(lane_len); free(lane_active);
         free(z_prev); free(z_cur); free(g_dx); free(g_inv); free(g_pref);
-        free(zero_idx); free(init_jacs); free(init_affs);
+        free(zero_idx); free(g_shard); free(g_slot); free(g_fp);
+        free(init_jacs); free(init_affs);
         return NULL;
     }
 
@@ -2082,10 +2205,26 @@ static void *giant_worker_fn(void *arg_ptr) {
             }
             if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
 
+            const uint8_t *fdata = ctx->filter.data;
+            const size_t sb = (size_t)ctx->filter.slot_bytes;
             for (size_t i = 0u; i < B; ++i) {
                 if (!lane_active[i]) continue;
+                filter_hash_fe64(&ctx->filter, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
+            }
+            size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
+            for (size_t i = 0u; i < pf_init; ++i) {
+                if (lane_active[i]) BSGS_PREFETCH_R(fdata + g_slot[i] * sb);
+            }
+            for (size_t i = 0u; i < B; ++i) {
+                size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
+                if (pf < B && lane_active[pf]) {
+                    BSGS_PREFETCH_R(fdata + g_slot[pf] * sb);
+                }
+                if (!lane_active[i]) continue;
                 local_steps++;
-                if (probe_giant_z(ctx, z_cur[i], lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
+                if (probe_giant_prehashed(
+                        ctx, z_cur[i], g_shard[i], g_slot[i], g_fp[i],
+                        lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
                     break;
                 }
             }
@@ -2136,7 +2275,8 @@ static void *giant_worker_fn(void *arg_ptr) {
     free(sc.dx_buf); free(sc.inv_buf); free(sc.pref_buf);
     free(lane_j0); free(lane_len); free(lane_active);
     free(z_prev); free(z_cur); free(g_dx); free(g_inv); free(g_pref);
-    free(zero_idx); free(init_jacs); free(init_affs);
+    free(zero_idx); free(g_shard); free(g_slot); free(g_fp);
+    free(init_jacs); free(init_affs);
     return NULL;
 }
 
@@ -2459,7 +2599,9 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     BSGS_ATOMIC_INIT(&ctx.total_rescan_pts, 0ULL);
 
 #if !defined(_WIN32)
-    pthread_mutex_init(&ctx.filter_mu, NULL);
+    for (uint32_t sh = 0u; sh < ctx.filter.n_shards; ++sh) {
+        pthread_mutex_init(&ctx.shard_mu[sh], NULL);
+    }
     pthread_mutex_init(&ctx.result_mu, NULL);
 #endif
 
@@ -2491,6 +2633,7 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
 #endif
     }
     double t_baby1 = bsgs_now_ms();
+    ctx.filter.inserted = (uint64_t)BSGS_ATOMIC_LOAD(&ctx.total_baby_pts);
 
     /* -------------------- Pass 2: Parallel 3M+1S Cubic-Rescaled Giant Scan -------------------- */
     double t_giant0 = bsgs_now_ms();
@@ -2527,7 +2670,9 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     double t_giant1 = bsgs_now_ms();
 
 #if !defined(_WIN32)
-    pthread_mutex_destroy(&ctx.filter_mu);
+    for (uint32_t sh = 0u; sh < ctx.filter.n_shards; ++sh) {
+        pthread_mutex_destroy(&ctx.shard_mu[sh]);
+    }
     pthread_mutex_destroy(&ctx.result_mu);
 #endif
 

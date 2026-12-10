@@ -62,6 +62,9 @@ typedef bool (*bsgs_point_cb_t)(const kng_fe256_t *x_coord, int64_t idx, void *u
 typedef struct {
     uint8_t  *data;       /* n_slots * slot_bytes contiguous buffer */
     size_t    n_slots;
+    size_t    shard_slots;/* slots per radix shard */
+    uint32_t  n_shards;   /* power of 2 in [1, 64] */
+    uint32_t  shard_mask; /* n_shards - 1 */
     uint32_t  slot_bytes; /* 2, 3, 4, or 5 bytes per slot */
     uint32_t  fp_bits;    /* 10, 16, 22, or 28 fingerprint bits */
     uint32_t  seg_bits;   /* 6, 8, 10, or 12 segment ID bits */
