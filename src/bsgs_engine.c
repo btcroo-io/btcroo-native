@@ -324,7 +324,7 @@ static inline fe64_t fe64_norm(fe64_t r) {
 static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     fe64_t out;
-    uint64_t t0, t1, t2, t3, c1, c2;
+    uint64_t t0, t1, t2, t3, c1;
     const uint64_t c64 = BSGS_SECP_C64;
     __asm__ (
         "adds  %[r0], %[a0], %[b0]\n\t"
@@ -336,9 +336,7 @@ static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
         "adcs  %[t1], %[r1], xzr\n\t"
         "adcs  %[t2], %[r2], xzr\n\t"
         "adcs  %[t3], %[r3], xzr\n\t"
-        "adc   %[c2], xzr, xzr\n\t"
-        "orr   %[c1], %[c1], %[c2]\n\t"
-        "cmp   %[c1], #0\n\t"
+        "ccmp  %[c1], #0, #0, cc\n\t"
         "csel  %[r0], %[t0], %[r0], ne\n\t"
         "csel  %[r1], %[t1], %[r1], ne\n\t"
         "csel  %[r2], %[t2], %[r2], ne\n\t"
@@ -347,7 +345,7 @@ static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
           [r2] "=&r" (out.v[2]), [r3] "=&r" (out.v[3]),
           [t0] "=&r" (t0), [t1] "=&r" (t1),
           [t2] "=&r" (t2), [t3] "=&r" (t3),
-          [c1] "=&r" (c1), [c2] "=&r" (c2)
+          [c1] "=&r" (c1)
         : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
           [b0] "r" (b.v[0]), [b1] "r" (b.v[1]), [b2] "r" (b.v[2]), [b3] "r" (b.v[3]),
           [c64] "r" (c64)
@@ -461,19 +459,16 @@ static inline fe64_t fe64_neg(fe64_t a) {
     "adcs  %[t1], %[t1], %[hi]\n\t" \
     "adcs  %[t2], %[t2], xzr\n\t" \
     "adcs  %[t3], %[t3], xzr\n\t" \
-    "csel  %[lo], %[c64], xzr, cs\n\t" \
-    "adds  %[t0], %[t0], %[lo]\n\t" \
-    "adcs  %[t1], %[t1], xzr\n\t" \
-    "adcs  %[t2], %[t2], xzr\n\t" \
-    "adcs  %[t3], %[t3], xzr\n\t" \
+    "adc   %[r4], xzr, xzr\n\t" \
     "adds  %[t4], %[t0], %[c64]\n\t" \
     "adcs  %[t5], %[t1], xzr\n\t" \
     "adcs  %[t6], %[t2], xzr\n\t" \
     "adcs  %[t7], %[t3], xzr\n\t" \
-    "csel  %[t0], %[t4], %[t0], cs\n\t" \
-    "csel  %[t1], %[t5], %[t1], cs\n\t" \
-    "csel  %[t2], %[t6], %[t2], cs\n\t" \
-    "csel  %[t3], %[t7], %[t3], cs\n\t"
+    "ccmp  %[r4], #0, #0, cc\n\t" \
+    "csel  %[t0], %[t4], %[t0], ne\n\t" \
+    "csel  %[t1], %[t5], %[t1], ne\n\t" \
+    "csel  %[t2], %[t6], %[t2], ne\n\t" \
+    "csel  %[t3], %[t7], %[t3], ne\n\t"
 
 static inline fe64_t fe64_mul(fe64_t a, fe64_t b) {
     fe64_t out;
@@ -2046,7 +2041,7 @@ size_t bsgs_seg_filter_query(
 #define BSGS_GIANT_CHUNK_DIV  4u
 #define BSGS_MAX_SHARDS       64u
 #define BSGS_SHARD_FLUSH_CAP  64u
-#define BSGS_GIANT_PREFETCH_D 32u
+#define BSGS_GIANT_PREFETCH_D 48u
 
 typedef struct {
     size_t   slot;
