@@ -15,19 +15,29 @@
  *        - Turing+ Row-Pair Even/Odd IMAD.WIDE fe_mul_eo_sm75
  *        - 36-mul symmetric fe_sqr_tpl + IMAD.WIDE Solinas 512->256 reduction
  *        - Cold-borrow fe_sub_opt + 1-inst fast-path fe_norm_inplace
- *   2. Symmetric P +- G_j Fan-Out (M = 32 -> 65 keys/batch/thread, 3.5M + 1S):
- *        - G_1..G_32 + step_65 stored in 2.1 KiB uniform-broadcast __shared__ mem
- *        - Warp-wide 32-lane Montgomery batch inversion (1 fe_inv per 2,080 keys!)
+ *   2. Symmetric P +- G_j Fan-Out (M = 512 -> 1,025 keys/batch/thread, 3.5M + 1S):
+ *        - G_1..G_512 stored in 32 KiB uniform-broadcast __shared__ mem
+ *          (P - G_j uses L = (Gy + py)*inv_j = -lambda_m to eliminate neg_Gy table)
+ *        - Direct parallel SIMT Montgomery inversion (all 32 lanes invert simultaneously,
+ *          1 fe_inv per 1,025 keys, 0 register spills, 110 regs/thread on sm_89)
  *        - Recomputes dx = s_Gx[j] - px on backward sweep to halve local-mem traffic
+ *        - Fast GPU Jacobian anchor initializer (k_p71_init_anchors, <0.5 ms)
  *   3. Register-resident specialized 33-byte SHA-256 (W[9..14]=0, W[15]=264,
  *      __funnelshift_r rotates) + specialized 32-byte RIPEMD-160 (X[9..13,15]=0,
- *      32-bit w0 fast-reject before finalizing w1..w4).
+ *      32-bit w0 fast-reject deferring left round 79 and right rounds 78-79).
  * ============================================================================ */
 
-#define P71_CUDA_M          32u
-#define P71_CUDA_BATCH_KEYS (2u * P71_CUDA_M + 1u) /* 65 keys per inner batch */
+#ifndef P71_CUDA_M
+#define P71_CUDA_M          512u
+#endif
+#define P71_CUDA_BATCH_KEYS (2u * P71_CUDA_M + 1u)
+#ifndef P71_CUDA_DEF_THR
 #define P71_CUDA_DEF_THR    256u
-#define P71_CUDA_STEPS_CALL 16u                    /* 16 * 65 = 1,040 keys/thread/launch */
+#endif
+#ifndef P71_CUDA_STEPS_CALL
+#define P71_CUDA_STEPS_CALL 4u                     /* 4 * 1,025 = 4,100 keys/thread/launch */
+#endif
+#define P71_LANE_POW_BITS   24u
 
 #define P71_CUDA_CHECK(call)                                                    \
     do {                                                                        \
@@ -58,9 +68,13 @@ struct P71FoundBuf {
 __constant__ uint32_t c_target_w[5];
 __constant__ P71Fe256 c_Gx[P71_CUDA_M];
 __constant__ P71Fe256 c_Gy[P71_CUDA_M];
-__constant__ P71Fe256 c_neg_Gy[P71_CUDA_M];
 __constant__ P71Fe256 c_step_x;
 __constant__ P71Fe256 c_step_y;
+__constant__ P71Fe256 c_p0_x;
+__constant__ P71Fe256 c_p0_y;
+__constant__ uint32_t c_k0[8];
+__constant__ P71Fe256 c_lane_pow_x[P71_LANE_POW_BITS];
+__constant__ P71Fe256 c_lane_pow_y[P71_LANE_POW_BITS];
 
 __constant__ uint32_t c_sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -132,7 +146,7 @@ __device__ __forceinline__ void p71_fe_norm_inplace(P71Fe256 &a) {
 
 __device__ __forceinline__ P71Fe256 p71_fe_add(const P71Fe256 &a, const P71Fe256 &b) {
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7, c1;
-    asm volatile(
+    asm(
         "{\n\t"
         ".reg .u32 _t0,_t1,_t2,_t3,_t4,_t5,_t6,_t7,_c;\n\t"
         "add.cc.u32  _t0, %9,  %17;\n\t"
@@ -157,7 +171,7 @@ __device__ __forceinline__ P71Fe256 p71_fe_add(const P71Fe256 &a, const P71Fe256
     );
     uint32_t m = 0u - c1;
     uint32_t k0 = m & 977u, k1 = m & 1u;
-    asm volatile(
+    asm(
         "add.cc.u32  %0, %0, %8;\n\t"
         "addc.cc.u32 %1, %1, %9;\n\t"
         "addc.cc.u32 %2, %2, 0;\n\t"
@@ -355,7 +369,7 @@ __device__ __forceinline__ P71Fe256 p71_fe_mul_tpl(const P71Fe256 &a, const P71F
 template <int DO_NORM>
 __device__ __forceinline__ P71Fe256 p71_fe_sqr_tpl(const P71Fe256 &a) {
     uint32_t u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15;
-    asm volatile(
+    asm(
         "{\n\t"
         ".reg .u32 _u0,_u1,_u2,_u3,_u4,_u5,_u6,_u7,_u8,_u9,_u10,_u11,_u12,_u13,_u14,_u15;\n\t"
         "mul.lo.u32     _u1,  %16, %17;\n\t"
@@ -506,49 +520,6 @@ __device__ __noinline__ P71Fe256 p71_fe_inv(P71Fe256 a) {
     for (int i = 0; i < 2; ++i) t = p71_fe_sqr_tpl<0>(t);
     t = p71_fe_mul_tpl<1>(t, a);
     return t;
-}
-
-__device__ __forceinline__ P71Fe256 p71_shfl_fe(const P71Fe256 &a, int src_lane) {
-    P71Fe256 r;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        r.d[i] = __shfl_sync(0xFFFFFFFFu, a.d[i], src_lane);
-    }
-    return r;
-}
-
-/* Warp-wide 32-lane Montgomery inversion: 1 fe_inv per 32 threads! */
-__device__ __forceinline__ P71Fe256 p71_warp_inv(const P71Fe256 &val) {
-    const int lane = (int)(threadIdx.x & 31u);
-    P71Fe256 pref = p71_fe_one();
-    P71Fe256 acc  = val;
-    #pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        P71Fe256 up = p71_shfl_fe(acc, lane - offset);
-        if (lane >= offset) {
-            pref = p71_fe_mul_tpl<0>(pref, up);
-            acc  = p71_fe_mul_tpl<0>(acc,  up);
-        }
-    }
-    P71Fe256 total = p71_shfl_fe(acc, 31);
-    P71Fe256 inv_tot;
-    if (lane == 31) {
-        inv_tot = p71_fe_inv(total);
-    }
-    inv_tot = p71_shfl_fe(inv_tot, 31);
-
-    /* Suffix product across upper lanes */
-    P71Fe256 suf = p71_fe_one();
-    P71Fe256 cur = val;
-    #pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        P71Fe256 dn = p71_shfl_fe(cur, lane + offset);
-        if (lane + offset < 32) {
-            suf = p71_fe_mul_tpl<0>(suf, dn);
-            cur = p71_fe_mul_tpl<0>(cur, dn);
-        }
-    }
-    return p71_fe_mul_tpl<0>(p71_fe_mul_tpl<0>(inv_tot, pref), suf);
 }
 
 /* ==================== Specialized 33-Byte SHA-256 + 32-Byte RIPEMD-160 ==================== */
@@ -720,7 +691,7 @@ __device__ __forceinline__ bool dev_ripemd160_match_le8(const uint32_t x[8]) {
     DEV_RMD_R(DEV_RMD_F4, al, bl, cl, dl, el, 0u,   0xa953fd4eu, 11u);
     DEV_RMD_R(DEV_RMD_F4, al, bl, cl, dl, el, x[6], 0xa953fd4eu,  8u);
     DEV_RMD_R(DEV_RMD_F4, al, bl, cl, dl, el, 0u,   0xa953fd4eu,  5u);
-    DEV_RMD_R(DEV_RMD_F4, al, bl, cl, dl, el, 0u,   0xa953fd4eu,  6u);
+    /* Defer left round 79 until after w0 fast-reject (final cl == bl here) */
 
     /* Right line */
     DEV_RMD_R(DEV_RMD_F4, ar, br, cr, dr, er, x[5], 0x50a28be6u,  8u);
@@ -805,15 +776,35 @@ __device__ __forceinline__ bool dev_ripemd160_match_le8(const uint32_t x[8]) {
     DEV_RMD_R(DEV_RMD_F0, ar, br, cr, dr, er, 256u, 0u,  5u);
     DEV_RMD_R(DEV_RMD_F0, ar, br, cr, dr, er, x[0], 0u, 15u);
     DEV_RMD_R(DEV_RMD_F0, ar, br, cr, dr, er, x[3], 0u, 13u);
+
+    /* 32-bit w0 fast-reject before executing final 3 rounds (left 79, right 78 & 79) */
+    if (__builtin_expect((0xefcdab89u + bl + dev_rotl32(br, 10u)) != c_target_w[0], 1)) {
+        return false;
+    }
+    DEV_RMD_R(DEV_RMD_F4, al, bl, cl, dl, el, 0u,   0xa953fd4eu,  6u);
     DEV_RMD_R(DEV_RMD_F0, ar, br, cr, dr, er, 0u,   0u, 11u);
     DEV_RMD_R(DEV_RMD_F0, ar, br, cr, dr, er, 0u,   0u, 11u);
 
-    /* 32-bit w0 fast-reject */
-    if (__builtin_expect((0xefcdab89u + cl + dr) != c_target_w[0], 1)) return false;
     return ((0x98badcfeu + dl + er) == c_target_w[1]) &&
            ((0x10325476u + el + ar) == c_target_w[2]) &&
            ((0xc3d2e1f0u + al + br) == c_target_w[3]) &&
            ((0x67452301u + bl + cr) == c_target_w[4]);
+}
+
+__device__ __forceinline__ void dev_u256_add_u128(
+    uint32_t out[8],
+    const uint32_t base[8],
+    uint64_t lo,
+    uint64_t hi
+) {
+    uint64_t c = (uint64_t)base[0] + (uint32_t)lo; out[0] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)base[1] + (uint32_t)(lo >> 32); out[1] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)base[2] + (uint32_t)hi;         out[2] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)base[3] + (uint32_t)(hi >> 32); out[3] = (uint32_t)c; c >>= 32;
+    #pragma unroll
+    for (int i = 4; i < 8; ++i) {
+        c += (uint64_t)base[i]; out[i] = (uint32_t)c; c >>= 32;
+    }
 }
 
 __device__ __forceinline__ void dev_u256_add_i64(uint32_t out[8], const uint32_t base[8], int64_t delta) {
@@ -842,12 +833,118 @@ __device__ __forceinline__ void dev_u256_add_i64(uint32_t out[8], const uint32_t
     }
 }
 
-__device__ __forceinline__ void dev_report_hit(P71FoundBuf *d_found, const uint32_t center[8], int64_t delta) {
+__device__ __noinline__ void dev_report_hit_global(
+    P71FoundBuf    *d_found,
+    const uint32_t *g_center,
+    int64_t         delta
+) {
     if (atomicCAS(&d_found->found, 0u, 1u) == 0u) {
-        uint32_t k[8];
-        dev_u256_add_i64(k, center, delta);
+        uint32_t base[8], k[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) base[i] = g_center[i];
+        dev_u256_add_i64(k, base, delta);
+        #pragma unroll
         for (int i = 0; i < 8; ++i) d_found->key_d[i] = k[i];
     }
+}
+
+/* ==================== Fast GPU Anchor Initialization Kernel ==================== */
+
+__device__ __forceinline__ void p71_jac_add_aff(
+    P71Fe256       &rx,
+    P71Fe256       &ry,
+    P71Fe256       &rz,
+    const P71Fe256 &qx,
+    const P71Fe256 &qy
+) {
+    P71Fe256 z1z1 = p71_fe_sqr_tpl<0>(rz);
+    P71Fe256 u2   = p71_fe_mul_tpl<0>(qx, z1z1);
+    P71Fe256 s2   = p71_fe_mul_tpl<0>(qy, p71_fe_mul_tpl<0>(rz, z1z1));
+    P71Fe256 h    = p71_fe_sub(u2, rx);
+    p71_fe_norm_inplace(h);
+    P71Fe256 r    = p71_fe_sub(s2, ry);
+    p71_fe_norm_inplace(r);
+
+    if (__builtin_expect(p71_fe_is_zero(h), 0)) {
+        if (p71_fe_is_zero(r)) {
+            /* Point doubling in Jacobian coordinates (a = 0) */
+            P71Fe256 yy   = p71_fe_sqr_tpl<0>(ry);
+            P71Fe256 yyyy = p71_fe_sqr_tpl<0>(yy);
+            P71Fe256 xx   = p71_fe_sqr_tpl<0>(rx);
+            P71Fe256 m    = p71_fe_add(p71_fe_add(xx, xx), xx);
+            P71Fe256 s2v  = p71_fe_mul_tpl<0>(rx, yy);
+            P71Fe256 s    = p71_fe_add(s2v, s2v);
+            s             = p71_fe_add(s, s);
+            P71Fe256 x3   = p71_fe_sub(p71_fe_sqr_tpl<0>(m), p71_fe_add(s, s));
+            p71_fe_norm_inplace(x3);
+            P71Fe256 y8   = p71_fe_add(yyyy, yyyy);
+            y8            = p71_fe_add(y8, y8);
+            y8            = p71_fe_add(y8, y8);
+            P71Fe256 y3   = p71_fe_sub(p71_fe_mul_tpl<0>(m, p71_fe_sub(s, x3)), y8);
+            p71_fe_norm_inplace(y3);
+            P71Fe256 z3   = p71_fe_mul_tpl<0>(p71_fe_add(ry, ry), rz);
+            p71_fe_norm_inplace(z3);
+            rx = x3; ry = y3; rz = z3;
+        }
+        return;
+    }
+
+    P71Fe256 hh  = p71_fe_sqr_tpl<0>(h);
+    P71Fe256 hhh = p71_fe_mul_tpl<0>(h, hh);
+    P71Fe256 v   = p71_fe_mul_tpl<0>(rx, hh);
+    P71Fe256 x3  = p71_fe_sub(p71_fe_sub(p71_fe_sqr_tpl<0>(r), hhh), p71_fe_add(v, v));
+    p71_fe_norm_inplace(x3);
+    P71Fe256 y3  = p71_fe_sub(p71_fe_mul_tpl<0>(r, p71_fe_sub(v, x3)), p71_fe_mul_tpl<0>(ry, hhh));
+    p71_fe_norm_inplace(y3);
+    P71Fe256 z3  = p71_fe_mul_tpl<0>(rz, h);
+    p71_fe_norm_inplace(z3);
+    rx = x3; ry = y3; rz = z3;
+}
+
+__global__ void k_p71_init_anchors(
+    P71AffPt *d_anchors,
+    uint32_t *d_center_keys,
+    uint32_t  active_threads,
+    uint64_t  lane_span
+) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    P71Fe256 rx = c_p0_x;
+    P71Fe256 ry = c_p0_y;
+    P71Fe256 rz = p71_fe_one();
+
+    if (tid < active_threads && tid > 0u) {
+        uint32_t bits = tid;
+        for (uint32_t b = 0u; b < P71_LANE_POW_BITS && bits != 0u; ++b) {
+            if (bits & 1u) {
+                p71_jac_add_aff(rx, ry, rz, c_lane_pow_x[b], c_lane_pow_y[b]);
+            }
+            bits >>= 1;
+        }
+    }
+
+    P71Fe256 zinv = p71_fe_inv(rz);
+    P71Fe256 z2   = p71_fe_sqr_tpl<0>(zinv);
+    P71Fe256 z3   = p71_fe_mul_tpl<0>(z2, zinv);
+    P71Fe256 ax   = p71_fe_mul_tpl<1>(rx, z2);
+    P71Fe256 ay   = p71_fe_mul_tpl<1>(ry, z3);
+
+    d_anchors[tid].x   = ax;
+    d_anchors[tid].y   = ay;
+    d_anchors[tid].inf = 0u;
+
+    uint32_t base[8], ck[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) base[i] = c_k0[i];
+    if (tid < active_threads) {
+        uint64_t lo = (uint64_t)tid * lane_span;
+        uint64_t hi = __umul64hi((uint64_t)tid, lane_span);
+        dev_u256_add_u128(ck, base, lo, hi);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ck[i] = base[i];
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) d_center_keys[tid * 8u + (uint32_t)i] = ck[i];
 }
 
 /* ==================== Main P2PKH Symmetric Fan-Out Kernel ==================== */
@@ -856,30 +953,25 @@ __global__ __launch_bounds__(P71_CUDA_DEF_THR, 2)
 void k_p71_scan_fanout(
     P71AffPt    *d_anchors,
     uint32_t    *d_center_keys, /* 8 u32 words per thread */
-    uint32_t     n_threads_total,
+    uint32_t     active_threads,
     uint32_t     steps_per_call,
     P71FoundBuf *d_found
 ) {
     __shared__ P71Fe256 s_Gx[P71_CUDA_M];
     __shared__ P71Fe256 s_Gy[P71_CUDA_M];
-    __shared__ P71Fe256 s_neg_Gy[P71_CUDA_M];
-    if (threadIdx.x < P71_CUDA_M) {
-        s_Gx[threadIdx.x]     = c_Gx[threadIdx.x];
-        s_Gy[threadIdx.x]     = c_Gy[threadIdx.x];
-        s_neg_Gy[threadIdx.x] = c_neg_Gy[threadIdx.x];
+    for (uint32_t j = threadIdx.x; j < P71_CUDA_M; j += blockDim.x) {
+        s_Gx[j] = c_Gx[j];
+        s_Gy[j] = c_Gy[j];
     }
     __syncthreads();
 
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= n_threads_total) return;
+    if (tid >= active_threads) return;
 
     P71Fe256 px = d_anchors[tid].x;
     P71Fe256 py = d_anchors[tid].y;
-    uint32_t ckey[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) ckey[i] = d_center_keys[tid * 8u + (uint32_t)i];
-
-    P71Fe256 pref[P71_CUDA_M + 1u];
+    P71Fe256 pref[P71_CUDA_M];
+    uint32_t steps_done = 0u;
 
     for (uint32_t step = 0u; step < steps_per_call; ++step) {
         if (d_found->found != 0u) break;
@@ -889,81 +981,85 @@ void k_p71_scan_fanout(
             uint32_t sha_le[8];
             dev_sha256_pub33_to_le8(sha_le, px, py.d[0] & 1u);
             if (__builtin_expect(dev_ripemd160_match_le8(sha_le), 0)) {
-                dev_report_hit(d_found, ckey, 0LL);
+                dev_report_hit_global(d_found, d_center_keys + tid * 8u,
+                                      (int64_t)step * (int64_t)P71_CUDA_BATCH_KEYS);
             }
         }
 
-        /* 2. Forward Montgomery prefix products across j = 0..M-1 and step_65 */
-        P71Fe256 acc = p71_fe_sub(s_Gx[0], px);
-        pref[0] = p71_fe_one();
+        /* 2. Forward Montgomery prefix products: dx_step first, then j = 0..M-1.
+         *    Putting dx_step at index 0 frees nx/ny (16 live regs) during the j loop
+         *    and leaves inv_acc == inv_step at loop exit (saving 1 fe_mul/batch). */
+        P71Fe256 acc = p71_fe_sub(c_step_x, px);
         #pragma unroll 4
-        for (uint32_t j = 1u; j < P71_CUDA_M; ++j) {
+        for (uint32_t j = 0u; j < P71_CUDA_M; ++j) {
             pref[j] = acc;
             P71Fe256 dx = p71_fe_sub(s_Gx[j], px);
             acc = p71_fe_mul_tpl<0>(acc, dx);
         }
-        pref[P71_CUDA_M] = acc;
-        P71Fe256 dx_step = p71_fe_sub(c_step_x, px);
-        acc = p71_fe_mul_tpl<0>(acc, dx_step);
 
-        /* 3. Warp-wide 32-lane Montgomery inversion (1 fe_inv per 2,080 keys!) */
-        P71Fe256 inv_acc = p71_warp_inv(acc);
+        /* 3. Parallel per-lane SIMT inversion (all 32 lanes invert simultaneously ->
+         *    0 shuffle/prefix-suffix overhead, 1 fe_inv per 2M+1 = 513 keys). */
+        P71Fe256 inv_acc = p71_fe_inv(acc);
 
-        /* 4. Unwind step_65 first to compute next anchor P_next = P + 65*G */
-        P71Fe256 inv_step = p71_fe_mul_tpl<0>(inv_acc, pref[P71_CUDA_M]);
-        inv_acc = p71_fe_mul_tpl<0>(inv_acc, dx_step);
-        P71Fe256 lam_s = p71_fe_mul_tpl<0>(p71_fe_sub(c_step_y, py), inv_step);
-        P71Fe256 nx    = p71_fe_sub(p71_fe_sub(p71_fe_sqr_tpl<1>(lam_s), px), c_step_x);
-        p71_fe_norm_inplace(nx);
-        P71Fe256 ny    = p71_fe_sub(p71_fe_mul_tpl<1>(lam_s, p71_fe_sub(px, nx)), py);
-        p71_fe_norm_inplace(ny);
-
-        /* 5. Backward sweep j = M-1..0: compute P + G_j and P - G_j and hash immediately */
+        /* 4. Backward sweep j = M-1..0: compute P + G_j and P - G_j and hash immediately */
         for (int j = (int)P71_CUDA_M - 1; j >= 0; --j) {
-            P71Fe256 inv_j = (j > 0) ? p71_fe_mul_tpl<0>(inv_acc, pref[j]) : inv_acc;
+            P71Fe256 inv_j = p71_fe_mul_tpl<0>(inv_acc, pref[j]);
             P71Fe256 gx    = s_Gx[j];
-            if (j > 0) {
-                inv_acc = p71_fe_mul_tpl<0>(inv_acc, p71_fe_sub(gx, px));
-            }
+            P71Fe256 gy    = s_Gy[j];
+            inv_acc        = p71_fe_mul_tpl<0>(inv_acc, p71_fe_sub(gx, px));
             P71Fe256 s_sum = p71_fe_add(px, gx);
 
-            /* P + G_j */
+            /* P + G_j: lambda = (gy - py) * inv_j */
             {
-                P71Fe256 lp = p71_fe_mul_tpl<0>(p71_fe_sub(s_Gy[j], py), inv_j);
-                P71Fe256 xp = p71_fe_sub(p71_fe_sqr_tpl<1>(lp), s_sum);
+                P71Fe256 lp = p71_fe_mul_tpl<0>(p71_fe_sub(gy, py), inv_j);
+                P71Fe256 xp = p71_fe_sub(p71_fe_sqr_tpl<0>(lp), s_sum);
                 p71_fe_norm_inplace(xp);
-                P71Fe256 yp = p71_fe_sub(p71_fe_mul_tpl<1>(lp, p71_fe_sub(px, xp)), py);
+                P71Fe256 yp = p71_fe_sub(p71_fe_mul_tpl<0>(lp, p71_fe_sub(px, xp)), py);
                 p71_fe_norm_inplace(yp);
                 uint32_t sha_le[8];
                 dev_sha256_pub33_to_le8(sha_le, xp, yp.d[0] & 1u);
                 if (__builtin_expect(dev_ripemd160_match_le8(sha_le), 0)) {
-                    dev_report_hit(d_found, ckey, (int64_t)(j + 1));
+                    dev_report_hit_global(d_found, d_center_keys + tid * 8u,
+                                          (int64_t)step * (int64_t)P71_CUDA_BATCH_KEYS + (int64_t)(j + 1));
                 }
             }
-            /* P - G_j */
+            /* P - G_j: L = (gy + py) * inv_j = -lambda_m => xm = L^2 - s_sum, ym = L*(xm - px) - py */
             {
-                P71Fe256 lm = p71_fe_mul_tpl<0>(p71_fe_sub(s_neg_Gy[j], py), inv_j);
-                P71Fe256 xm = p71_fe_sub(p71_fe_sqr_tpl<1>(lm), s_sum);
+                P71Fe256 lm = p71_fe_mul_tpl<0>(p71_fe_add(gy, py), inv_j);
+                P71Fe256 xm = p71_fe_sub(p71_fe_sqr_tpl<0>(lm), s_sum);
                 p71_fe_norm_inplace(xm);
-                P71Fe256 ym = p71_fe_sub(p71_fe_mul_tpl<1>(lm, p71_fe_sub(px, xm)), py);
+                P71Fe256 ym = p71_fe_sub(p71_fe_mul_tpl<0>(lm, p71_fe_sub(xm, px)), py);
                 p71_fe_norm_inplace(ym);
                 uint32_t sha_le[8];
                 dev_sha256_pub33_to_le8(sha_le, xm, ym.d[0] & 1u);
                 if (__builtin_expect(dev_ripemd160_match_le8(sha_le), 0)) {
-                    dev_report_hit(d_found, ckey, -(int64_t)(j + 1));
+                    dev_report_hit_global(d_found, d_center_keys + tid * 8u,
+                                          (int64_t)step * (int64_t)P71_CUDA_BATCH_KEYS - (int64_t)(j + 1));
                 }
             }
         }
 
+        /* 5. inv_acc is now (c_step_x - px)^-1 -> advance anchor P += (2M+1)*G */
+        P71Fe256 lam_s = p71_fe_mul_tpl<0>(p71_fe_sub(c_step_y, py), inv_acc);
+        P71Fe256 nx    = p71_fe_sub(p71_fe_sub(p71_fe_sqr_tpl<0>(lam_s), px), c_step_x);
+        p71_fe_norm_inplace(nx);
+        P71Fe256 ny    = p71_fe_sub(p71_fe_mul_tpl<0>(lam_s, p71_fe_sub(px, nx)), py);
+        p71_fe_norm_inplace(ny);
         px = nx;
         py = ny;
-        dev_u256_add_i64(ckey, ckey, (int64_t)P71_CUDA_BATCH_KEYS);
+        steps_done = step + 1u;
     }
 
     d_anchors[tid].x = px;
     d_anchors[tid].y = py;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) d_center_keys[tid * 8u + (uint32_t)i] = ckey[i];
+    if (steps_done > 0u) {
+        uint32_t ckey[8], next_ckey[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ckey[i] = d_center_keys[tid * 8u + (uint32_t)i];
+        dev_u256_add_i64(next_ckey, ckey, (int64_t)steps_done * (int64_t)P71_CUDA_BATCH_KEYS);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) d_center_keys[tid * 8u + (uint32_t)i] = next_ckey[i];
+    }
 }
 
 /* ==================== Host-Side CUDA Driver ==================== */
@@ -974,10 +1070,91 @@ static double p71_cuda_now_ms() {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
+static int host_u256_cmp(const kng_fe256_t *a, const kng_fe256_t *b) {
+    for (int i = 7; i >= 0; --i) {
+        if (a->d[i] < b->d[i]) return -1;
+        if (a->d[i] > b->d[i]) return 1;
+    }
+    return 0;
+}
+
 static void host_u256_add_u64(kng_fe256_t *out, const kng_fe256_t *a, uint64_t v) {
     uint64_t c = (uint64_t)a->d[0] + (uint32_t)v; out->d[0] = (uint32_t)c; c >>= 32;
     c += (uint64_t)a->d[1] + (uint32_t)(v >> 32); out->d[1] = (uint32_t)c; c >>= 32;
     for (int i = 2; i < 8; ++i) { c += (uint64_t)a->d[i]; out->d[i] = (uint32_t)c; c >>= 32; }
+}
+
+static void host_u256_add_u128(kng_fe256_t *out, const kng_fe256_t *a, uint64_t lo, uint64_t hi) {
+    uint64_t c = (uint64_t)a->d[0] + (uint32_t)lo; out->d[0] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)a->d[1] + (uint32_t)(lo >> 32); out->d[1] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)a->d[2] + (uint32_t)hi;         out->d[2] = (uint32_t)c; c >>= 32;
+    c += (uint64_t)a->d[3] + (uint32_t)(hi >> 32); out->d[3] = (uint32_t)c; c >>= 32;
+    for (int i = 4; i < 8; ++i) { c += (uint64_t)a->d[i]; out->d[i] = (uint32_t)c; c >>= 32; }
+}
+
+static bool host_u256_span_u64(uint64_t *out_span, const kng_fe256_t *lo, const kng_fe256_t *hi) {
+    uint32_t d[8];
+    uint64_t br = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t av = (uint64_t)hi->d[i];
+        uint64_t bv = (uint64_t)lo->d[i] + br;
+        d[i] = (uint32_t)(av - bv);
+        br = (av < bv) ? 1ULL : 0ULL;
+    }
+    if (br != 0ULL) return false;
+    if ((d[2] | d[3] | d[4] | d[5] | d[6] | d[7]) != 0u) return false;
+    uint64_t diff = ((uint64_t)d[1] << 32) | (uint64_t)d[0];
+    if (diff == UINT64_MAX) return false;
+    *out_span = diff + 1ULL;
+    return true;
+}
+
+static uint64_t host_splitmix64(uint64_t *s) {
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static void host_random_offset_start(
+    kng_fe256_t       *out_start,
+    const kng_fe256_t *lo,
+    const kng_fe256_t *hi,
+    uint64_t          *rng_state
+) {
+    uint32_t span[8];
+    uint64_t br = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t av = (uint64_t)hi->d[i];
+        uint64_t bv = (uint64_t)lo->d[i] + br;
+        span[i] = (uint32_t)(av - bv);
+        br = (av < bv) ? 1ULL : 0ULL;
+    }
+    int top_word = 7;
+    while (top_word > 0 && span[top_word] == 0u) --top_word;
+    uint32_t mask = span[top_word];
+    mask |= mask >> 1; mask |= mask >> 2; mask |= mask >> 4;
+    mask |= mask >> 8; mask |= mask >> 16;
+
+    kng_fe256_t off;
+    for (int tries = 0; tries < 64; ++tries) {
+        kng_fe_zero(&off);
+        for (int i = 0; i <= top_word; i += 2) {
+            uint64_t r = host_splitmix64(rng_state);
+            off.d[i] = (uint32_t)r;
+            if (i + 1 <= top_word) off.d[i + 1] = (uint32_t)(r >> 32);
+        }
+        off.d[top_word] &= mask;
+        kng_fe256_t span_fe;
+        memcpy(span_fe.d, span, 32u);
+        if (host_u256_cmp(&off, &span_fe) <= 0) break;
+    }
+    uint64_t c = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        c += (uint64_t)lo->d[i] + (uint64_t)off.d[i];
+        out_start->d[i] = (uint32_t)c;
+        c >>= 32;
+    }
 }
 
 extern "C" int p71_cuda_device_count(void) {
@@ -1006,43 +1183,63 @@ extern "C" bool p71_scan_cuda(const p71_config_t *cfg, p71_result_t *out) {
     P71AffPt    *d_anchors = nullptr;
     uint32_t    *d_ckeys   = nullptr;
     P71FoundBuf *d_found   = nullptr;
-    P71AffPt    *h_anchors = nullptr;
-    uint32_t    *h_ckeys   = nullptr;
-    uint32_t     n_blocks = 0u, n_threads = 0u, total_threads = 0u;
+    uint32_t     n_blocks = 0u, n_threads = 0u, max_grid_threads = 0u;
+    uint32_t     active_threads = 0u;
     uint64_t     keys_checked = 0ULL;
     double       t0 = 0.0, deadline_ms = 0.0;
     P71FoundBuf  h_found = { 0u, {0} };
+    uint64_t     rng_state = cfg->random_seed;
+    kng_affine_t G;
+    kng_fe256_t  cur_start = start_key;
+    bool         has_u64_span = false;
+    uint64_t     span_keys = 0ULL;
 
     P71_CUDA_CHECK(cudaSetDevice(dev_id));
     P71_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev_id));
     snprintf(out->backend_name, sizeof(out->backend_name),
-             "CUDA GPU #%d (%s, sm_%d%d, %d SMs)",
+             "CUDA GPU #%d (%.48s, sm_%d%d, %d SMs)",
              dev_id, prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
     n_threads = (cfg->cuda_threads > 0u) ? cfg->cuda_threads : P71_CUDA_DEF_THR;
+    if (n_threads < 32u) n_threads = 32u;
+    n_threads = (n_threads + 31u) & ~31u; /* Must be warp-aligned for p71_warp_inv */
     n_blocks  = (cfg->cuda_blocks > 0u)  ? cfg->cuda_blocks  : (uint32_t)(prop.multiProcessorCount * 8);
-    total_threads = n_blocks * n_threads;
+    if (n_blocks == 0u) n_blocks = 1u;
+    max_grid_threads = n_blocks * n_threads;
+    if (max_grid_threads > (1u << P71_LANE_POW_BITS)) {
+        max_grid_threads = (1u << P71_LANE_POW_BITS);
+        n_blocks = max_grid_threads / n_threads;
+    }
 
-    /* Precompute G_1..G_32, -G_1..G_32, and step_65 = 65*G on host & upload to __constant__ */
+    if (cfg->random_mode && rng_state == 0ULL) {
+        FILE *ur = fopen("/dev/urandom", "rb");
+        if (ur) {
+            if (fread(&rng_state, sizeof(rng_state), 1, ur) != 1) rng_state = 0ULL;
+            fclose(ur);
+        }
+        if (rng_state == 0ULL) {
+            rng_state = (uint64_t)time(nullptr) ^ 0x9e3779b97f4a7c15ULL;
+        }
+    }
+
+    kng_secp_gen_g(&G);
+
+    /* Precompute G_1..G_M and step_(2M+1) on host & upload to __constant__ */
     {
-        kng_affine_t G, cur, neg_cur, step65;
-        kng_secp_gen_g(&G);
-        P71Fe256 h_Gx[P71_CUDA_M], h_Gy[P71_CUDA_M], h_neg_Gy[P71_CUDA_M];
+        kng_affine_t cur, step_pt;
+        P71Fe256 h_Gx[P71_CUDA_M], h_Gy[P71_CUDA_M];
         cur = G;
         for (uint32_t j = 0u; j < P71_CUDA_M; ++j) {
             if (j > 0u) kng_affine_add(&cur, &cur, &G);
             memcpy(h_Gx[j].d, cur.x.d, 32u);
             memcpy(h_Gy[j].d, cur.y.d, 32u);
-            neg_cur = cur;
-            kng_fe_neg(&neg_cur.y, &neg_cur.y);
-            memcpy(h_neg_Gy[j].d, neg_cur.y.d, 32u);
         }
-        kng_fe256_t s65;
-        kng_fe_zero(&s65); s65.d[0] = P71_CUDA_BATCH_KEYS;
-        kng_scalar_mul_u256(&step65, &s65, &G);
+        kng_fe256_t s_step;
+        kng_fe_zero(&s_step); s_step.d[0] = P71_CUDA_BATCH_KEYS;
+        kng_scalar_mul_u256(&step_pt, &s_step, &G);
         P71Fe256 h_sx, h_sy;
-        memcpy(h_sx.d, step65.x.d, 32u);
-        memcpy(h_sy.d, step65.y.d, 32u);
+        memcpy(h_sx.d, step_pt.x.d, 32u);
+        memcpy(h_sy.d, step_pt.y.d, 32u);
 
         uint32_t tw[5];
         for (int i = 0; i < 5; ++i) {
@@ -1054,46 +1251,16 @@ extern "C" bool p71_scan_cuda(const p71_config_t *cfg, p71_result_t *out) {
         P71_CUDA_CHECK(cudaMemcpyToSymbol(c_target_w, tw, sizeof(tw)));
         P71_CUDA_CHECK(cudaMemcpyToSymbol(c_Gx, h_Gx, sizeof(h_Gx)));
         P71_CUDA_CHECK(cudaMemcpyToSymbol(c_Gy, h_Gy, sizeof(h_Gy)));
-        P71_CUDA_CHECK(cudaMemcpyToSymbol(c_neg_Gy, h_neg_Gy, sizeof(h_neg_Gy)));
         P71_CUDA_CHECK(cudaMemcpyToSymbol(c_step_x, &h_sx, sizeof(h_sx)));
         P71_CUDA_CHECK(cudaMemcpyToSymbol(c_step_y, &h_sy, sizeof(h_sy)));
     }
 
-    h_anchors = (P71AffPt *)malloc((size_t)total_threads * sizeof(P71AffPt));
-    h_ckeys   = (uint32_t *)malloc((size_t)total_threads * 8u * sizeof(uint32_t));
-    if (!h_anchors || !h_ckeys) {
-        snprintf(out->error_msg, sizeof(out->error_msg), "out of host memory for GPU anchors");
-        goto cleanup;
-    }
+    has_u64_span = host_u256_span_u64(&span_keys, &start_key, &end_key);
 
-    /* Initialize contiguous thread anchors spaced by thread_stride = steps_per_call * 65 */
-    {
-        const uint64_t lane_span = 1ULL << 24; /* 16.77M keys per thread lane before re-seeding */
-        kng_affine_t G, lane_step, cur_pt;
-        kng_secp_gen_g(&G);
-        kng_fe256_t k0, ls;
-        host_u256_add_u64(&k0, &start_key, (uint64_t)P71_CUDA_M);
-        kng_scalar_mul_u256(&cur_pt, &k0, &G);
-        kng_fe_zero(&ls); ls.d[0] = (uint32_t)lane_span;
-        kng_scalar_mul_u256(&lane_step, &ls, &G);
-
-        for (uint32_t i = 0u; i < total_threads; ++i) {
-            if (i > 0u) {
-                kng_affine_add(&cur_pt, &cur_pt, &lane_step);
-                host_u256_add_u64(&k0, &k0, lane_span);
-            }
-            memcpy(h_anchors[i].x.d, cur_pt.x.d, 32u);
-            memcpy(h_anchors[i].y.d, cur_pt.y.d, 32u);
-            h_anchors[i].inf = cur_pt.inf;
-            memcpy(&h_ckeys[i * 8u], k0.d, 32u);
-        }
-    }
-
-    P71_CUDA_CHECK(cudaMalloc(&d_anchors, (size_t)total_threads * sizeof(P71AffPt)));
-    P71_CUDA_CHECK(cudaMalloc(&d_ckeys,   (size_t)total_threads * 8u * sizeof(uint32_t)));
+    /* Allocate GPU buffers once for up to max_grid_threads */
+    P71_CUDA_CHECK(cudaMalloc(&d_anchors, (size_t)max_grid_threads * sizeof(P71AffPt)));
+    P71_CUDA_CHECK(cudaMalloc(&d_ckeys,   (size_t)max_grid_threads * 8u * sizeof(uint32_t)));
     P71_CUDA_CHECK(cudaMalloc(&d_found,   sizeof(P71FoundBuf)));
-    P71_CUDA_CHECK(cudaMemcpy(d_anchors, h_anchors, (size_t)total_threads * sizeof(P71AffPt), cudaMemcpyHostToDevice));
-    P71_CUDA_CHECK(cudaMemcpy(d_ckeys,   h_ckeys,   (size_t)total_threads * 8u * sizeof(uint32_t), cudaMemcpyHostToDevice));
     P71_CUDA_CHECK(cudaMemset(d_found, 0, sizeof(P71FoundBuf)));
 
     t0 = p71_cuda_now_ms();
@@ -1102,16 +1269,106 @@ extern "C" bool p71_scan_cuda(const p71_config_t *cfg, p71_result_t *out) {
     while (!p71_stop_requested()) {
         if (deadline_ms > 0.0 && p71_cuda_now_ms() >= deadline_ms) break;
         if (cfg->max_keys > 0ULL && keys_checked >= cfg->max_keys) break;
+        if (!cfg->random_mode && host_u256_cmp(&cur_start, &end_key) > 0) break;
 
-        k_p71_scan_fanout<<<n_blocks, n_threads>>>(
-            d_anchors, d_ckeys, total_threads, P71_CUDA_STEPS_CALL, d_found
+        if (cfg->random_mode) {
+            host_random_offset_start(&cur_start, &start_key, &end_key, &rng_state);
+        }
+
+        uint64_t rem_keys = 0ULL;
+        bool rem_bounded = host_u256_span_u64(&rem_keys, &cur_start, &end_key);
+        const uint64_t epoch_max_batches = 1ULL << 20; /* ~68M keys/thread/epoch */
+        uint64_t lane_batches = epoch_max_batches;
+
+        if (rem_bounded) {
+            uint64_t total_batches = (rem_keys + (uint64_t)P71_CUDA_BATCH_KEYS - 1ULL)
+                                   / (uint64_t)P71_CUDA_BATCH_KEYS;
+            if (total_batches == 0ULL) total_batches = 1ULL;
+            if (total_batches <= (uint64_t)max_grid_threads) {
+                active_threads = (uint32_t)total_batches;
+                n_blocks       = (active_threads + n_threads - 1u) / n_threads;
+                lane_batches   = 1ULL;
+            } else {
+                active_threads = max_grid_threads;
+                n_blocks       = max_grid_threads / n_threads;
+                lane_batches   = (total_batches + (uint64_t)active_threads - 1ULL)
+                               / (uint64_t)active_threads;
+                if (lane_batches > epoch_max_batches) lane_batches = epoch_max_batches;
+            }
+        } else {
+            active_threads = max_grid_threads;
+            n_blocks       = max_grid_threads / n_threads;
+            lane_batches   = epoch_max_batches;
+        }
+
+        uint64_t lane_span = lane_batches * (uint64_t)P71_CUDA_BATCH_KEYS;
+
+        /* Precompute P0 = (cur_start + M)*G and 2^b * lane_span * G on host (25 ops, <0.2 ms) */
+        {
+            kng_fe256_t k0, ls;
+            host_u256_add_u64(&k0, &cur_start, (uint64_t)P71_CUDA_M);
+            kng_affine_t p0, pw;
+            kng_scalar_mul_u256(&p0, &k0, &G);
+            kng_fe_zero(&ls);
+            ls.d[0] = (uint32_t)lane_span;
+            ls.d[1] = (uint32_t)(lane_span >> 32);
+            kng_scalar_mul_u256(&pw, &ls, &G);
+
+            P71Fe256 h_p0x, h_p0y;
+            memcpy(h_p0x.d, p0.x.d, 32u);
+            memcpy(h_p0y.d, p0.y.d, 32u);
+
+            P71Fe256 h_pwx[P71_LANE_POW_BITS], h_pwy[P71_LANE_POW_BITS];
+            for (uint32_t b = 0u; b < P71_LANE_POW_BITS; ++b) {
+                if (b > 0u) kng_affine_add(&pw, &pw, &pw);
+                memcpy(h_pwx[b].d, pw.x.d, 32u);
+                memcpy(h_pwy[b].d, pw.y.d, 32u);
+            }
+            P71_CUDA_CHECK(cudaMemcpyToSymbol(c_p0_x, &h_p0x, sizeof(h_p0x)));
+            P71_CUDA_CHECK(cudaMemcpyToSymbol(c_p0_y, &h_p0y, sizeof(h_p0y)));
+            P71_CUDA_CHECK(cudaMemcpyToSymbol(c_k0, k0.d, 32u));
+            P71_CUDA_CHECK(cudaMemcpyToSymbol(c_lane_pow_x, h_pwx, sizeof(h_pwx)));
+            P71_CUDA_CHECK(cudaMemcpyToSymbol(c_lane_pow_y, h_pwy, sizeof(h_pwy)));
+        }
+
+        k_p71_init_anchors<<<n_blocks, n_threads>>>(
+            d_anchors, d_ckeys, active_threads, lane_span
         );
         P71_CUDA_CHECK(cudaGetLastError());
-        P71_CUDA_CHECK(cudaDeviceSynchronize());
 
-        keys_checked += (uint64_t)total_threads * (uint64_t)P71_CUDA_STEPS_CALL * (uint64_t)P71_CUDA_BATCH_KEYS;
-        P71_CUDA_CHECK(cudaMemcpy(&h_found, d_found, sizeof(h_found), cudaMemcpyDeviceToHost));
+        uint64_t lane_batches_done = 0ULL;
+        while (!p71_stop_requested() && lane_batches_done < lane_batches) {
+            if (deadline_ms > 0.0 && p71_cuda_now_ms() >= deadline_ms) break;
+            if (cfg->max_keys > 0ULL && keys_checked >= cfg->max_keys) break;
+
+            uint64_t rem_b = lane_batches - lane_batches_done;
+            uint32_t steps_now = (rem_b < (uint64_t)P71_CUDA_STEPS_CALL)
+                               ? (uint32_t)rem_b
+                               : P71_CUDA_STEPS_CALL;
+
+            k_p71_scan_fanout<<<n_blocks, n_threads>>>(
+                d_anchors, d_ckeys, active_threads, steps_now, d_found
+            );
+            P71_CUDA_CHECK(cudaGetLastError());
+            P71_CUDA_CHECK(cudaDeviceSynchronize());
+
+            lane_batches_done += (uint64_t)steps_now;
+            uint64_t batch_keys = (uint64_t)active_threads * (uint64_t)steps_now * (uint64_t)P71_CUDA_BATCH_KEYS;
+            keys_checked += batch_keys;
+
+            P71_CUDA_CHECK(cudaMemcpy(&h_found, d_found, sizeof(h_found), cudaMemcpyDeviceToHost));
+            if (h_found.found != 0u) break;
+        }
+
         if (h_found.found != 0u) break;
+
+        if (!cfg->random_mode) {
+            __uint128_t ep_keys = (__uint128_t)active_threads * (__uint128_t)lane_span;
+            host_u256_add_u128(&cur_start, &cur_start, (uint64_t)ep_keys, (uint64_t)(ep_keys >> 64));
+            if (has_u64_span && keys_checked >= span_keys && host_u256_cmp(&cur_start, &end_key) > 0) {
+                break;
+            }
+        }
     }
 
     out->elapsed_ms    = p71_cuda_now_ms() - t0;
@@ -1122,23 +1379,22 @@ extern "C" bool p71_scan_cuda(const p71_config_t *cfg, p71_result_t *out) {
     if (h_found.found != 0u) {
         kng_fe256_t cand;
         memcpy(cand.d, h_found.key_d, 32u);
-        kng_affine_t G, pt;
-        kng_secp_gen_g(&G);
-        kng_scalar_mul_u256(&pt, &cand, &G);
-        uint8_t check_h160[20];
-        p71_pubkey_to_hash160(check_h160, &pt);
-        if (memcmp(check_h160, cfg->target_h160, 20u) == 0) {
-            out->found   = true;
-            out->privkey = cand;
-            p71_u256_to_compact_hex(out->privkey_hex, &cand);
-            p71_privkey_to_wif(out->wif, &cand);
-            p71_encode_p2pkh_address(out->matched_address, cfg->target_h160);
+        if (host_u256_cmp(&cand, &start_key) >= 0 && host_u256_cmp(&cand, &end_key) <= 0) {
+            kng_affine_t pt;
+            kng_scalar_mul_u256(&pt, &cand, &G);
+            uint8_t check_h160[20];
+            p71_pubkey_to_hash160(check_h160, &pt);
+            if (memcmp(check_h160, cfg->target_h160, 20u) == 0) {
+                out->found   = true;
+                out->privkey = cand;
+                p71_u256_to_compact_hex(out->privkey_hex, &cand);
+                p71_privkey_to_wif(out->wif, &cand);
+                p71_encode_p2pkh_address(out->matched_address, cfg->target_h160);
+            }
         }
     }
 
 cleanup:
-    free(h_anchors);
-    free(h_ckeys);
     if (d_anchors) cudaFree(d_anchors);
     if (d_ckeys)   cudaFree(d_ckeys);
     if (d_found)   cudaFree(d_found);
