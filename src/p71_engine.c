@@ -1818,6 +1818,26 @@ static p71_aff64_t aff64_scalar_mul_u256(const kng_fe256_t *k, const kng_affine_
  * Range Resolution & Atomic Checkpointing
  * ============================================================================ */
 
+static void u256_scale_ppb(kng_fe256_t *out, const kng_fe256_t *span, uint32_t num_ppb) {
+    /* Exact floor(span * num_ppb / 1,000,000,000) in 256-bit arithmetic without overflow. */
+    const uint64_t denom = 1000000000ULL;
+    uint32_t prod[9];
+    uint64_t carry = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        uint64_t t = (uint64_t)span->d[i] * (uint64_t)num_ppb + carry;
+        prod[i] = (uint32_t)t;
+        carry   = t >> 32;
+    }
+    prod[8] = (uint32_t)carry;
+
+    uint64_t rem = (uint64_t)prod[8] % denom;
+    for (int i = 7; i >= 0; --i) {
+        uint64_t cur = (rem << 32) | (uint64_t)prod[i];
+        out->d[i] = (uint32_t)(cur / denom);
+        rem       = cur % denom;
+    }
+}
+
 bool p71_resolve_range(
     const p71_config_t *cfg,
     kng_fe256_t *out_start,
@@ -1858,6 +1878,38 @@ bool p71_resolve_range(
     if (kng_fe_cmp(out_start, out_end) > 0) {
         if (err && err_cap) snprintf(err, err_cap, "start_key exceeds end_key");
         return false;
+    }
+
+    /* Optional edge trimming (--skip-start-pct / --skip-end-pct / --trim-edges) */
+    if (cfg->skip_start_pct != 0.0 || cfg->skip_end_pct != 0.0) {
+        if (!(cfg->skip_start_pct >= 0.0 && cfg->skip_start_pct < 100.0) ||
+            !(cfg->skip_end_pct   >= 0.0 && cfg->skip_end_pct   < 100.0) ||
+            !(cfg->skip_start_pct + cfg->skip_end_pct < 100.0)) {
+            if (err && err_cap) {
+                snprintf(err, err_cap,
+                         "invalid edge trim: skip_start_pct=%.4f%% + skip_end_pct=%.4f%% must be in [0, 100)",
+                         cfg->skip_start_pct, cfg->skip_end_pct);
+            }
+            return false;
+        }
+        kng_fe256_t span;
+        u256_sub(&span, out_end, out_start);
+        if (cfg->skip_start_pct > 0.0) {
+            uint32_t ppb = (uint32_t)(cfg->skip_start_pct * 10000000.0 + 0.5);
+            kng_fe256_t trim_lo;
+            u256_scale_ppb(&trim_lo, &span, ppb);
+            u256_add(out_start, out_start, &trim_lo);
+        }
+        if (cfg->skip_end_pct > 0.0) {
+            uint32_t ppb = (uint32_t)(cfg->skip_end_pct * 10000000.0 + 0.5);
+            kng_fe256_t trim_hi;
+            u256_scale_ppb(&trim_hi, &span, ppb);
+            u256_sub(out_end, out_end, &trim_hi);
+        }
+        if (kng_fe_cmp(out_start, out_end) > 0) {
+            if (err && err_cap) snprintf(err, err_cap, "edge trim collapsed range to empty");
+            return false;
+        }
     }
     return true;
 }

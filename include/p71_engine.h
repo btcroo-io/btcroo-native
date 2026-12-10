@@ -45,6 +45,8 @@ typedef struct {
     bool        has_end;
     kng_fe256_t start_key;          /* Inclusive lower bound */
     kng_fe256_t end_key;            /* Inclusive upper bound */
+    double      skip_start_pct;     /* Optional % to trim from lower edge [0, 100) */
+    double      skip_end_pct;       /* Optional % to trim from upper edge [0, 100) */
     uint64_t    max_keys;           /* 0 = scan full range / until duration or SIGINT */
     double      duration_sec;       /* 0.0 = unlimited */
     bool        random_mode;        /* Randomly sample aligned chunks inside [start, end] */

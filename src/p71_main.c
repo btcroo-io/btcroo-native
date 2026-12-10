@@ -33,6 +33,9 @@ static void print_usage(const char *prog) {
         "  --bits <B>           Bit-width B in [4, 255] -> [2^(B-1), 2^B - 1] (default: 71)\n"
         "  --start-hex <H>      Inclusive 256-bit hex range start\n"
         "  --end-hex <H>        Inclusive 256-bit hex range end\n"
+        "  --skip-start-pct <P> Skip first P%% of the range (e.g. 5 or 10)\n"
+        "  --skip-end-pct <P>   Skip last P%% of the range (e.g. 5)\n"
+        "  --trim-edges <P>     Shorthand for --skip-start-pct P --skip-end-pct P\n"
         "  --random             Randomly sample aligned subranges inside [start, end]\n"
         "  --chunk-bits <K>     Random subrange size 2^K keys (default: 22 = 4.2M)\n"
         "  --seed <u64>         Optional deterministic PRNG seed for --random\n"
@@ -218,6 +221,28 @@ static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev) {
         printf("[PASS] 5. Fan-out boundary & tail offsets (+0/+255/+256/+512/+600) exact (5/5)\n");
     }
 
+    /* 6. Edge-trimming math on Puzzle #71 (--skip-start-pct / --skip-end-pct) */
+    {
+        p71_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.bits           = 71u;
+        cfg.skip_start_pct = 5.0;
+        cfg.skip_end_pct   = 5.0;
+        kng_fe256_t s, e;
+        char err[128] = {0}, s_hex[65], e_hex[65];
+        if (!p71_resolve_range(&cfg, &s, &e, err, sizeof(err))) {
+            fprintf(stderr, "[FAIL] 6. edge trim failed: %s\n", err);
+            return 1;
+        }
+        p71_u256_to_compact_hex(s_hex, &s);
+        p71_u256_to_compact_hex(e_hex, &e);
+        if (strcmp(s_hex, "433333333333333333") != 0 || strcmp(e_hex, "7ccccccccccccccccc") != 0) {
+            fprintf(stderr, "[FAIL] 6. edge trim mismatch: got [0x%s, 0x%s]\n", s_hex, e_hex);
+            return 1;
+        }
+        printf("[PASS] 6. Puzzle #71 5%%/5%% edge trim exact ([0x%s, 0x%s])\n", s_hex, e_hex);
+    }
+
     printf("=== btcroo-p71 SELF-TEST PASSED ===\n");
     return 0;
 }
@@ -306,6 +331,14 @@ int main(int argc, char **argv) {
                 return 1;
             }
             cfg.has_end = true;
+        } else if (strcmp(argv[i], "--skip-start-pct") == 0 && i + 1 < argc) {
+            cfg.skip_start_pct = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--skip-end-pct") == 0 && i + 1 < argc) {
+            cfg.skip_end_pct = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--trim-edges") == 0 && i + 1 < argc) {
+            double p = strtod(argv[++i], NULL);
+            cfg.skip_start_pct = p;
+            cfg.skip_end_pct   = p;
         } else if (strcmp(argv[i], "--random") == 0) {
             cfg.random_mode = true;
         } else if (strcmp(argv[i], "--chunk-bits") == 0 && i + 1 < argc) {
@@ -365,6 +398,11 @@ int main(int argc, char **argv) {
     printf("[btcroo-p71] Target  : %s (hash160 %s)\n", cfg.target_address, h160_hex);
     printf("[btcroo-p71] Range   : [0x%s, 0x%s] (%s)\n",
            s_hex, e_hex, cfg.random_mode ? "random subranges" : "sequential");
+    if (cfg.skip_start_pct > 0.0 || cfg.skip_end_pct > 0.0) {
+        printf("[btcroo-p71] Trimmed : skip start %.2f%%, skip end %.2f%% (active %.2f%% of base range)\n",
+               cfg.skip_start_pct, cfg.skip_end_pct,
+               100.0 - cfg.skip_start_pct - cfg.skip_end_pct);
+    }
     if (cfg.checkpoint_path[0]) {
         printf("[btcroo-p71] Ckpt    : %s\n", cfg.checkpoint_path);
     }
