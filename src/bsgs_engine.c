@@ -1400,7 +1400,26 @@ static inline void bsgs_cubic_xonly_batch_step_fe64(
     fe64_batch_inv_scratch(inv_buf, dx_buf, pref_buf, count, nz_zeros != 0u);
 
     if (nz_zeros == 0u) {
-        for (size_t i = 0u; i < count; ++i) {
+        size_t i = 0u;
+        for (; i + 4u <= count; i += 4u) {
+            fe64_t v0 = fe64_add(inv_buf[i],      D_tilde);
+            fe64_t v1 = fe64_add(inv_buf[i + 1u], D_tilde);
+            fe64_t v2 = fe64_add(inv_buf[i + 2u], D_tilde);
+            fe64_t v3 = fe64_add(inv_buf[i + 3u], D_tilde);
+            fe64_t s0 = fe64_sqr(v0);
+            fe64_t s1 = fe64_sqr(v1);
+            fe64_t s2 = fe64_sqr(v2);
+            fe64_t s3 = fe64_sqr(v3);
+            fe64_t zn0 = fe64_add(fe64_sub(C_tilde, z_prev[i]),      s0);
+            fe64_t zn1 = fe64_add(fe64_sub(C_tilde, z_prev[i + 1u]), s1);
+            fe64_t zn2 = fe64_add(fe64_sub(C_tilde, z_prev[i + 2u]), s2);
+            fe64_t zn3 = fe64_add(fe64_sub(C_tilde, z_prev[i + 3u]), s3);
+            z_prev[i]      = z_cur[i];      z_cur[i]      = zn0;
+            z_prev[i + 1u] = z_cur[i + 1u]; z_cur[i + 1u] = zn1;
+            z_prev[i + 2u] = z_cur[i + 2u]; z_cur[i + 2u] = zn2;
+            z_prev[i + 3u] = z_cur[i + 3u]; z_cur[i + 3u] = zn3;
+        }
+        for (; i < count; ++i) {
             fe64_t v = fe64_add(inv_buf[i], D_tilde);
             fe64_t s = fe64_sqr(v);
             fe64_t z_nxt = fe64_add(fe64_sub(C_tilde, z_prev[i]), s);
@@ -1540,6 +1559,29 @@ static inline bool bsgs_ternary_expand_core(
         }
 
         fe64_batch_inv_scratch(inv_buf, dx_buf, pref_buf, cur_n, nz_zeros != 0u);
+
+        if (is_leaf && nz_zeros == 0u) {
+            for (size_t i = 0u; i < cur_n; ++i) {
+                const aff64_t P = cur_buf[i].pt;
+                const int64_t idx_p = cur_buf[i].idx + step_val;
+                const int64_t idx_m = cur_buf[i].idx - step_val;
+                const fe64_t inv = inv_buf[i];
+                const fe64_t lam_p = fe64_mul(fe64_sub(J.y, P.y), inv);
+                const fe64_t xp = fe64_sub(fe64_sub(fe64_sqr(lam_p), P.x), J.x);
+                const fe64_t lam_m = fe64_mul(fe64_sub(neg_Jy, P.y), inv);
+                const fe64_t xm = fe64_sub(fe64_sub(fe64_sqr(lam_m), P.x), J.x);
+                emitted += 2ULL;
+                if (bsgs_emit_point(emit_mode, xp, idx_p, cb, user)) {
+                    if (out_points_emitted) *out_points_emitted += emitted - 1ULL;
+                    return true;
+                }
+                if (bsgs_emit_point(emit_mode, xm, idx_m, cb, user)) {
+                    if (out_points_emitted) *out_points_emitted += emitted;
+                    return true;
+                }
+            }
+            break;
+        }
 
         size_t nxt_n = 0u;
         for (size_t i = 0u; i < cur_n; ++i) {
@@ -1865,6 +1907,25 @@ static inline bool filter_insert_sharded(
 ) {
     const size_t shard_end = shard_start + f->shard_slots;
     size_t pos = slot;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (f->slot_bytes == 4u) {
+        uint32_t *data32 = (uint32_t *)f->data;
+        const uint32_t e32 = (uint32_t)entry;
+        for (size_t steps = 0u; steps < f->shard_slots; ++steps) {
+            uint32_t cur = data32[pos];
+            if (cur == 0u) {
+                data32[pos] = e32;
+                return true;
+            }
+            if (cur == e32) {
+                return false;
+            }
+            pos++;
+            if (pos == shard_end) pos = shard_start;
+        }
+        return false;
+    }
+#endif
     for (size_t steps = 0u; steps < f->shard_slots; ++steps) {
         uint64_t cur = filter_read_slot(f, pos);
         if (cur == 0ULL) {
@@ -1898,6 +1959,42 @@ static inline size_t filter_query_prehashed(
     uint32_t *out_seg_ids,
     size_t max_out
 ) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (f->slot_bytes == 4u) {
+        const uint32_t *data32 = (const uint32_t *)f->data;
+        uint32_t cur = data32[slot];
+        if (cur == 0u) return 0u;
+        const size_t shard_start = shard * f->shard_slots;
+        const size_t shard_end   = shard_start + f->shard_slots;
+        const uint32_t fp32      = (uint32_t)fp;
+        const uint32_t seg_bits  = f->seg_bits;
+        const uint32_t seg_mask  = (uint32_t)f->seg_mask;
+        size_t hits = 0u;
+        size_t pos = slot;
+        for (size_t steps = 0u; steps < f->shard_slots; ++steps) {
+            if (steps > 0u) {
+                cur = data32[pos];
+                if (cur == 0u) break;
+            }
+            if ((cur >> seg_bits) == fp32) {
+                uint32_t sid = cur & seg_mask;
+                bool dup = false;
+                for (size_t j = 0u; j < hits; ++j) {
+                    if (out_seg_ids[j] == sid) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && hits < max_out) {
+                    out_seg_ids[hits++] = sid;
+                }
+            }
+            pos++;
+            if (pos == shard_end) pos = shard_start;
+        }
+        return hits;
+    }
+#endif
     const size_t shard_start = shard * f->shard_slots;
     const size_t shard_end   = shard_start + f->shard_slots;
     size_t hits = 0u;
@@ -1978,6 +2075,8 @@ typedef struct {
     bsgs_seg_filter_t      filter;
     uint64_t            n_giant;
     uint32_t            n_threads;
+    uint32_t            g_threads;
+    double              t_baby1;
 
     bsgs_atomic_int_t   found;
     bsgs_atomic_u64_t   total_baby_pts;
@@ -1992,6 +2091,11 @@ typedef struct {
 #if !defined(_WIN32)
     pthread_mutex_t     shard_mu[BSGS_MAX_SHARDS];
     pthread_mutex_t     result_mu;
+    pthread_mutex_t     barrier_mu;
+    pthread_cond_t      barrier_cv;
+    uint32_t            barrier_cnt;
+    uint32_t            barrier_gen;
+    uint32_t            barrier_total;
 #endif
     aff64_t             j_pow64[64];
     uint64_t            epoch_begin;
@@ -2721,6 +2825,36 @@ static void *giant_worker_fn(void *arg_ptr) {
     return NULL;
 }
 
+#if !defined(_WIN32)
+static void *unified_worker_fn(void *arg_ptr) {
+    bsgs_worker_arg_t *arg = (bsgs_worker_arg_t *)arg_ptr;
+    bsgs_ctx_t *ctx = arg->ctx;
+    baby_worker_fn(arg_ptr);
+
+    pthread_mutex_lock(&ctx->barrier_mu);
+    uint32_t gen = ctx->barrier_gen;
+    ctx->barrier_cnt++;
+    if (ctx->barrier_cnt == ctx->barrier_total) {
+        ctx->filter.inserted = (uint64_t)BSGS_ATOMIC_LOAD(&ctx->total_baby_pts);
+        ctx->t_baby1 = bsgs_now_ms();
+        ctx->n_threads = ctx->g_threads;
+        ctx->barrier_cnt = 0u;
+        ctx->barrier_gen++;
+        pthread_cond_broadcast(&ctx->barrier_cv);
+    } else {
+        while (ctx->barrier_gen == gen) {
+            pthread_cond_wait(&ctx->barrier_cv, &ctx->barrier_mu);
+        }
+    }
+    pthread_mutex_unlock(&ctx->barrier_mu);
+
+    if (arg->tid < ctx->g_threads) {
+        giant_worker_fn(arg_ptr);
+    }
+    return NULL;
+}
+#endif
+
 /* ============================================================================
  * Public Entrypoint: bsgs_plan & bsgs_solve
  * ============================================================================ */
@@ -3154,64 +3288,53 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
         pthread_mutex_init(&ctx.shard_mu[sh], NULL);
     }
     pthread_mutex_init(&ctx.result_mu, NULL);
+    pthread_mutex_init(&ctx.barrier_mu, NULL);
+    pthread_cond_init(&ctx.barrier_cv, NULL);
 #endif
 
-    /* -------------------- Pass 1: Parallel Ternary Twin-Leaf Baby Build -------------------- */
+    uint32_t g_threads = n_threads;
+    if ((uint64_t)g_threads > ctx.n_giant) g_threads = (uint32_t)ctx.n_giant;
+    if (g_threads < 1u) g_threads = 1u;
+    ctx.g_threads = g_threads;
+
+    /* -------------------- Pass 1 + Pass 2: Single Thread-Pool Spawn -------------------- */
     double t_baby0 = bsgs_now_ms();
+    double t_baby1 = t_baby0;
+    double t_giant0 = t_baby0;
     if (n_threads == 1u) {
         bsgs_worker_arg_t arg = { &ctx, 0u };
         baby_worker_fn(&arg);
+        t_baby1 = bsgs_now_ms();
+        ctx.filter.inserted = (uint64_t)BSGS_ATOMIC_LOAD(&ctx.total_baby_pts);
+        t_giant0 = t_baby1;
+        ctx.n_threads = g_threads;
+        giant_worker_fn(&arg);
     } else {
 #if !defined(_WIN32)
         pthread_t *ths = (pthread_t *)malloc((size_t)n_threads * sizeof(pthread_t));
         bsgs_worker_arg_t *args = (bsgs_worker_arg_t *)malloc((size_t)n_threads * sizeof(bsgs_worker_arg_t));
         if (ths && args) {
+            ctx.barrier_cnt   = 0u;
+            ctx.barrier_gen   = 0u;
+            ctx.barrier_total = n_threads;
             for (uint32_t t = 0u; t < n_threads; ++t) {
                 args[t].ctx = &ctx;
                 args[t].tid = t;
-                pthread_create(&ths[t], NULL, baby_worker_fn, &args[t]);
+                pthread_create(&ths[t], NULL, unified_worker_fn, &args[t]);
             }
             for (uint32_t t = 0u; t < n_threads; ++t) {
                 pthread_join(ths[t], NULL);
             }
+            t_baby1  = ctx.t_baby1;
+            t_giant0 = t_baby1;
         } else {
             ctx.n_threads = 1u;
+            ctx.g_threads = 1u;
             bsgs_worker_arg_t arg = { &ctx, 0u };
             baby_worker_fn(&arg);
-        }
-        free(ths);
-        free(args);
-#endif
-    }
-    double t_baby1 = bsgs_now_ms();
-    ctx.filter.inserted = (uint64_t)BSGS_ATOMIC_LOAD(&ctx.total_baby_pts);
-
-    /* -------------------- Pass 2: Parallel 3M+1S Cubic-Rescaled Giant Scan -------------------- */
-    double t_giant0 = bsgs_now_ms();
-    uint32_t g_threads = ctx.n_threads;
-    if ((uint64_t)g_threads > ctx.n_giant) g_threads = (uint32_t)ctx.n_giant;
-    if (g_threads < 1u) g_threads = 1u;
-    ctx.n_threads = g_threads;
-
-    if (g_threads == 1u) {
-        bsgs_worker_arg_t arg = { &ctx, 0u };
-        giant_worker_fn(&arg);
-    } else {
-#if !defined(_WIN32)
-        pthread_t *ths = (pthread_t *)malloc((size_t)g_threads * sizeof(pthread_t));
-        bsgs_worker_arg_t *args = (bsgs_worker_arg_t *)malloc((size_t)g_threads * sizeof(bsgs_worker_arg_t));
-        if (ths && args) {
-            for (uint32_t t = 0u; t < g_threads; ++t) {
-                args[t].ctx = &ctx;
-                args[t].tid = t;
-                pthread_create(&ths[t], NULL, giant_worker_fn, &args[t]);
-            }
-            for (uint32_t t = 0u; t < g_threads; ++t) {
-                pthread_join(ths[t], NULL);
-            }
-        } else {
-            ctx.n_threads = 1u;
-            bsgs_worker_arg_t arg = { &ctx, 0u };
+            t_baby1 = bsgs_now_ms();
+            ctx.filter.inserted = (uint64_t)BSGS_ATOMIC_LOAD(&ctx.total_baby_pts);
+            t_giant0 = t_baby1;
             giant_worker_fn(&arg);
         }
         free(ths);
@@ -3225,6 +3348,8 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
         pthread_mutex_destroy(&ctx.shard_mu[sh]);
     }
     pthread_mutex_destroy(&ctx.result_mu);
+    pthread_mutex_destroy(&ctx.barrier_mu);
+    pthread_cond_destroy(&ctx.barrier_cv);
 #endif
 
     out->solved                 = ctx.solved;
