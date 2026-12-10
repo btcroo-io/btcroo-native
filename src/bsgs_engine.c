@@ -2221,6 +2221,7 @@ typedef struct {
     uint64_t            epoch_end;
     bsgs_atomic_u64_t   next_rescan_seg;
     struct bsgs_cuckoo_s    *cuckoo;
+    struct bsgs_cuckoo40_s  *cuckoo40;
     struct bsgs_hit_buf_s   *thread_hits;
     struct bsgs_hit_table_s *hit_table;
 } bsgs_ctx_t;
@@ -3259,7 +3260,28 @@ static uint64_t compute_cuckoo_buckets(uint64_t expected_items, uint32_t *out_n_
     } else if (expected_items >= 8192ULL) {
         n_shards = 16u;
     }
-    uint64_t min_slots = expected_items + (expected_items * 13ULL + 99ULL) / 100ULL + 16ULL;
+    uint64_t min_slots = expected_items + (expected_items * 5ULL + 99ULL) / 100ULL + 16ULL;
+    uint64_t per_shard = (min_slots + (uint64_t)n_shards - 1ULL) / (uint64_t)n_shards;
+    uint64_t bps = (per_shard + (uint64_t)BSGS_CUCKOO_BUCKET_SLOTS - 1ULL) / (uint64_t)BSGS_CUCKOO_BUCKET_SLOTS;
+    if (bps < 2ULL) bps = 2ULL;
+    if (bps & 1ULL) bps++;
+    if (out_n_shards) *out_n_shards = n_shards;
+    if (out_bps) *out_bps = (size_t)bps;
+    return (uint64_t)n_shards * bps;
+}
+
+typedef struct {
+    uint8_t raw[40]; /* 8 x 40-bit slots; 0 = empty */
+} bsgs_cuckoo40_bucket_t;
+
+static uint64_t compute_cuckoo40_buckets(uint64_t expected_items, uint32_t *out_n_shards, size_t *out_bps) {
+    uint32_t n_shards = 1u;
+    if (expected_items >= 131072ULL) {
+        n_shards = 64u;
+    } else if (expected_items >= 8192ULL) {
+        n_shards = 16u;
+    }
+    uint64_t min_slots = expected_items + (expected_items * 6ULL + 99ULL) / 100ULL + 16ULL;
     uint64_t per_shard = (min_slots + (uint64_t)n_shards - 1ULL) / (uint64_t)n_shards;
     uint64_t bps = (per_shard + (uint64_t)BSGS_CUCKOO_BUCKET_SLOTS - 1ULL) / (uint64_t)BSGS_CUCKOO_BUCKET_SLOTS;
     if (bps < 2ULL) bps = 2ULL;
@@ -3287,10 +3309,11 @@ typedef struct {
 } bsgs_sizing_t;
 
 static uint64_t compute_2pass_filter_bytes(uint32_t bits, uint64_t L, uint32_t slot_bytes) {
-    uint64_t slots64;
     if (bits >= 53u && L >= 131072ULL) {
-        slots64 = L + (L * 3ULL + 24ULL) / 25ULL + 64ULL; /* 1.12x (5.60 B/baby) */
-    } else if (bits <= 52u && L >= 131072ULL) {
+        return compute_cuckoo40_buckets(L, NULL, NULL) * (uint64_t)sizeof(bsgs_cuckoo40_bucket_t);
+    }
+    uint64_t slots64;
+    if (bits <= 52u && L >= 131072ULL) {
         slots64 = L + (L + 2ULL) / 3ULL + 16ULL;          /* 1.33x */
     } else {
         slots64 = L + (L + 3ULL) / 4ULL + 16ULL;          /* 1.25x */
@@ -3352,7 +3375,7 @@ static void bsgs_compute_sizing(
 
     if (max_ram_mb > 0ULL) {
         double max_bytes = (double)max_ram_mb * 1024.0 * 1024.0;
-        double est_bpb = use_stream ? 2.26 : ((bits >= 53u) ? 5.60 : (1.3334 * (double)s->slot_bytes));
+        double est_bpb = use_stream ? 2.10 : ((bits >= 53u) ? 5.30 : (1.3334 * (double)s->slot_bytes));
         uint64_t cap_L = (uint64_t)floor(max_bytes / est_bpb);
         if (cap_L < s->W_block) cap_L = s->W_block;
         if (target_L > cap_L) target_L = cap_L;
@@ -3382,6 +3405,14 @@ static void bsgs_compute_sizing(
 }
 
 static BSGS_NOINLINE bool bsgs_solve_streaming(
+    bsgs_ctx_t *ctx,
+    uint32_t n_threads,
+    double t_total0,
+    const bsgs_config_t *cfg,
+    bsgs_result_t *out
+);
+
+static BSGS_NOINLINE bool bsgs_solve_cuckoo40(
     bsgs_ctx_t *ctx,
     uint32_t n_threads,
     double t_total0,
@@ -3514,8 +3545,10 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     }
     ctx.n_giant = j_max + 1ULL;
 
-    /* Allocate compact segmented fingerprint filter (unless 2-epoch streaming handles allocation) */
-    if (!sz.use_streaming) {
+    bool use_cuckoo40 = (!sz.use_streaming && cfg->bits >= 53u && ctx.L >= 131072ULL);
+
+    /* Allocate compact segmented fingerprint filter (unless streaming or 40-bit Cuckoo handles it) */
+    if (!sz.use_streaming && !use_cuckoo40) {
         if (!bsgs_seg_filter_init(&ctx.filter, ctx.L, cfg->bits, ctx.n_segments)) {
             snprintf(out->error_msg, sizeof(out->error_msg),
                      "out of memory allocating %.2f MiB segmented fingerprint filter for L=%llu babies",
@@ -3663,6 +3696,9 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
 
     if (sz.use_streaming) {
         return bsgs_solve_streaming(&ctx, n_threads, t_total0, cfg, out);
+    }
+    if (use_cuckoo40) {
+        return bsgs_solve_cuckoo40(&ctx, n_threads, t_total0, cfg, out);
     }
 
 #if !defined(_WIN32)
@@ -4674,6 +4710,695 @@ static BSGS_NOINLINE bool bsgs_solve_streaming(
     out->giant_ms               = giant_ms;
     out->total_ms               = bsgs_now_ms() - t_total0;
     out->baby_m_equiv_per_pt    = 2.0 * (17.0 / 6.0 + 0.8);
+    out->giant_m_equiv_per_step = 3.0 + 0.8;
+
+    free(ctx->seg_blk_start);
+    free(ctx->seg_blk_end);
+    free(ctx->seg_roots_zw64);
+
+    if (!out->solved) {
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "target key not found in interval (exhausted %llu giant steps x +-L=%llu)",
+                 (unsigned long long)out->max_giants, (unsigned long long)out->baby_L);
+    }
+    return out->solved;
+}
+
+/* ============================================================================
+ * Cold 40-Bit 8-Slot 2-Choice Cuckoo Mode (b >= 53 unconstrained: 5.30 B/pt)
+ * Placed at bottom of TU & marked noinline to keep b <= 52 hot code untouched.
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t sig64;
+    uint32_t seg_id;
+} bsgs_cuckoo40_stash_t;
+
+typedef struct bsgs_cuckoo40_s {
+    bsgs_cuckoo40_bucket_t *buckets;
+    size_t                  total_buckets;
+    size_t                  shard_buckets;
+    uint32_t                n_shards;
+    uint32_t                shard_mask;
+    bsgs_cuckoo40_stash_t  *stash;
+    size_t                  stash_len;
+    size_t                  stash_cap;
+} bsgs_cuckoo40_t;
+
+typedef struct {
+    size_t   b1;
+    size_t   b2;
+    uint64_t entry;
+    uint64_t sig64;
+    uint32_t seg_id;
+} bsgs_cuckoo40_ins_t;
+
+static inline uint64_t cuckoo40_get_slot(const bsgs_cuckoo40_bucket_t *b, uint32_t idx) {
+    const uint8_t *p = b->raw + (size_t)idx * 5u;
+    uint32_t lo = 0;
+    memcpy(&lo, p, 4);
+    return (uint64_t)lo | ((uint64_t)p[4] << 32);
+}
+
+static inline void cuckoo40_set_slot(bsgs_cuckoo40_bucket_t *b, uint32_t idx, uint64_t val) {
+    uint8_t *p = b->raw + (size_t)idx * 5u;
+    uint32_t lo = (uint32_t)val;
+    memcpy(p, &lo, 4);
+    p[4] = (uint8_t)((val >> 32) & 0xFFu);
+}
+
+static BSGS_NOINLINE bool cuckoo40_init(bsgs_cuckoo40_t *c, uint64_t expected_items) {
+    memset(c, 0, sizeof(*c));
+    uint32_t n_shards = 1u;
+    size_t bps = 2u;
+    uint64_t total = compute_cuckoo40_buckets(expected_items, &n_shards, &bps);
+    if (total > (uint64_t)(SIZE_MAX / sizeof(bsgs_cuckoo40_bucket_t))) return false;
+    c->buckets = (bsgs_cuckoo40_bucket_t *)calloc((size_t)total, sizeof(bsgs_cuckoo40_bucket_t));
+    if (!c->buckets) return false;
+    c->total_buckets = (size_t)total;
+    c->shard_buckets = bps;
+    c->n_shards      = n_shards;
+    c->shard_mask    = n_shards - 1u;
+    return true;
+}
+
+static BSGS_NOINLINE void cuckoo40_free(bsgs_cuckoo40_t *c) {
+    if (!c) return;
+    free(c->buckets);
+    free(c->stash);
+    memset(c, 0, sizeof(*c));
+}
+
+static inline size_t cuckoo40_partner_local(size_t b_local, size_t shard_buckets, uint64_t fp) {
+    uint64_t half = (uint64_t)(shard_buckets >> 1);
+    uint64_t fmix = fp * 0x9E3779B185EBCA87ULL;
+    uint64_t off  = (bsgs_mulhi64(fmix, half) << 1) | 1ULL;
+    return (off >= (uint64_t)b_local)
+        ? (size_t)(off - (uint64_t)b_local)
+        : (shard_buckets + (size_t)off - b_local);
+}
+
+static inline void cuckoo40_hash_fe64(
+    const bsgs_cuckoo40_t *c,
+    fe64_t z,
+    size_t *out_shard,
+    size_t *out_b1,
+    size_t *out_b2,
+    uint64_t *out_fp,
+    uint64_t *out_sig64
+) {
+    uint64_t sig    = fe64_sig64(z);
+    uint64_t h_fp   = bsgs_mix64(sig ^ 0xBF58476D1CE4E5B9ULL);
+    uint64_t fp     = h_fp & 0xFFFFFFFULL;
+    if (fp == 0ULL) fp = 1ULL;
+    size_t shard    = (size_t)((h_fp >> 58) & (uint64_t)c->shard_mask);
+    uint64_t h_slot = bsgs_mix64(sig ^ 0x94D049BB133111EBULL);
+    size_t b1_loc   = (size_t)bsgs_mulhi64(h_slot, (uint64_t)c->shard_buckets);
+    size_t b2_loc   = cuckoo40_partner_local(b1_loc, c->shard_buckets, fp);
+    size_t base     = shard * c->shard_buckets;
+    *out_shard = shard;
+    *out_b1    = base + b1_loc;
+    *out_b2    = base + b2_loc;
+    *out_fp    = fp;
+    if (out_sig64) *out_sig64 = sig;
+}
+
+static inline bool cuckoo40_bucket_has_entry(const bsgs_cuckoo40_bucket_t *b, uint64_t entry) {
+    for (uint32_t i = 0u; i < BSGS_CUCKOO_BUCKET_SLOTS; ++i) {
+        if (cuckoo40_get_slot(b, i) == entry) return true;
+    }
+    return false;
+}
+
+static inline bool cuckoo40_bucket_try_append(bsgs_cuckoo40_bucket_t *b, uint64_t entry) {
+    for (uint32_t i = 0u; i < BSGS_CUCKOO_BUCKET_SLOTS; ++i) {
+        if (cuckoo40_get_slot(b, i) == 0ULL) {
+            cuckoo40_set_slot(b, i, entry);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cuckoo40_insert_sharded(
+    bsgs_cuckoo40_t *c,
+    size_t shard,
+    size_t b1,
+    size_t b2,
+    uint64_t entry
+) {
+    if (cuckoo40_bucket_has_entry(&c->buckets[b1], entry) ||
+        cuckoo40_bucket_has_entry(&c->buckets[b2], entry)) {
+        return true;
+    }
+    if (cuckoo40_bucket_try_append(&c->buckets[b1], entry)) return true;
+    if (cuckoo40_bucket_try_append(&c->buckets[b2], entry)) return true;
+
+    const size_t base = shard * c->shard_buckets;
+    size_t cur_b = (entry & 1ULL) ? b2 : b1;
+    uint64_t cur_e = entry;
+    for (uint32_t k = 0u; k < BSGS_CUCKOO_MAX_KICKS; ++k) {
+        uint32_t victim_idx = (k * 3u + (uint32_t)(cur_e >> 12)) & (BSGS_CUCKOO_BUCKET_SLOTS - 1u);
+        uint64_t ev = cuckoo40_get_slot(&c->buckets[cur_b], victim_idx);
+        cuckoo40_set_slot(&c->buckets[cur_b], victim_idx, cur_e);
+        cur_e = ev;
+        size_t next_loc = cuckoo40_partner_local(cur_b - base, c->shard_buckets, cur_e >> 12);
+        cur_b = base + next_loc;
+        if (cuckoo40_bucket_try_append(&c->buckets[cur_b], cur_e)) return true;
+    }
+    return false;
+}
+
+static void cuckoo40_push_stash(bsgs_ctx_t *ctx, uint64_t sig64, uint32_t seg_id) {
+#if !defined(_WIN32)
+    if (ctx->n_threads > 1u) pthread_mutex_lock(&ctx->result_mu);
+#endif
+    bsgs_cuckoo40_t *c = ctx->cuckoo40;
+    if (c->stash_len == c->stash_cap) {
+        size_t ncap = (c->stash_cap == 0u) ? 64u : (c->stash_cap * 2u);
+        bsgs_cuckoo40_stash_t *np = (bsgs_cuckoo40_stash_t *)realloc(
+            c->stash, ncap * sizeof(bsgs_cuckoo40_stash_t));
+        if (np) {
+            c->stash     = np;
+            c->stash_cap = ncap;
+        }
+    }
+    if (c->stash_len < c->stash_cap) {
+        c->stash[c->stash_len].sig64  = sig64;
+        c->stash[c->stash_len].seg_id = seg_id;
+        c->stash_len++;
+    }
+#if !defined(_WIN32)
+    if (ctx->n_threads > 1u) pthread_mutex_unlock(&ctx->result_mu);
+#endif
+}
+
+static inline size_t cuckoo40_query_prehashed(
+    const bsgs_cuckoo40_t *c,
+    size_t b1,
+    size_t b2,
+    uint64_t fp,
+    uint64_t sig64,
+    uint32_t *out_seg_ids,
+    size_t max_out
+) {
+    size_t hits = 0u;
+    const bsgs_cuckoo40_bucket_t *bks[2] = { &c->buckets[b1], &c->buckets[b2] };
+    for (int k = 0; k < 2; ++k) {
+        for (uint32_t i = 0u; i < BSGS_CUCKOO_BUCKET_SLOTS; ++i) {
+            uint64_t val = cuckoo40_get_slot(bks[k], i);
+            if (val == 0ULL) break;
+            if ((val >> 12) == fp) {
+                uint32_t sid = (uint32_t)(val & 0xFFFu);
+                bool dup = false;
+                for (size_t j = 0u; j < hits; ++j) {
+                    if (out_seg_ids[j] == sid) { dup = true; break; }
+                }
+                if (!dup && hits < max_out) out_seg_ids[hits++] = sid;
+            }
+        }
+    }
+    for (size_t i = 0u; i < c->stash_len; ++i) {
+        if (c->stash[i].sig64 == sig64) {
+            uint32_t sid = c->stash[i].seg_id;
+            bool dup = false;
+            for (size_t j = 0u; j < hits; ++j) {
+                if (out_seg_ids[j] == sid) { dup = true; break; }
+            }
+            if (!dup && hits < max_out) out_seg_ids[hits++] = sid;
+        }
+    }
+    return hits;
+}
+
+typedef struct {
+    bsgs_ctx_t          *ctx;
+    uint32_t             seg_id;
+    bsgs_cuckoo40_ins_t *buf;
+    size_t               buf_counts[BSGS_MAX_SHARDS];
+} cuckoo40_baby_cb_state_t;
+
+static void cuckoo40_flush_shard_inserts(cuckoo40_baby_cb_state_t *st, size_t shard) {
+    size_t cnt = st->buf_counts[shard];
+    if (cnt == 0u) return;
+    bsgs_ctx_t *ctx = st->ctx;
+    bsgs_cuckoo40_t *c = ctx->cuckoo40;
+    const size_t base_idx = shard * BSGS_SHARD_FLUSH_CAP;
+    for (size_t i = 0u; i < cnt; ++i) {
+        BSGS_PREFETCH_W(&c->buckets[st->buf[base_idx + i].b1]);
+        BSGS_PREFETCH_W(&c->buckets[st->buf[base_idx + i].b2]);
+    }
+#if !defined(_WIN32)
+    if (ctx->n_threads > 1u) pthread_mutex_lock(&ctx->shard_mu[shard]);
+#endif
+    for (size_t i = 0u; i < cnt; ++i) {
+        const bsgs_cuckoo40_ins_t p = st->buf[base_idx + i];
+        if (!cuckoo40_insert_sharded(c, shard, p.b1, p.b2, p.entry)) {
+            cuckoo40_push_stash(ctx, p.sig64, p.seg_id);
+        }
+    }
+#if !defined(_WIN32)
+    if (ctx->n_threads > 1u) pthread_mutex_unlock(&ctx->shard_mu[shard]);
+#endif
+    st->buf_counts[shard] = 0u;
+}
+
+static bool cuckoo40_baby_cb(const kng_fe256_t *x_coord, int64_t idx, void *user) {
+    (void)idx;
+    cuckoo40_baby_cb_state_t *st = (cuckoo40_baby_cb_state_t *)user;
+    bsgs_ctx_t *ctx = st->ctx;
+    size_t shard = 0u, b1 = 0u, b2 = 0u;
+    uint64_t fp = 0ULL, sig64 = 0ULL;
+    cuckoo40_hash_fe64(ctx->cuckoo40, fe64_from_fe256(x_coord), &shard, &b1, &b2, &fp, &sig64);
+    uint64_t entry = (fp << 12) | ((uint64_t)st->seg_id & 0xFFFULL);
+    if (ctx->n_threads == 1u) {
+        if (!cuckoo40_insert_sharded(ctx->cuckoo40, shard, b1, b2, entry)) {
+            cuckoo40_push_stash(ctx, sig64, st->seg_id);
+        }
+        return false;
+    }
+    size_t cnt = st->buf_counts[shard];
+    size_t slot = shard * BSGS_SHARD_FLUSH_CAP + cnt;
+    st->buf[slot].b1     = b1;
+    st->buf[slot].b2     = b2;
+    st->buf[slot].entry  = entry;
+    st->buf[slot].sig64  = sig64;
+    st->buf[slot].seg_id = st->seg_id;
+    cnt++;
+    st->buf_counts[shard] = cnt;
+    if (cnt == BSGS_SHARD_FLUSH_CAP) {
+        cuckoo40_flush_shard_inserts(st, shard);
+    }
+    return false;
+}
+
+static BSGS_NOINLINE void *cuckoo40_baby_worker_fn(void *arg_ptr) {
+    bsgs_worker_arg_t *arg = (bsgs_worker_arg_t *)arg_ptr;
+    bsgs_ctx_t *ctx = arg->ctx;
+    (void)arg->tid;
+
+    size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
+    size_t pbuf_cap  = (size_t)ctx->cuckoo40->n_shards * (size_t)BSGS_SHARD_FLUSH_CAP;
+    tree_node64_t *r64 = (tree_node64_t *)malloc(BSGS_BABY_CHUNK * sizeof(tree_node64_t));
+    bsgs_tree_node_t *rk = (bsgs_tree_node_t *)malloc(BSGS_BABY_CHUNK * sizeof(bsgs_tree_node_t));
+    fe64_t *dx_buf   = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *inv_buf  = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *pref_buf = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    bsgs_cuckoo40_ins_t *pbuf = (bsgs_cuckoo40_ins_t *)malloc(pbuf_cap * sizeof(bsgs_cuckoo40_ins_t));
+    if (!r64 || !rk || !dx_buf || !inv_buf || !pref_buf || !pbuf) {
+        free(r64); free(rk); free(dx_buf); free(inv_buf); free(pref_buf); free(pbuf);
+        return NULL;
+    }
+
+    kng_affine_t steps_kng[BSGS_MAX_TREE_DEPTH];
+    kng_steps_from_ctx(steps_kng, ctx);
+
+    cuckoo40_baby_cb_state_t cb_st;
+    memset(&cb_st, 0, sizeof(cb_st));
+    cb_st.ctx = ctx;
+    cb_st.buf = pbuf;
+    uint64_t local_pts = 0ULL;
+
+    for (;;) {
+        uint64_t s0 = BSGS_ATOMIC_ADD_U64(&ctx->next_baby_seg, 1ULL);
+        if (s0 >= (uint64_t)ctx->n_segments) break;
+        uint32_t s = (uint32_t)s0;
+        cb_st.seg_id = s;
+        uint64_t b_start = ctx->seg_blk_start[s];
+        uint64_t b_end   = ctx->seg_blk_end[s];
+        aff64_t cur_pt   = ctx->seg_roots_zw64[s];
+        int64_t cur_idx  = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
+
+        uint64_t rem = b_end - b_start;
+        while (rem > 0ULL) {
+            size_t cnt = (rem > (uint64_t)BSGS_BABY_CHUNK) ? (size_t)BSGS_BABY_CHUNK : (size_t)rem;
+            bsgs_build_chunk_roots(r64, &cur_pt, &cur_idx, cnt, ctx, dx_buf, inv_buf, pref_buf);
+            for (size_t i = 0u; i < cnt; ++i) {
+                rk[i].pt.inf = r64[i].pt.inf;
+                fe64_to_fe256(&rk[i].pt.x, r64[i].pt.x);
+                fe64_to_fe256(&rk[i].pt.y, r64[i].pt.y);
+                rk[i].idx = r64[i].idx;
+            }
+            bsgs_ternary_expand_batch(rk, cnt, ctx->d_tree, steps_kng, ctx->pow3,
+                                      NULL, NULL, NULL, NULL, NULL,
+                                      cuckoo40_baby_cb, &cb_st, &local_pts);
+            rem -= (uint64_t)cnt;
+        }
+        for (uint32_t sh = 0u; sh < ctx->cuckoo40->n_shards; ++sh) {
+            if (cb_st.buf_counts[sh] > 0u) cuckoo40_flush_shard_inserts(&cb_st, (size_t)sh);
+        }
+    }
+
+    BSGS_ATOMIC_ADD_U64(&ctx->total_baby_pts, local_pts);
+    free(r64); free(rk); free(dx_buf); free(inv_buf); free(pref_buf); free(pbuf);
+    return NULL;
+}
+
+static inline bool cuckoo40_probe_giant_z(
+    bsgs_ctx_t *ctx,
+    fe64_t z,
+    uint64_t giant_j,
+    rescan_scratch_t *sc,
+    uint64_t *io_hits,
+    uint64_t *io_rescan_pts
+) {
+    size_t shard = 0u, b1 = 0u, b2 = 0u;
+    uint64_t fp = 0ULL, sig64 = 0ULL;
+    cuckoo40_hash_fe64(ctx->cuckoo40, z, &shard, &b1, &b2, &fp, &sig64);
+    uint32_t seg_ids[64];
+    size_t n_hits = cuckoo40_query_prehashed(ctx->cuckoo40, b1, b2, fp, sig64, seg_ids, 64u);
+    if (n_hits == 0u) return false;
+    *io_hits += (uint64_t)n_hits;
+    for (size_t h = 0u; h < n_hits; ++h) {
+        if (rescan_segment_for_hit(ctx, seg_ids[h], z, giant_j, sc, io_rescan_pts)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static BSGS_NOINLINE void *cuckoo40_giant_worker_fn(void *arg_ptr) {
+    bsgs_worker_arg_t *arg = (bsgs_worker_arg_t *)arg_ptr;
+    bsgs_ctx_t *ctx = arg->ctx;
+    uint32_t tid = arg->tid;
+
+    uint64_t j_begin = ((uint64_t)tid * ctx->n_giant) / (uint64_t)ctx->n_threads;
+    uint64_t j_end   = ((uint64_t)(tid + 1u) * ctx->n_giant) / (uint64_t)ctx->n_threads;
+    if (j_begin >= j_end) return NULL;
+    uint64_t my_giants = j_end - j_begin;
+
+    size_t B = (size_t)BSGS_GIANT_LANES;
+    if (my_giants < 2ULL * (uint64_t)B) {
+        B = (size_t)(my_giants / 2ULL);
+        if (B < 1u) B = 1u;
+    }
+
+    size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
+    rescan_scratch_t sc;
+    sc.cur_buf  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    sc.nxt_buf  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    sc.roots    = (tree_node64_t *)malloc(BSGS_BABY_CHUNK * sizeof(tree_node64_t));
+    sc.dx_buf   = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    sc.inv_buf  = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    sc.pref_buf = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+
+    uint64_t *lane_j0     = (uint64_t *)malloc(B * sizeof(uint64_t));
+    uint64_t *lane_len    = (uint64_t *)malloc(B * sizeof(uint64_t));
+    uint8_t  *lane_active = (uint8_t *)calloc(B, sizeof(uint8_t));
+    fe64_t   *z_prev      = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *z_cur       = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_dx        = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_inv       = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_pref      = (fe64_t *)malloc(B * sizeof(fe64_t));
+    size_t   *zero_idx    = (size_t *)malloc(B * sizeof(size_t));
+    size_t   *g_b1        = (size_t *)malloc(B * sizeof(size_t));
+    size_t   *g_b2        = (size_t *)malloc(B * sizeof(size_t));
+    uint64_t *g_fp        = (uint64_t *)malloc(B * sizeof(uint64_t));
+    uint64_t *g_sig       = (uint64_t *)malloc(B * sizeof(uint64_t));
+    jac64_t  *init_jacs   = (jac64_t *)malloc(2u * B * sizeof(jac64_t));
+    aff64_t  *init_affs   = (aff64_t *)malloc(2u * B * sizeof(aff64_t));
+
+    if (!sc.cur_buf || !sc.nxt_buf || !sc.roots || !sc.dx_buf || !sc.inv_buf || !sc.pref_buf ||
+        !lane_j0 || !lane_len || !lane_active || !z_prev || !z_cur ||
+        !g_dx || !g_inv || !g_pref || !zero_idx || !g_b1 || !g_b2 || !g_fp || !g_sig ||
+        !init_jacs || !init_affs) {
+        free(sc.cur_buf); free(sc.nxt_buf); free(sc.roots);
+        free(sc.dx_buf); free(sc.inv_buf); free(sc.pref_buf);
+        free(lane_j0); free(lane_len); free(lane_active);
+        free(z_prev); free(z_cur); free(g_dx); free(g_inv); free(g_pref);
+        free(zero_idx); free(g_b1); free(g_b2); free(g_fp); free(g_sig);
+        free(init_jacs); free(init_affs);
+        return NULL;
+    }
+
+    uint64_t max_steps = 0ULL;
+    for (size_t i = 0u; i < B; ++i) {
+        uint64_t a = j_begin + ((uint64_t)i * my_giants) / (uint64_t)B;
+        uint64_t b = j_begin + ((uint64_t)(i + 1u) * my_giants) / (uint64_t)B;
+        lane_j0[i]  = a;
+        lane_len[i] = b - a;
+        if (lane_len[i] > max_steps) max_steps = lane_len[i];
+    }
+
+    const bsgs_cubic_stride64_t st64 = ctx->stride64;
+    const aff64_t p_base64 = aff64_from_kng(&ctx->P_base);
+    const uint64_t lane_q = my_giants / (uint64_t)B;
+    jac64_t inf_jac = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+    jac64_t base_jac = inf_jac;
+    if (!p_base64.inf) {
+        base_jac.x = p_base64.x;
+        base_jac.y = p_base64.y;
+        base_jac.inf = 0u;
+    }
+    jac64_t step_jacs[3];
+    aff64_t step_affs[3];
+    step_jacs[0] = jac64_add_u64_pow(base_jac, ctx->j_pow64, lane_j0[0]);
+    step_jacs[1] = (lane_q > 0ULL) ? jac64_add_u64_pow(inf_jac, ctx->j_pow64, lane_q) : inf_jac;
+    if (lane_q > 0ULL) {
+        step_jacs[2] = jac64_madd(step_jacs[1], st64.J);
+    } else {
+        step_jacs[2].x = st64.J.x;
+        step_jacs[2].y = st64.J.y;
+        step_jacs[2].z = fe64_one();
+        step_jacs[2].inf = st64.J.inf;
+    }
+    batch_jac64_to_aff64(step_affs, step_jacs, 3u);
+
+    jac64_t cur = inf_jac;
+    if (!step_affs[0].inf) {
+        cur.x = step_affs[0].x;
+        cur.y = step_affs[0].y;
+        cur.inf = 0u;
+    }
+    for (size_t i = 0u; i < B; ++i) {
+        if (i > 0u) {
+            uint64_t delta = lane_j0[i] - lane_j0[i - 1u];
+            if (delta == lane_q) {
+                if (lane_q > 0ULL) cur = jac64_madd(cur, step_affs[1]);
+            } else {
+                cur = jac64_madd(cur, step_affs[2]);
+            }
+        }
+        init_jacs[2u * i] = cur;
+        init_jacs[2u * i + 1u] = jac64_madd(cur, st64.J);
+    }
+    batch_jac64_to_aff64(init_affs, init_jacs, 2u * B);
+
+    uint64_t local_steps = 0ULL;
+    uint64_t local_hits  = 0ULL;
+    uint64_t local_resc  = 0ULL;
+
+    for (size_t i = 0u; i < B; ++i) {
+        if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+        if (lane_len[i] == 0ULL) continue;
+        local_steps++;
+        if (init_affs[2u * i].inf) {
+            if (check_exact_center_j(ctx, lane_j0[i])) break;
+        } else {
+            z_prev[i] = fe64_mul(init_affs[2u * i].x, st64.inv_gamma);
+            if (cuckoo40_probe_giant_z(ctx, z_prev[i], lane_j0[i], &sc, &local_hits, &local_resc)) break;
+        }
+        if (lane_len[i] == 1ULL) continue;
+        local_steps++;
+        if (init_affs[2u * i + 1u].inf) {
+            if (check_exact_center_j(ctx, lane_j0[i] + 1ULL)) break;
+        } else {
+            z_cur[i] = fe64_mul(init_affs[2u * i + 1u].x, st64.inv_gamma);
+            if (cuckoo40_probe_giant_z(ctx, z_cur[i], lane_j0[i] + 1ULL, &sc, &local_hits, &local_resc)) break;
+        }
+        if (lane_len[i] > 2ULL && !init_affs[2u * i].inf && !init_affs[2u * i + 1u].inf) {
+            lane_active[i] = 1u;
+        } else if (lane_len[i] > 2ULL) {
+            aff64_t cur_pt = init_affs[2u * i + 1u];
+            for (uint64_t st = 2ULL; st < lane_len[i]; ++st) {
+                if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+                cur_pt = aff64_add(cur_pt, st64.J);
+                local_steps++;
+                if (cur_pt.inf) {
+                    if (check_exact_center_j(ctx, lane_j0[i] + st)) break;
+                } else {
+                    fe64_t z = fe64_mul(cur_pt.x, st64.inv_gamma);
+                    if (cuckoo40_probe_giant_z(ctx, z, lane_j0[i] + st, &sc, &local_hits, &local_resc)) break;
+                }
+            }
+        }
+    }
+
+    for (uint64_t step = 2ULL; step < max_steps; ++step) {
+        if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+        bool all_active = true;
+        for (size_t i = 0u; i < B; ++i) {
+            if (!lane_active[i] || step >= lane_len[i]) {
+                all_active = false;
+                break;
+            }
+        }
+        if (all_active) {
+            size_t n_zeros = 0u;
+            bsgs_cubic_xonly_batch_step_fe64(
+                z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
+                g_dx, g_inv, g_pref, zero_idx, &n_zeros
+            );
+            for (size_t zi = 0u; zi < n_zeros; ++zi) {
+                size_t i = zero_idx[zi];
+                uint64_t j_cur = lane_j0[i] + step;
+                if (check_exact_center_j(ctx, j_cur)) break;
+                if (check_exact_center_j(ctx, j_cur - 2ULL)) break;
+                lane_active[i] = 0u;
+            }
+            if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+
+            const bsgs_cuckoo40_bucket_t *cbuck = ctx->cuckoo40->buckets;
+            size_t dummy_sh = 0u;
+            for (size_t i = 0u; i < B; ++i) {
+                if (!lane_active[i]) continue;
+                cuckoo40_hash_fe64(ctx->cuckoo40, z_cur[i], &dummy_sh, &g_b1[i], &g_b2[i], &g_fp[i], &g_sig[i]);
+            }
+            size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
+            for (size_t i = 0u; i < pf_init; ++i) {
+                if (lane_active[i]) {
+                    BSGS_PREFETCH_R(&cbuck[g_b1[i]]);
+                    BSGS_PREFETCH_R(&cbuck[g_b2[i]]);
+                }
+            }
+            for (size_t i = 0u; i < B; ++i) {
+                size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
+                if (pf < B && lane_active[pf]) {
+                    BSGS_PREFETCH_R(&cbuck[g_b1[pf]]);
+                    BSGS_PREFETCH_R(&cbuck[g_b2[pf]]);
+                }
+                if (!lane_active[i]) continue;
+                local_steps++;
+                uint32_t seg_ids[64];
+                size_t n_hits = cuckoo40_query_prehashed(
+                    ctx->cuckoo40, g_b1[i], g_b2[i], g_fp[i], g_sig[i], seg_ids, 64u);
+                if (n_hits > 0u) {
+                    local_hits += (uint64_t)n_hits;
+                    bool hit_found = false;
+                    for (size_t h = 0u; h < n_hits; ++h) {
+                        if (rescan_segment_for_hit(ctx, seg_ids[h], z_cur[i],
+                                                   lane_j0[i] + step, &sc, &local_resc)) {
+                            hit_found = true;
+                            break;
+                        }
+                    }
+                    if (hit_found) break;
+                }
+            }
+        } else {
+            size_t act_cnt = 0u, nz_zeros = 0u;
+            for (size_t i = 0u; i < B; ++i) {
+                if (lane_active[i] && step < lane_len[i]) {
+                    fe64_t dx = fe64_sub(z_cur[i], st64.a_tilde);
+                    g_dx[act_cnt] = dx;
+                    if (fe64_is_zero(dx)) nz_zeros++;
+                    zero_idx[act_cnt] = i;
+                    act_cnt++;
+                }
+            }
+            if (act_cnt == 0u) break;
+            fe64_batch_inv_scratch(g_inv, g_dx, g_pref, act_cnt, nz_zeros != 0u);
+            for (size_t k = 0u; k < act_cnt; ++k) {
+                size_t i = zero_idx[k];
+                uint64_t j_cur = lane_j0[i] + step;
+                if (nz_zeros != 0u && fe64_is_zero(g_dx[k])) {
+                    if (check_exact_center_j(ctx, j_cur) || check_exact_center_j(ctx, j_cur - 2ULL)) break;
+                    lane_active[i] = 0u;
+                    continue;
+                }
+                fe64_t v = fe64_add(g_inv[k], st64.D_tilde);
+                fe64_t s = fe64_sqr(v);
+                fe64_t z_nxt = fe64_add(fe64_sub(st64.C_tilde, z_prev[i]), s);
+                z_prev[i] = z_cur[i];
+                z_cur[i]  = z_nxt;
+                local_steps++;
+                if (cuckoo40_probe_giant_z(ctx, z_cur[i], j_cur, &sc, &local_hits, &local_resc)) break;
+            }
+        }
+    }
+
+    BSGS_ATOMIC_ADD_U64(&ctx->total_giant_steps, local_steps);
+    BSGS_ATOMIC_ADD_U64(&ctx->total_filter_hits, local_hits);
+    BSGS_ATOMIC_ADD_U64(&ctx->total_rescan_pts, local_resc);
+
+    free(sc.cur_buf); free(sc.nxt_buf); free(sc.roots);
+    free(sc.dx_buf); free(sc.inv_buf); free(sc.pref_buf);
+    free(lane_j0); free(lane_len); free(lane_active);
+    free(z_prev); free(z_cur); free(g_dx); free(g_inv); free(g_pref);
+    free(zero_idx); free(g_b1); free(g_b2); free(g_fp); free(g_sig);
+    free(init_jacs); free(init_affs);
+    return NULL;
+}
+
+static BSGS_NOINLINE bool bsgs_solve_cuckoo40(
+    bsgs_ctx_t *ctx,
+    uint32_t n_threads,
+    double t_total0,
+    const bsgs_config_t *cfg,
+    bsgs_result_t *out
+) {
+    bsgs_cuckoo40_t cuckoo40;
+    if (!cuckoo40_init(&cuckoo40, ctx->L)) {
+        free(ctx->seg_blk_start); free(ctx->seg_blk_end); free(ctx->seg_roots_zw64);
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "out of memory allocating 40-bit Cuckoo filter for L=%llu babies",
+                 (unsigned long long)ctx->L);
+        return false;
+    }
+    ctx->cuckoo40 = &cuckoo40;
+    uint64_t cuckoo_bytes = (uint64_t)cuckoo40.total_buckets * (uint64_t)sizeof(bsgs_cuckoo40_bucket_t);
+
+#if !defined(_WIN32)
+    for (uint32_t sh = 0u; sh < cuckoo40.n_shards; ++sh) {
+        pthread_mutex_init(&ctx->shard_mu[sh], NULL);
+    }
+    pthread_mutex_init(&ctx->result_mu, NULL);
+#endif
+
+    double t_baby0 = bsgs_now_ms();
+    run_worker_pool_gen(ctx, n_threads, cuckoo40_baby_worker_fn);
+    double t_baby1 = bsgs_now_ms();
+
+    uint32_t g_threads = n_threads;
+    if ((uint64_t)g_threads > ctx->n_giant) g_threads = (uint32_t)ctx->n_giant;
+    if (g_threads < 1u) g_threads = 1u;
+
+    double t_giant0 = bsgs_now_ms();
+    run_worker_pool_gen(ctx, g_threads, cuckoo40_giant_worker_fn);
+    double t_giant1 = bsgs_now_ms();
+
+    uint32_t cuckoo_shards = cuckoo40.n_shards;
+    cuckoo40_free(&cuckoo40);
+    ctx->cuckoo40 = NULL;
+
+#if !defined(_WIN32)
+    for (uint32_t sh = 0u; sh < cuckoo_shards; ++sh) {
+        pthread_mutex_destroy(&ctx->shard_mu[sh]);
+    }
+    pthread_mutex_destroy(&ctx->result_mu);
+#endif
+
+    out->solved                 = ctx->solved;
+    out->privkey                = ctx->privkey;
+    if (ctx->solved) bsgs_u256_to_compact_hex(out->privkey_hex, &ctx->privkey);
+    out->bits                   = cfg->bits;
+    out->threads_used           = n_threads;
+    out->d_tree                 = ctx->d_tree;
+    out->slot_bits              = 40u;
+    out->n_segments             = ctx->n_segments;
+    out->baby_L                 = ctx->L;
+    out->giant_stride_S         = ctx->stride.stride_S;
+    out->max_giants             = ctx->n_giant;
+    out->baby_points            = (uint64_t)BSGS_ATOMIC_LOAD(&ctx->total_baby_pts);
+    out->giant_steps            = (uint64_t)BSGS_ATOMIC_LOAD(&ctx->total_giant_steps);
+    out->filter_hits            = (uint64_t)BSGS_ATOMIC_LOAD(&ctx->total_filter_hits);
+    out->rescan_points          = (uint64_t)BSGS_ATOMIC_LOAD(&ctx->total_rescan_pts);
+    out->filter_bytes           = cuckoo_bytes;
+    out->bytes_per_baby         = (ctx->L > 0ULL) ? ((double)out->filter_bytes / (double)ctx->L) : 0.0;
+    out->baby_ms                = t_baby1 - t_baby0;
+    out->giant_ms               = t_giant1 - t_giant0;
+    out->total_ms               = bsgs_now_ms() - t_total0;
+    out->baby_m_equiv_per_pt    = 17.0 / 6.0 + 0.8;
     out->giant_m_equiv_per_step = 3.0 + 0.8;
 
     free(ctx->seg_blk_start);
