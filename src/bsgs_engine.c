@@ -1942,7 +1942,8 @@ size_t bsgs_seg_filter_query(
 
 #define BSGS_MAX_TREE_DEPTH   6u
 #define BSGS_BABY_CHUNK       16u
-#define BSGS_GIANT_LANES      1024u
+#define BSGS_GIANT_LANES      512u
+#define BSGS_GIANT_CHUNK_DIV  4u
 #define BSGS_MAX_SHARDS       64u
 #define BSGS_SHARD_FLUSH_CAP  64u
 #define BSGS_GIANT_PREFETCH_D 32u
@@ -1984,6 +1985,7 @@ typedef struct {
     bsgs_atomic_u64_t   total_filter_hits;
     bsgs_atomic_u64_t   total_rescan_pts;
     bsgs_atomic_u64_t   next_baby_seg;
+    bsgs_atomic_u64_t   giant_slice_next[256];
 
     bool                solved;
     kng_fe256_t         privkey;
@@ -2406,15 +2408,12 @@ static void *giant_worker_fn(void *arg_ptr) {
     bsgs_ctx_t *ctx = arg->ctx;
     uint32_t tid = arg->tid;
 
-    uint64_t j_begin = ((uint64_t)tid * ctx->n_giant) / (uint64_t)ctx->n_threads;
-    uint64_t j_end   = ((uint64_t)(tid + 1u) * ctx->n_giant) / (uint64_t)ctx->n_threads;
-    if (j_begin >= j_end) return NULL;
-    uint64_t my_giants = j_end - j_begin;
+    if (ctx->n_giant == 0ULL) return NULL;
 
-    size_t B = (size_t)BSGS_GIANT_LANES;
-    if (my_giants < 2ULL * (uint64_t)B) {
-        B = (size_t)(my_giants / 2ULL);
-        if (B < 1u) B = 1u;
+    const size_t max_B = (size_t)BSGS_GIANT_LANES;
+    uint64_t K = (uint64_t)BSGS_GIANT_CHUNK_DIV;
+    if (ctx->n_giant < (uint64_t)ctx->n_threads * (uint64_t)max_B * 16ULL) {
+        K = 1ULL;
     }
 
     size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
@@ -2426,20 +2425,20 @@ static void *giant_worker_fn(void *arg_ptr) {
     sc.inv_buf  = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
     sc.pref_buf = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
 
-    uint64_t *lane_j0     = (uint64_t *)malloc(B * sizeof(uint64_t));
-    uint64_t *lane_len    = (uint64_t *)malloc(B * sizeof(uint64_t));
-    uint8_t  *lane_active = (uint8_t *)calloc(B, sizeof(uint8_t));
-    fe64_t   *z_prev      = (fe64_t *)malloc(B * sizeof(fe64_t));
-    fe64_t   *z_cur       = (fe64_t *)malloc(B * sizeof(fe64_t));
-    fe64_t   *g_dx        = (fe64_t *)malloc(B * sizeof(fe64_t));
-    fe64_t   *g_inv       = (fe64_t *)malloc(B * sizeof(fe64_t));
-    fe64_t   *g_pref      = (fe64_t *)malloc(B * sizeof(fe64_t));
-    size_t   *zero_idx    = (size_t *)malloc(B * sizeof(size_t));
-    size_t   *g_shard     = (size_t *)malloc(B * sizeof(size_t));
-    size_t   *g_slot      = (size_t *)malloc(B * sizeof(size_t));
-    uint64_t *g_fp        = (uint64_t *)malloc(B * sizeof(uint64_t));
-    jac64_t  *init_jacs   = (jac64_t *)malloc(2u * B * sizeof(jac64_t));
-    aff64_t  *init_affs   = (aff64_t *)malloc(2u * B * sizeof(aff64_t));
+    uint64_t *lane_j0     = (uint64_t *)malloc(max_B * sizeof(uint64_t));
+    uint64_t *lane_len    = (uint64_t *)malloc(max_B * sizeof(uint64_t));
+    uint8_t  *lane_active = (uint8_t *)malloc(max_B * sizeof(uint8_t));
+    fe64_t   *z_prev      = (fe64_t *)malloc(max_B * sizeof(fe64_t));
+    fe64_t   *z_cur       = (fe64_t *)malloc(max_B * sizeof(fe64_t));
+    fe64_t   *g_dx        = (fe64_t *)malloc(max_B * sizeof(fe64_t));
+    fe64_t   *g_inv       = (fe64_t *)malloc(max_B * sizeof(fe64_t));
+    fe64_t   *g_pref      = (fe64_t *)malloc(max_B * sizeof(fe64_t));
+    size_t   *zero_idx    = (size_t *)malloc(max_B * sizeof(size_t));
+    size_t   *g_shard     = (size_t *)malloc(max_B * sizeof(size_t));
+    size_t   *g_slot      = (size_t *)malloc(max_B * sizeof(size_t));
+    uint64_t *g_fp        = (uint64_t *)malloc(max_B * sizeof(uint64_t));
+    jac64_t  *init_jacs   = (jac64_t *)malloc(max_B * sizeof(jac64_t));
+    aff64_t  *init_affs   = (aff64_t *)malloc(max_B * sizeof(aff64_t));
 
     if (!sc.cur_buf || !sc.nxt_buf || !sc.roots || !sc.dx_buf || !sc.inv_buf || !sc.pref_buf ||
         !lane_j0 || !lane_len || !lane_active || !z_prev || !z_cur ||
@@ -2454,22 +2453,8 @@ static void *giant_worker_fn(void *arg_ptr) {
         return NULL;
     }
 
-    /* Partition [j_begin, j_end) across B parallel lanes */
-    uint64_t max_steps = 0ULL;
-    for (size_t i = 0u; i < B; ++i) {
-        uint64_t a = j_begin + ((uint64_t)i * my_giants) / (uint64_t)B;
-        uint64_t b = j_begin + ((uint64_t)(i + 1u) * my_giants) / (uint64_t)B;
-        lane_j0[i]  = a;
-        lane_len[i] = b - a;
-        if (lane_len[i] > max_steps) max_steps = lane_len[i];
-    }
-
     const bsgs_cubic_stride64_t st64 = ctx->stride64;
     const aff64_t p_base64 = aff64_from_kng(&ctx->P_base);
-
-    /* Compute initial P_{i, 0} = P_base + j0[i]*J and P_{i, 1} = P_{i, 0} + J
-     * incrementally using shared ctx->j_pow64 and a single 3-point step precompute. */
-    const uint64_t lane_q = my_giants / (uint64_t)B;
     jac64_t inf_jac = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
     jac64_t base_jac = inf_jac;
     if (!p_base64.inf) {
@@ -2477,176 +2462,247 @@ static void *giant_worker_fn(void *arg_ptr) {
         base_jac.y = p_base64.y;
         base_jac.inf = 0u;
     }
-    jac64_t step_jacs[3];
-    aff64_t step_affs[3];
-    step_jacs[0] = jac64_add_u64_pow(base_jac, ctx->j_pow64, lane_j0[0]);
-    step_jacs[1] = (lane_q > 0ULL) ? jac64_add_u64_pow(inf_jac, ctx->j_pow64, lane_q) : inf_jac;
-    if (lane_q > 0ULL) {
-        step_jacs[2] = jac64_madd(step_jacs[1], st64.J);
-    } else {
-        step_jacs[2].x = st64.J.x;
-        step_jacs[2].y = st64.J.y;
-        step_jacs[2].z = fe64_one();
-        step_jacs[2].inf = st64.J.inf;
-    }
-    batch_jac64_to_aff64(step_affs, step_jacs, 3u);
 
-    jac64_t cur = inf_jac;
-    if (!step_affs[0].inf) {
-        cur.x = step_affs[0].x;
-        cur.y = step_affs[0].y;
-        cur.inf = 0u;
-    }
-    for (size_t i = 0u; i < B; ++i) {
-        if (i > 0u) {
-            uint64_t delta = lane_j0[i] - lane_j0[i - 1u];
-            if (delta == lane_q) {
-                if (lane_q > 0ULL) cur = jac64_madd(cur, step_affs[1]);
-            } else {
-                cur = jac64_madd(cur, step_affs[2]);
-            }
-        }
-        init_jacs[2u * i] = cur;
-        init_jacs[2u * i + 1u] = jac64_madd(cur, st64.J);
-    }
-    batch_jac64_to_aff64(init_affs, init_jacs, 2u * B);
+    uint64_t cached_lane_q = (uint64_t)-1;
+    aff64_t  cached_step_q = { fe64_zero(), fe64_zero(), 1u };
+    aff64_t  cached_step_q1 = { fe64_zero(), fe64_zero(), 1u };
 
     uint64_t local_steps = 0ULL;
     uint64_t local_hits  = 0ULL;
     uint64_t local_resc  = 0ULL;
 
-    /* Probe initial steps 0 and 1 across all B lanes */
-    for (size_t i = 0u; i < B; ++i) {
+    uint32_t cur_slice = tid;
+    for (;;) {
         if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
-        if (lane_len[i] == 0ULL) continue;
+        uint64_t k_idx = BSGS_ATOMIC_ADD_U64(&ctx->giant_slice_next[cur_slice], 1ULL);
+        if (k_idx >= K) {
+            bool found_work = false;
+            for (uint32_t off = 1u; off < ctx->n_threads; ++off) {
+                uint32_t cand = (cur_slice + off) % ctx->n_threads;
+                if (BSGS_ATOMIC_LOAD(&ctx->giant_slice_next[cand]) < K) {
+                    cur_slice = cand;
+                    found_work = true;
+                    break;
+                }
+            }
+            if (!found_work) break;
+            continue;
+        }
+        uint64_t s_begin = ((uint64_t)cur_slice * ctx->n_giant) / (uint64_t)ctx->n_threads;
+        uint64_t s_end   = ((uint64_t)(cur_slice + 1u) * ctx->n_giant) / (uint64_t)ctx->n_threads;
+        uint64_t s_len   = s_end - s_begin;
+        uint64_t j_begin = s_begin + (k_idx * s_len) / K;
+        uint64_t j_end   = s_begin + ((k_idx + 1ULL) * s_len) / K;
+        if (j_begin >= j_end) continue;
+        uint64_t my_giants = j_end - j_begin;
 
-        /* Step 0 */
-        local_steps++;
-        if (init_affs[2u * i].inf) {
-            if (check_exact_center_j(ctx, lane_j0[i])) break;
-        } else {
-            z_prev[i] = fe64_mul(init_affs[2u * i].x, st64.inv_gamma);
-            if (probe_giant_z(ctx, z_prev[i], lane_j0[i], &sc, &local_hits, &local_resc)) break;
+        size_t B = max_B;
+        if (my_giants < 2ULL * (uint64_t)B) {
+            B = (size_t)(my_giants / 2ULL);
+            if (B < 1u) B = 1u;
+        }
+        memset(lane_active, 0, B * sizeof(uint8_t));
+
+        /* Partition [j_begin, j_end) across B parallel lanes */
+        uint64_t max_steps = 0ULL;
+        for (size_t i = 0u; i < B; ++i) {
+            uint64_t a = j_begin + ((uint64_t)i * my_giants) / (uint64_t)B;
+            uint64_t b = j_begin + ((uint64_t)(i + 1u) * my_giants) / (uint64_t)B;
+            lane_j0[i]  = a;
+            lane_len[i] = b - a;
+            if (lane_len[i] > max_steps) max_steps = lane_len[i];
         }
 
-        if (lane_len[i] == 1ULL) continue;
-
-        /* Step 1 */
-        local_steps++;
-        if (init_affs[2u * i + 1u].inf) {
-            if (check_exact_center_j(ctx, lane_j0[i] + 1ULL)) break;
-        } else {
-            z_cur[i] = fe64_mul(init_affs[2u * i + 1u].x, st64.inv_gamma);
-            if (probe_giant_z(ctx, z_cur[i], lane_j0[i] + 1ULL, &sc, &local_hits, &local_resc)) break;
+        const uint64_t lane_q = my_giants / (uint64_t)B;
+        if (lane_q != cached_lane_q) {
+            jac64_t qjac[2];
+            aff64_t qaff[2];
+            qjac[0] = (lane_q > 0ULL) ? jac64_add_u64_pow(inf_jac, ctx->j_pow64, lane_q) : inf_jac;
+            if (lane_q > 0ULL) {
+                qjac[1] = jac64_madd(qjac[0], st64.J);
+            } else {
+                qjac[1].x = st64.J.x;
+                qjac[1].y = st64.J.y;
+                qjac[1].z = fe64_one();
+                qjac[1].inf = st64.J.inf;
+            }
+            batch_jac64_to_aff64(qaff, qjac, 2u);
+            cached_lane_q  = lane_q;
+            cached_step_q  = qaff[0];
+            cached_step_q1 = qaff[1];
         }
 
-        if (lane_len[i] > 2ULL && !init_affs[2u * i].inf && !init_affs[2u * i + 1u].inf) {
-            lane_active[i] = 1u;
-        } else if (lane_len[i] > 2ULL) {
-            /* Rare case where P_{i,0} or P_{i,1} was infinity (key outside range): fallback affine */
-            aff64_t cur_pt = init_affs[2u * i + 1u];
-            for (uint64_t st = 2ULL; st < lane_len[i]; ++st) {
-                if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
-                cur_pt = aff64_add(cur_pt, st64.J);
-                local_steps++;
-                if (cur_pt.inf) {
-                    if (check_exact_center_j(ctx, lane_j0[i] + st)) break;
+        jac64_t cur = jac64_add_u64_pow(base_jac, ctx->j_pow64, lane_j0[0]);
+        for (size_t i = 0u; i < B; ++i) {
+            if (i > 0u) {
+                uint64_t delta = lane_j0[i] - lane_j0[i - 1u];
+                if (delta == lane_q) {
+                    if (lane_q > 0ULL) cur = jac64_madd(cur, cached_step_q);
                 } else {
-                    fe64_t z = fe64_mul(cur_pt.x, st64.inv_gamma);
-                    if (probe_giant_z(ctx, z, lane_j0[i] + st, &sc, &local_hits, &local_resc)) break;
+                    cur = jac64_madd(cur, cached_step_q1);
+                }
+            }
+            init_jacs[i] = cur;
+        }
+        batch_jac64_to_aff64(init_affs, init_jacs, B);
+
+        /* Compute P_{i, 1} = P_{i, 0} + J for all B lanes in one batch inversion */
+        size_t init_nz = 0u;
+        for (size_t i = 0u; i < B; ++i) {
+            if (lane_len[i] <= 1ULL || init_affs[i].inf || fe64_eq(init_affs[i].x, st64.J.x)) {
+                g_dx[i] = fe64_zero();
+                init_nz++;
+            } else {
+                g_dx[i] = fe64_sub(st64.J.x, init_affs[i].x);
+            }
+        }
+        fe64_batch_inv_scratch(g_inv, g_dx, g_pref, B, init_nz != 0u);
+
+        /* Probe initial steps 0 and 1 across all B lanes */
+        for (size_t i = 0u; i < B; ++i) {
+            if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+            if (lane_len[i] == 0ULL) continue;
+
+            /* Step 0 */
+            local_steps++;
+            if (init_affs[i].inf) {
+                if (check_exact_center_j(ctx, lane_j0[i])) break;
+            } else {
+                z_prev[i] = fe64_mul(init_affs[i].x, st64.inv_gamma);
+                if (probe_giant_z(ctx, z_prev[i], lane_j0[i], &sc, &local_hits, &local_resc)) break;
+            }
+
+            if (lane_len[i] == 1ULL) continue;
+
+            /* Step 1 */
+            aff64_t p1_aff;
+            if (init_nz != 0u && fe64_is_zero(g_dx[i])) {
+                p1_aff = aff64_add(init_affs[i], st64.J);
+            } else {
+                fe64_t dy  = fe64_sub(st64.J.y, init_affs[i].y);
+                fe64_t lam = fe64_mul(dy, g_inv[i]);
+                fe64_t x1  = fe64_sub(fe64_sub(fe64_sqr(lam), init_affs[i].x), st64.J.x);
+                p1_aff.x   = x1;
+                p1_aff.y   = fe64_zero();
+                p1_aff.inf = 0u;
+            }
+
+            local_steps++;
+            if (p1_aff.inf) {
+                if (check_exact_center_j(ctx, lane_j0[i] + 1ULL)) break;
+            } else {
+                z_cur[i] = fe64_mul(p1_aff.x, st64.inv_gamma);
+                if (probe_giant_z(ctx, z_cur[i], lane_j0[i] + 1ULL, &sc, &local_hits, &local_resc)) break;
+            }
+
+            if (lane_len[i] > 2ULL && !init_affs[i].inf && !p1_aff.inf) {
+                lane_active[i] = 1u;
+            } else if (lane_len[i] > 2ULL) {
+                /* Rare case where P_{i,0} or P_{i,1} was infinity (key outside range): fallback affine */
+                aff64_t cur_pt = p1_aff;
+                for (uint64_t st = 2ULL; st < lane_len[i]; ++st) {
+                    if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+                    cur_pt = aff64_add(cur_pt, st64.J);
+                    local_steps++;
+                    if (cur_pt.inf) {
+                        if (check_exact_center_j(ctx, lane_j0[i] + st)) break;
+                    } else {
+                        fe64_t z = fe64_mul(cur_pt.x, st64.inv_gamma);
+                        if (probe_giant_z(ctx, z, lane_j0[i] + st, &sc, &local_hits, &local_resc)) break;
+                    }
                 }
             }
         }
-    }
 
-    /* Hot vectorized Round 5 3M + 1S = 3.8000 M-equiv/step Giant-Step Loop */
-    for (uint64_t step = 2ULL; step < max_steps; ++step) {
-        if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
-
-        /* Compact active lane count (almost always full B until the very last iteration) */
-        bool all_active = true;
-        for (size_t i = 0u; i < B; ++i) {
-            if (!lane_active[i] || step >= lane_len[i]) {
-                all_active = false;
-                break;
-            }
-        }
-
-        if (all_active) {
-            size_t n_zeros = 0u;
-            bsgs_cubic_xonly_batch_step_fe64(
-                z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
-                g_dx, g_inv, g_pref, zero_idx, &n_zeros
-            );
-
-            /* Handle any zero denominators (x(P_{j-1}) == x(J) => P_j == O or P_{j-2} == O) */
-            for (size_t zi = 0u; zi < n_zeros; ++zi) {
-                size_t i = zero_idx[zi];
-                uint64_t j_cur = lane_j0[i] + step;
-                if (check_exact_center_j(ctx, j_cur)) break;
-                if (check_exact_center_j(ctx, j_cur - 2ULL)) break;
-                /* If neither was inside [start, start+N-1], retire lane via affine recovery */
-                lane_active[i] = 0u;
-            }
+        /* Hot vectorized Round 5 3M + 1S = 3.8000 M-equiv/step Giant-Step Loop */
+        for (uint64_t step = 2ULL; step < max_steps; ++step) {
             if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
 
-            const uint8_t *fdata = ctx->filter.data;
-            const size_t sb = (size_t)ctx->filter.slot_bytes;
+            /* Compact active lane count (almost always full B until the very last iteration) */
+            bool all_active = true;
             for (size_t i = 0u; i < B; ++i) {
-                if (!lane_active[i]) continue;
-                filter_hash_fe64(&ctx->filter, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
-            }
-            size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
-            for (size_t i = 0u; i < pf_init; ++i) {
-                if (lane_active[i]) BSGS_PREFETCH_R(fdata + g_slot[i] * sb);
-            }
-            for (size_t i = 0u; i < B; ++i) {
-                size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
-                if (pf < B && lane_active[pf]) {
-                    BSGS_PREFETCH_R(fdata + g_slot[pf] * sb);
-                }
-                if (!lane_active[i]) continue;
-                local_steps++;
-                if (probe_giant_prehashed(
-                        ctx, z_cur[i], g_shard[i], g_slot[i], g_fp[i],
-                        lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
+                if (!lane_active[i] || step >= lane_len[i]) {
+                    all_active = false;
                     break;
                 }
             }
-        } else {
-            /* Tail iteration when a subset of lanes remains active */
-            size_t act_cnt = 0u;
-            size_t nz_zeros = 0u;
-            for (size_t i = 0u; i < B; ++i) {
-                if (lane_active[i] && step < lane_len[i]) {
-                    fe64_t dx = fe64_sub(z_cur[i], st64.a_tilde);
-                    g_dx[act_cnt] = dx;
-                    if (fe64_is_zero(dx)) nz_zeros++;
-                    zero_idx[act_cnt] = i;
-                    act_cnt++;
-                }
-            }
-            if (act_cnt == 0u) break;
 
-            fe64_batch_inv_scratch(g_inv, g_dx, g_pref, act_cnt, nz_zeros != 0u);
-            for (size_t k = 0u; k < act_cnt; ++k) {
-                size_t i = zero_idx[k];
-                uint64_t j_cur = lane_j0[i] + step;
-                if (nz_zeros != 0u && fe64_is_zero(g_dx[k])) {
-                    if (check_exact_center_j(ctx, j_cur) || check_exact_center_j(ctx, j_cur - 2ULL)) {
+            if (all_active) {
+                size_t n_zeros = 0u;
+                bsgs_cubic_xonly_batch_step_fe64(
+                    z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
+                    g_dx, g_inv, g_pref, zero_idx, &n_zeros
+                );
+
+                /* Handle any zero denominators (x(P_{j-1}) == x(J) => P_j == O or P_{j-2} == O) */
+                for (size_t zi = 0u; zi < n_zeros; ++zi) {
+                    size_t i = zero_idx[zi];
+                    uint64_t j_cur = lane_j0[i] + step;
+                    if (check_exact_center_j(ctx, j_cur)) break;
+                    if (check_exact_center_j(ctx, j_cur - 2ULL)) break;
+                    /* If neither was inside [start, start+N-1], retire lane via affine recovery */
+                    lane_active[i] = 0u;
+                }
+                if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
+
+                const uint8_t *fdata = ctx->filter.data;
+                const size_t sb = (size_t)ctx->filter.slot_bytes;
+                for (size_t i = 0u; i < B; ++i) {
+                    if (!lane_active[i]) continue;
+                    filter_hash_fe64(&ctx->filter, z_cur[i], &g_shard[i], &g_slot[i], &g_fp[i]);
+                }
+                size_t pf_init = (B < (size_t)BSGS_GIANT_PREFETCH_D) ? B : (size_t)BSGS_GIANT_PREFETCH_D;
+                for (size_t i = 0u; i < pf_init; ++i) {
+                    if (lane_active[i]) BSGS_PREFETCH_R(fdata + g_slot[i] * sb);
+                }
+                for (size_t i = 0u; i < B; ++i) {
+                    size_t pf = i + (size_t)BSGS_GIANT_PREFETCH_D;
+                    if (pf < B && lane_active[pf]) {
+                        BSGS_PREFETCH_R(fdata + g_slot[pf] * sb);
+                    }
+                    if (!lane_active[i]) continue;
+                    local_steps++;
+                    if (probe_giant_prehashed(
+                            ctx, z_cur[i], g_shard[i], g_slot[i], g_fp[i],
+                            lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
                         break;
                     }
-                    lane_active[i] = 0u;
-                    continue;
                 }
-                fe64_t v = fe64_add(g_inv[k], st64.D_tilde);
-                fe64_t s = fe64_sqr(v);
-                fe64_t z_nxt = fe64_add(fe64_sub(st64.C_tilde, z_prev[i]), s);
-                z_prev[i] = z_cur[i];
-                z_cur[i]  = z_nxt;
-                local_steps++;
-                if (probe_giant_z(ctx, z_cur[i], j_cur, &sc, &local_hits, &local_resc)) {
-                    break;
+            } else {
+                /* Tail iteration when a subset of lanes remains active */
+                size_t act_cnt = 0u;
+                size_t nz_zeros = 0u;
+                for (size_t i = 0u; i < B; ++i) {
+                    if (lane_active[i] && step < lane_len[i]) {
+                        fe64_t dx = fe64_sub(z_cur[i], st64.a_tilde);
+                        g_dx[act_cnt] = dx;
+                        if (fe64_is_zero(dx)) nz_zeros++;
+                        zero_idx[act_cnt] = i;
+                        act_cnt++;
+                    }
+                }
+                if (act_cnt == 0u) break;
+
+                fe64_batch_inv_scratch(g_inv, g_dx, g_pref, act_cnt, nz_zeros != 0u);
+                for (size_t k = 0u; k < act_cnt; ++k) {
+                    size_t i = zero_idx[k];
+                    uint64_t j_cur = lane_j0[i] + step;
+                    if (nz_zeros != 0u && fe64_is_zero(g_dx[k])) {
+                        if (check_exact_center_j(ctx, j_cur) || check_exact_center_j(ctx, j_cur - 2ULL)) {
+                            break;
+                        }
+                        lane_active[i] = 0u;
+                        continue;
+                    }
+                    fe64_t v = fe64_add(g_inv[k], st64.D_tilde);
+                    fe64_t s = fe64_sqr(v);
+                    fe64_t z_nxt = fe64_add(fe64_sub(st64.C_tilde, z_prev[i]), s);
+                    z_prev[i] = z_cur[i];
+                    z_cur[i]  = z_nxt;
+                    local_steps++;
+                    if (probe_giant_z(ctx, z_cur[i], j_cur, &sc, &local_hits, &local_resc)) {
+                        break;
+                    }
                 }
             }
         }
@@ -3084,6 +3140,9 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     BSGS_ATOMIC_INIT(&ctx.total_filter_hits, 0ULL);
     BSGS_ATOMIC_INIT(&ctx.total_rescan_pts, 0ULL);
     BSGS_ATOMIC_INIT(&ctx.next_baby_seg, 0ULL);
+    for (uint32_t t = 0u; t < 256u; ++t) {
+        BSGS_ATOMIC_INIT(&ctx.giant_slice_next[t], 0ULL);
+    }
     BSGS_ATOMIC_INIT(&ctx.next_rescan_seg, 0ULL);
 
     if (sz.use_streaming) {
