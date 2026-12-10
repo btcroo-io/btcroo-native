@@ -223,64 +223,711 @@ void bsgs_u256_to_compact_hex(char out65[65], const kng_fe256_t *k) {
 }
 
 /* ============================================================================
- * Field Exponentiation & Scratch-Buffered Montgomery Batch Inversion
+ * Native Inline 4x64-Bit secp256k1 Field Arithmetic (fe64_t) & SafeGCD62 Inv
  * ============================================================================ */
 
-static void bsgs_fe_pow_u32x8(kng_fe256_t *r, const kng_fe256_t *base, const uint32_t exp[8]) {
-    kng_fe256_t acc, cur = *base;
-    kng_fe_one(&acc);
+#define BSGS_SECP_C64 0x1000003D1ULL
+
+typedef struct {
+    uint64_t v[4];
+} fe64_t;
+
+typedef struct {
+    fe64_t  x;
+    fe64_t  y;
+    uint8_t inf;
+} aff64_t;
+
+typedef struct {
+    fe64_t  x;
+    fe64_t  y;
+    fe64_t  z;
+    uint8_t inf;
+} jac64_t;
+
+typedef struct {
+    aff64_t pt;
+    int64_t idx;
+} tree_node64_t;
+
+typedef struct {
+    aff64_t J;
+    fe64_t  inv_gamma;
+    fe64_t  a_tilde;
+    fe64_t  C_tilde;
+    fe64_t  D_tilde;
+} bsgs_cubic_stride64_t;
+
+static inline fe64_t fe64_from_fe256(const kng_fe256_t *a) {
+    fe64_t r;
+    r.v[0] = ((uint64_t)a->d[1] << 32) | (uint64_t)a->d[0];
+    r.v[1] = ((uint64_t)a->d[3] << 32) | (uint64_t)a->d[2];
+    r.v[2] = ((uint64_t)a->d[5] << 32) | (uint64_t)a->d[4];
+    r.v[3] = ((uint64_t)a->d[7] << 32) | (uint64_t)a->d[6];
+    return r;
+}
+
+static inline void fe64_to_fe256(kng_fe256_t *out, fe64_t a) {
+    out->d[0] = (uint32_t)(a.v[0] & 0xFFFFFFFFULL);
+    out->d[1] = (uint32_t)(a.v[0] >> 32);
+    out->d[2] = (uint32_t)(a.v[1] & 0xFFFFFFFFULL);
+    out->d[3] = (uint32_t)(a.v[1] >> 32);
+    out->d[4] = (uint32_t)(a.v[2] & 0xFFFFFFFFULL);
+    out->d[5] = (uint32_t)(a.v[2] >> 32);
+    out->d[6] = (uint32_t)(a.v[3] & 0xFFFFFFFFULL);
+    out->d[7] = (uint32_t)(a.v[3] >> 32);
+}
+
+static inline aff64_t aff64_from_kng(const kng_affine_t *p) {
+    aff64_t r;
+    r.x   = fe64_from_fe256(&p->x);
+    r.y   = fe64_from_fe256(&p->y);
+    r.inf = p->inf;
+    return r;
+}
+
+static inline fe64_t fe64_zero(void) {
+    fe64_t r = {{ 0ULL, 0ULL, 0ULL, 0ULL }};
+    return r;
+}
+
+static inline fe64_t fe64_one(void) {
+    fe64_t r = {{ 1ULL, 0ULL, 0ULL, 0ULL }};
+    return r;
+}
+
+static inline bool fe64_is_zero(fe64_t a) {
+    return (a.v[0] | a.v[1] | a.v[2] | a.v[3]) == 0ULL;
+}
+
+static inline bool fe64_eq(fe64_t a, fe64_t b) {
+    return ((a.v[0] ^ b.v[0]) | (a.v[1] ^ b.v[1]) |
+            (a.v[2] ^ b.v[2]) | (a.v[3] ^ b.v[3])) == 0ULL;
+}
+
+#if defined(__SIZEOF_INT128__)
+typedef unsigned __int128 bsgs_u128_nat_t;
+typedef __int128          bsgs_s128_nat_t;
+
+static inline fe64_t fe64_norm(fe64_t r) {
+    bsgs_u128_nat_t t = (bsgs_u128_nat_t)r.v[0] + BSGS_SECP_C64;
+    uint64_t s0 = (uint64_t)t;
+    t = (bsgs_u128_nat_t)r.v[1] + (t >> 64);
+    uint64_t s1 = (uint64_t)t;
+    t = (bsgs_u128_nat_t)r.v[2] + (t >> 64);
+    uint64_t s2 = (uint64_t)t;
+    t = (bsgs_u128_nat_t)r.v[3] + (t >> 64);
+    uint64_t s3 = (uint64_t)t;
+    uint64_t ge = (uint64_t)(t >> 64);
+    fe64_t out;
+    out.v[0] = ge ? s0 : r.v[0];
+    out.v[1] = ge ? s1 : r.v[1];
+    out.v[2] = ge ? s2 : r.v[2];
+    out.v[3] = ge ? s3 : r.v[3];
+    return out;
+}
+
+static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
+    bsgs_u128_nat_t t;
+    t = (bsgs_u128_nat_t)a.v[0] + b.v[0]; uint64_t s0 = (uint64_t)t; t >>= 64;
+    t += (bsgs_u128_nat_t)a.v[1] + b.v[1]; uint64_t s1 = (uint64_t)t; t >>= 64;
+    t += (bsgs_u128_nat_t)a.v[2] + b.v[2]; uint64_t s2 = (uint64_t)t; t >>= 64;
+    t += (bsgs_u128_nat_t)a.v[3] + b.v[3]; uint64_t s3 = (uint64_t)t;
+    uint64_t c1 = (uint64_t)(t >> 64);
+
+    t = (bsgs_u128_nat_t)s0 + BSGS_SECP_C64; uint64_t p0 = (uint64_t)t; t >>= 64;
+    t += s1; uint64_t p1 = (uint64_t)t; t >>= 64;
+    t += s2; uint64_t p2 = (uint64_t)t; t >>= 64;
+    t += s3; uint64_t p3 = (uint64_t)t;
+    uint64_t c2 = (uint64_t)(t >> 64);
+
+    uint64_t ge = c1 | c2;
+    fe64_t out;
+    out.v[0] = ge ? p0 : s0;
+    out.v[1] = ge ? p1 : s1;
+    out.v[2] = ge ? p2 : s2;
+    out.v[3] = ge ? p3 : s3;
+    return out;
+}
+
+static inline fe64_t fe64_sub(fe64_t a, fe64_t b) {
+    uint64_t d0 = a.v[0] - b.v[0];
+    uint64_t br = (a.v[0] < b.v[0]) ? 1ULL : 0ULL;
+    uint64_t sub1 = b.v[1] + br;
+    uint64_t br1 = (a.v[1] < b.v[1]) || (br && a.v[1] == b.v[1]) ? 1ULL : 0ULL;
+    uint64_t d1 = a.v[1] - sub1;
+    uint64_t sub2 = b.v[2] + br1;
+    uint64_t br2 = (a.v[2] < b.v[2]) || (br1 && a.v[2] == b.v[2]) ? 1ULL : 0ULL;
+    uint64_t d2 = a.v[2] - sub2;
+    uint64_t sub3 = b.v[3] + br2;
+    uint64_t br3 = (a.v[3] < b.v[3]) || (br2 && a.v[3] == b.v[3]) ? 1ULL : 0ULL;
+    uint64_t d3 = a.v[3] - sub3;
+
+    uint64_t p0 = d0 - BSGS_SECP_C64;
+    uint64_t nb = (d0 < BSGS_SECP_C64) ? 1ULL : 0ULL;
+    uint64_t p1 = d1 - nb; nb = (nb && d1 == 0ULL) ? 1ULL : 0ULL;
+    uint64_t p2 = d2 - nb; nb = (nb && d2 == 0ULL) ? 1ULL : 0ULL;
+    uint64_t p3 = d3 - nb;
+
+    fe64_t out;
+    out.v[0] = br3 ? p0 : d0;
+    out.v[1] = br3 ? p1 : d1;
+    out.v[2] = br3 ? p2 : d2;
+    out.v[3] = br3 ? p3 : d3;
+    return out;
+}
+
+static inline fe64_t fe64_neg(fe64_t a) {
+    return fe64_sub(fe64_zero(), a);
+}
+
+static inline fe64_t fe64_reduce512(const uint64_t t[8]) {
+    bsgs_u128_nat_t acc;
+    acc  = (bsgs_u128_nat_t)t[4] * BSGS_SECP_C64 + t[0]; uint64_t r0 = (uint64_t)acc; acc >>= 64;
+    acc += (bsgs_u128_nat_t)t[5] * BSGS_SECP_C64 + t[1]; uint64_t r1 = (uint64_t)acc; acc >>= 64;
+    acc += (bsgs_u128_nat_t)t[6] * BSGS_SECP_C64 + t[2]; uint64_t r2 = (uint64_t)acc; acc >>= 64;
+    acc += (bsgs_u128_nat_t)t[7] * BSGS_SECP_C64 + t[3]; uint64_t r3 = (uint64_t)acc;
+    uint64_t r4 = (uint64_t)(acc >> 64);
+
+    bsgs_u128_nat_t fold = (bsgs_u128_nat_t)r4 * BSGS_SECP_C64 + r0;
+    r0 = (uint64_t)fold; fold = (fold >> 64) + r1;
+    r1 = (uint64_t)fold; fold = (fold >> 64) + r2;
+    r2 = (uint64_t)fold; fold = (fold >> 64) + r3;
+    r3 = (uint64_t)fold;
+    uint64_t wrap = ((uint64_t)(fold >> 64)) ? BSGS_SECP_C64 : 0ULL;
+
+    bsgs_u128_nat_t w = (bsgs_u128_nat_t)r0 + wrap;
+    fe64_t out;
+    out.v[0] = (uint64_t)w; w = (w >> 64) + r1;
+    out.v[1] = (uint64_t)w; w = (w >> 64) + r2;
+    out.v[2] = (uint64_t)w; w = (w >> 64) + r3;
+    out.v[3] = (uint64_t)w;
+    return fe64_norm(out);
+}
+
+static inline fe64_t fe64_mul(fe64_t a, fe64_t b) {
+    uint64_t t[8];
+    bsgs_u128_nat_t c;
+
+    c = (bsgs_u128_nat_t)a.v[0] * b.v[0];          t[0] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[0] * b.v[1];         t[1] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[0] * b.v[2];         t[2] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[0] * b.v[3];         t[3] = (uint64_t)c; t[4] = (uint64_t)(c >> 64);
+
+    c = (bsgs_u128_nat_t)a.v[1] * b.v[0] + t[1];   t[1] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[1] * b.v[1] + t[2];  t[2] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[1] * b.v[2] + t[3];  t[3] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[1] * b.v[3] + t[4];  t[4] = (uint64_t)c; t[5] = (uint64_t)(c >> 64);
+
+    c = (bsgs_u128_nat_t)a.v[2] * b.v[0] + t[2];   t[2] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[2] * b.v[1] + t[3];  t[3] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[2] * b.v[2] + t[4];  t[4] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[2] * b.v[3] + t[5];  t[5] = (uint64_t)c; t[6] = (uint64_t)(c >> 64);
+
+    c = (bsgs_u128_nat_t)a.v[3] * b.v[0] + t[3];   t[3] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[3] * b.v[1] + t[4];  t[4] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[3] * b.v[2] + t[5];  t[5] = (uint64_t)c; c >>= 64;
+    c += (bsgs_u128_nat_t)a.v[3] * b.v[3] + t[6];  t[6] = (uint64_t)c; t[7] = (uint64_t)(c >> 64);
+
+    return fe64_reduce512(t);
+}
+
+static inline fe64_t fe64_sqr(fe64_t a) {
+    uint64_t t[8];
+    const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
+    bsgs_u128_nat_t p, c;
+
+    /* 6 off-diagonal products */
+    p = (bsgs_u128_nat_t)a0 * a1;        t[1] = (uint64_t)p; c = p >> 64;
+    p = (bsgs_u128_nat_t)a0 * a2 + c;    t[2] = (uint64_t)p; c = p >> 64;
+    p = (bsgs_u128_nat_t)a0 * a3 + c;    t[3] = (uint64_t)p; t[4] = (uint64_t)(p >> 64);
+
+    p = (bsgs_u128_nat_t)a1 * a2 + t[3]; t[3] = (uint64_t)p; c = p >> 64;
+    p = (bsgs_u128_nat_t)a1 * a3 + t[4] + c; t[4] = (uint64_t)p; t[5] = (uint64_t)(p >> 64);
+
+    p = (bsgs_u128_nat_t)a2 * a3 + t[5]; t[5] = (uint64_t)p; t[6] = (uint64_t)(p >> 64);
+
+    /* Double off-diagonal sum */
+    t[7] = t[6] >> 63;
+    t[6] = (t[6] << 1) | (t[5] >> 63);
+    t[5] = (t[5] << 1) | (t[4] >> 63);
+    t[4] = (t[4] << 1) | (t[3] >> 63);
+    t[3] = (t[3] << 1) | (t[2] >> 63);
+    t[2] = (t[2] << 1) | (t[1] >> 63);
+    t[1] = t[1] << 1;
+
+    /* Add 4 diagonal squares */
+    p = (bsgs_u128_nat_t)a0 * a0;
+    t[0] = (uint64_t)p;
+    p = (bsgs_u128_nat_t)t[1] + (p >> 64); t[1] = (uint64_t)p; c = p >> 64;
+
+    p = (bsgs_u128_nat_t)a1 * a1;
+    bsgs_u128_nat_t s = (bsgs_u128_nat_t)t[2] + (uint64_t)p + c;
+    t[2] = (uint64_t)s; c = s >> 64;
+    s = (bsgs_u128_nat_t)t[3] + (p >> 64) + c;
+    t[3] = (uint64_t)s; c = s >> 64;
+
+    p = (bsgs_u128_nat_t)a2 * a2;
+    s = (bsgs_u128_nat_t)t[4] + (uint64_t)p + c;
+    t[4] = (uint64_t)s; c = s >> 64;
+    s = (bsgs_u128_nat_t)t[5] + (p >> 64) + c;
+    t[5] = (uint64_t)s; c = s >> 64;
+
+    p = (bsgs_u128_nat_t)a3 * a3;
+    s = (bsgs_u128_nat_t)t[6] + (uint64_t)p + c;
+    t[6] = (uint64_t)s; c = s >> 64;
+    t[7] = t[7] + (uint64_t)(p >> 64) + (uint64_t)c;
+
+    return fe64_reduce512(t);
+}
+
+/* Bernstein-Yang SafeGCD62 variable-time modular inverse mod secp256k1 p */
+#define BSGS_M62_MASK 0x3FFFFFFFFFFFFFFFULL
+#define BSGS_P_INV62  0x1838091DD2253531ULL
+
+typedef struct {
+    int64_t v[5];
+} bsgs_fe62_t;
+
+typedef struct {
+    int64_t u, v, q, r;
+} bsgs_trans2x2_t;
+
+static const int64_t BSGS_SECP_P62[5] = {
+    0x3FFFFFFEFFFFFC2FLL,
+    0x3FFFFFFFFFFFFFFFLL,
+    0x3FFFFFFFFFFFFFFFLL,
+    0x3FFFFFFFFFFFFFFFLL,
+    0xFFLL
+};
+
+static inline bsgs_fe62_t bsgs_fe64_to_fe62(fe64_t a) {
+    bsgs_fe62_t r;
+    r.v[0] = (int64_t)(a.v[0] & BSGS_M62_MASK);
+    r.v[1] = (int64_t)(((a.v[0] >> 62) | (a.v[1] << 2)) & BSGS_M62_MASK);
+    r.v[2] = (int64_t)(((a.v[1] >> 60) | (a.v[2] << 4)) & BSGS_M62_MASK);
+    r.v[3] = (int64_t)(((a.v[2] >> 58) | (a.v[3] << 6)) & BSGS_M62_MASK);
+    r.v[4] = (int64_t)(a.v[3] >> 56);
+    return r;
+}
+
+static inline fe64_t bsgs_fe62_to_fe64(bsgs_fe62_t a) {
+    uint64_t a0 = (uint64_t)a.v[0];
+    uint64_t a1 = (uint64_t)a.v[1];
+    uint64_t a2 = (uint64_t)a.v[2];
+    uint64_t a3 = (uint64_t)a.v[3];
+    uint64_t a4 = (uint64_t)a.v[4];
+    fe64_t r;
+    r.v[0] = a0 | (a1 << 62);
+    r.v[1] = (a1 >> 2) | (a2 << 60);
+    r.v[2] = (a2 >> 4) | (a3 << 58);
+    r.v[3] = (a3 >> 6) | (a4 << 56);
+    return fe64_norm(r);
+}
+
+static inline int64_t bsgs_divsteps_62_var(
+    int64_t eta,
+    uint64_t f0,
+    uint64_t g0,
+    bsgs_trans2x2_t *t
+) {
+    int64_t u = 1, v = 0, q = 0, r = 1;
+    int i = 62;
+    f0 &= BSGS_M62_MASK;
+    g0 &= BSGS_M62_MASK;
+    for (;;) {
+        if (g0 == 0ULL) {
+            u = (int64_t)((uint64_t)u << i);
+            v = (int64_t)((uint64_t)v << i);
+            eta -= i;
+            break;
+        }
+        int z = __builtin_ctzll(g0);
+        if (z > 0) {
+            if (z > i) z = i;
+            g0 >>= z;
+            u = (int64_t)((uint64_t)u << z);
+            v = (int64_t)((uint64_t)v << z);
+            eta -= z;
+            i -= z;
+            if (i == 0) break;
+        }
+        if (eta < 0) {
+            eta = -eta;
+            uint64_t tf = f0; f0 = g0; g0 = tf;
+            int64_t tu = u; u = q; q = tu;
+            int64_t tv = v; v = r; r = tv;
+        }
+        if (((f0 ^ g0) & 2ULL) == 0ULL) {
+            g0 = (g0 - f0) & BSGS_M62_MASK;
+            q -= u;
+            r -= v;
+        } else {
+            g0 = (g0 + f0) & BSGS_M62_MASK;
+            q += u;
+            r += v;
+        }
+        if (g0 == 0ULL) {
+            u = (int64_t)((uint64_t)u << i);
+            v = (int64_t)((uint64_t)v << i);
+            eta -= i;
+            break;
+        }
+        z = __builtin_ctzll(g0);
+        if (z > i) z = i;
+        g0 >>= z;
+        u = (int64_t)((uint64_t)u << z);
+        v = (int64_t)((uint64_t)v << z);
+        eta -= z;
+        i -= z;
+        if (i == 0) break;
+    }
+    t->u = u;
+    t->v = v;
+    t->q = q;
+    t->r = r;
+    return eta;
+}
+
+static inline void bsgs_update_fg_62(
+    bsgs_fe62_t *f,
+    bsgs_fe62_t *g,
+    const bsgs_trans2x2_t *t
+) {
+    const int64_t u = t->u, v = t->v, q = t->q, r = t->r;
+    bsgs_fe62_t nf, ng;
+    bsgs_s128_nat_t cf = (bsgs_s128_nat_t)u * f->v[0] + (bsgs_s128_nat_t)v * g->v[0];
+    bsgs_s128_nat_t cg = (bsgs_s128_nat_t)q * f->v[0] + (bsgs_s128_nat_t)r * g->v[0];
+    cf >>= 62;
+    cg >>= 62;
+    for (int i = 1; i < 5; ++i) {
+        cf += (bsgs_s128_nat_t)u * f->v[i] + (bsgs_s128_nat_t)v * g->v[i];
+        cg += (bsgs_s128_nat_t)q * f->v[i] + (bsgs_s128_nat_t)r * g->v[i];
+        uint64_t lf = (uint64_t)cf & BSGS_M62_MASK;
+        uint64_t lg = (uint64_t)cg & BSGS_M62_MASK;
+        nf.v[i - 1] = (int64_t)lf;
+        ng.v[i - 1] = (int64_t)lg;
+        cf = (cf - (bsgs_s128_nat_t)lf) >> 62;
+        cg = (cg - (bsgs_s128_nat_t)lg) >> 62;
+    }
+    nf.v[4] = (int64_t)cf;
+    ng.v[4] = (int64_t)cg;
+    *f = nf;
+    *g = ng;
+}
+
+static inline bsgs_fe62_t bsgs_step_de_62(
+    int64_t u,
+    int64_t v,
+    const bsgs_fe62_t *d,
+    const bsgs_fe62_t *e
+) {
+    bsgs_s128_nat_t c = (bsgs_s128_nat_t)u * d->v[0] + (bsgs_s128_nat_t)v * e->v[0];
+    int64_t sd = (d->v[4] < 0) ? 1 : 0;
+    int64_t se = (e->v[4] < 0) ? 1 : 0;
+    int64_t S  = (sd ? u : 0) + (se ? v : 0);
+    int64_t U  = ((u > 0) ? u : 0) + ((v > 0) ? v : 0);
+    uint64_t cd0 = (uint64_t)c & BSGS_M62_MASK;
+    uint64_t m0  = (cd0 * BSGS_P_INV62) & BSGS_M62_MASK;
+    uint64_t m2u = (m0 - (uint64_t)S) & BSGS_M62_MASK;
+    int64_t m2   = (m2u >= (uint64_t)((1LL << 62) - U))
+                 ? ((int64_t)m2u - (1LL << 62))
+                 : (int64_t)m2u;
+    int64_t md   = m2 + S;
+
+    c += (bsgs_s128_nat_t)md * BSGS_SECP_P62[0];
+    c >>= 62;
+    bsgs_fe62_t out;
+    for (int i = 1; i < 5; ++i) {
+        c += (bsgs_s128_nat_t)u * d->v[i] + (bsgs_s128_nat_t)v * e->v[i]
+           + (bsgs_s128_nat_t)md * BSGS_SECP_P62[i];
+        uint64_t l = (uint64_t)c & BSGS_M62_MASK;
+        out.v[i - 1] = (int64_t)l;
+        c = (c - (bsgs_s128_nat_t)l) >> 62;
+    }
+    out.v[4] = (int64_t)c;
+    return out;
+}
+
+static fe64_t fe64_inv(fe64_t x) {
+    if (fe64_is_zero(x)) return fe64_zero();
+    bsgs_fe62_t f = {{
+        BSGS_SECP_P62[0], BSGS_SECP_P62[1], BSGS_SECP_P62[2], BSGS_SECP_P62[3], BSGS_SECP_P62[4]
+    }};
+    bsgs_fe62_t g = bsgs_fe64_to_fe62(x);
+    bsgs_fe62_t d = {{ 0, 0, 0, 0, 0 }};
+    bsgs_fe62_t e = {{ 1, 0, 0, 0, 0 }};
+    int64_t eta = -1;
+    bsgs_trans2x2_t t;
+
+    while ((g.v[0] | g.v[1] | g.v[2] | g.v[3] | g.v[4]) != 0) {
+        eta = bsgs_divsteps_62_var(eta, (uint64_t)f.v[0], (uint64_t)g.v[0], &t);
+        bsgs_update_fg_62(&f, &g, &t);
+        bsgs_fe62_t nd = bsgs_step_de_62(t.u, t.v, &d, &e);
+        bsgs_fe62_t ne = bsgs_step_de_62(t.q, t.r, &d, &e);
+        d = nd;
+        e = ne;
+    }
+
+    if (f.v[4] < 0) {
+        int64_t borrow = 0;
+        for (int i = 0; i < 4; ++i) {
+            int64_t v = -d.v[i] - borrow;
+            if (v < 0) {
+                v += (1LL << 62);
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            d.v[i] = v;
+        }
+        d.v[4] = -d.v[4] - borrow;
+    }
+    if (d.v[4] < 0) {
+        int64_t carry = 0;
+        for (int i = 0; i < 4; ++i) {
+            int64_t v = d.v[i] + BSGS_SECP_P62[i] + carry;
+            d.v[i] = (int64_t)((uint64_t)v & BSGS_M62_MASK);
+            carry = v >> 62;
+        }
+        d.v[4] += BSGS_SECP_P62[4] + carry;
+    }
+    return bsgs_fe62_to_fe64(d);
+}
+
+#else /* !__SIZEOF_INT128__: clean portable fallback via kng_fe_* */
+
+static inline fe64_t fe64_add(fe64_t a, fe64_t b) {
+    kng_fe256_t ka, kb, kr;
+    fe64_to_fe256(&ka, a); fe64_to_fe256(&kb, b);
+    kng_fe_add(&kr, &ka, &kb);
+    return fe64_from_fe256(&kr);
+}
+
+static inline fe64_t fe64_sub(fe64_t a, fe64_t b) {
+    kng_fe256_t ka, kb, kr;
+    fe64_to_fe256(&ka, a); fe64_to_fe256(&kb, b);
+    kng_fe_sub(&kr, &ka, &kb);
+    return fe64_from_fe256(&kr);
+}
+
+static inline fe64_t fe64_neg(fe64_t a) {
+    return fe64_sub(fe64_zero(), a);
+}
+
+static inline fe64_t fe64_mul(fe64_t a, fe64_t b) {
+    kng_fe256_t ka, kb, kr;
+    fe64_to_fe256(&ka, a); fe64_to_fe256(&kb, b);
+    kng_fe_mul(&kr, &ka, &kb);
+    return fe64_from_fe256(&kr);
+}
+
+static inline fe64_t fe64_sqr(fe64_t a) {
+    return fe64_mul(a, a);
+}
+
+static fe64_t fe64_inv(fe64_t a) {
+    kng_fe256_t ka, kr;
+    fe64_to_fe256(&ka, a);
+    kng_fe_inv(&kr, &ka);
+    return fe64_from_fe256(&kr);
+}
+
+#endif /* __SIZEOF_INT128__ */
+
+static fe64_t fe64_pow_u32x8(fe64_t base, const uint32_t exp[8]) {
+    fe64_t acc = fe64_one();
+    fe64_t cur = base;
     for (int w = 0; w < 8; ++w) {
         uint32_t bits = exp[w];
         for (int b = 0; b < 32; ++b) {
             if (bits & (1u << b)) {
-                kng_fe_mul(&acc, &acc, &cur);
+                acc = fe64_mul(acc, cur);
             }
-            kng_fe_sqr(&cur, &cur);
+            cur = fe64_sqr(cur);
         }
     }
-    *r = acc;
+    return acc;
 }
 
-/* Exact Montgomery batch inversion with caller-provided scratch buffer (zero mallocs):
- * 3*(n_nz - 1) M + 1 I. Leaves zero entries mapped to zero. */
-static void bsgs_fe_batch_inv_scratch(
-    kng_fe256_t *out,
-    const kng_fe256_t *in,
-    kng_fe256_t *pref,
-    size_t n
+/* Native 4x64 Montgomery batch inversion with zero-free fast path */
+static inline void fe64_batch_inv_scratch(
+    fe64_t *out,
+    const fe64_t *in,
+    fe64_t *pref,
+    size_t n,
+    bool has_zeros
 ) {
     if (n == 0u) return;
-    kng_fe256_t acc;
-    kng_fe_one(&acc);
+    if (!has_zeros) {
+        fe64_t acc = in[0];
+        pref[0] = fe64_one();
+        for (size_t i = 1u; i < n; ++i) {
+            pref[i] = acc;
+            acc = fe64_mul(acc, in[i]);
+        }
+        fe64_t inv_acc = fe64_inv(acc);
+        for (size_t i = n - 1u; i > 0u; --i) {
+            out[i] = fe64_mul(inv_acc, pref[i]);
+            inv_acc = fe64_mul(inv_acc, in[i]);
+        }
+        out[0] = inv_acc;
+        return;
+    }
+
+    fe64_t acc = fe64_one();
     size_t first_nz = (size_t)-1;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0u; i < n; ++i) {
         pref[i] = acc;
-        if (!kng_fe_is_zero(&in[i])) {
+        if (!fe64_is_zero(in[i])) {
             if (first_nz == (size_t)-1) {
                 acc = in[i];
                 first_nz = i;
             } else {
-                kng_fe_mul(&acc, &acc, &in[i]);
+                acc = fe64_mul(acc, in[i]);
             }
         }
     }
     if (first_nz == (size_t)-1) {
-        for (size_t i = 0; i < n; ++i) kng_fe_zero(&out[i]);
+        for (size_t i = 0u; i < n; ++i) out[i] = fe64_zero();
         return;
     }
-    kng_fe256_t inv_acc;
-    kng_fe_inv(&inv_acc, &acc);
+    fe64_t inv_acc = fe64_inv(acc);
     for (size_t k = n; k > 0u; --k) {
         size_t i = k - 1u;
-        if (kng_fe_is_zero(&in[i])) {
-            kng_fe_zero(&out[i]);
+        if (fe64_is_zero(in[i])) {
+            out[i] = fe64_zero();
         } else if (i == first_nz) {
             out[i] = inv_acc;
         } else {
-            kng_fe_mul(&out[i], &inv_acc, &pref[i]);
-            kng_fe_mul(&inv_acc, &inv_acc, &in[i]);
+            out[i] = fe64_mul(inv_acc, pref[i]);
+            inv_acc = fe64_mul(inv_acc, in[i]);
         }
     }
+}
+
+static inline aff64_t aff64_add(aff64_t p, aff64_t q) {
+    if (p.inf) return q;
+    if (q.inf) return p;
+    fe64_t lam;
+    if (fe64_eq(p.x, q.x)) {
+        if (!fe64_eq(p.y, q.y) || fe64_is_zero(p.y)) {
+            aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
+            return inf;
+        }
+        fe64_t xx = fe64_sqr(p.x);
+        fe64_t num = fe64_add(fe64_add(xx, xx), xx);
+        fe64_t den = fe64_add(p.y, p.y);
+        lam = fe64_mul(num, fe64_inv(den));
+    } else {
+        fe64_t dy = fe64_sub(q.y, p.y);
+        fe64_t dx = fe64_sub(q.x, p.x);
+        lam = fe64_mul(dy, fe64_inv(dx));
+    }
+    fe64_t x3 = fe64_sub(fe64_sub(fe64_sqr(lam), p.x), q.x);
+    fe64_t y3 = fe64_sub(fe64_mul(lam, fe64_sub(p.x, x3)), p.y);
+    aff64_t out = { x3, y3, 0u };
+    return out;
+}
+
+static inline jac64_t jac64_double(jac64_t p) {
+    if (p.inf || fe64_is_zero(p.y)) {
+        jac64_t inf = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+        return inf;
+    }
+    fe64_t xx   = fe64_sqr(p.x);
+    fe64_t yy   = fe64_sqr(p.y);
+    fe64_t yyyy = fe64_sqr(yy);
+    fe64_t t    = fe64_mul(p.x, yy);
+    fe64_t s    = fe64_add(t, t);
+    s = fe64_add(s, s);
+    fe64_t m    = fe64_add(fe64_add(xx, xx), xx);
+    fe64_t rx   = fe64_sub(fe64_sub(fe64_sqr(m), s), s);
+    fe64_t e8   = fe64_add(yyyy, yyyy);
+    e8 = fe64_add(e8, e8);
+    e8 = fe64_add(e8, e8);
+    fe64_t ry   = fe64_sub(fe64_mul(m, fe64_sub(s, rx)), e8);
+    fe64_t yz   = fe64_mul(p.y, p.z);
+    fe64_t rz   = fe64_add(yz, yz);
+    jac64_t out = { rx, ry, rz, 0u };
+    return out;
+}
+
+static inline jac64_t jac64_madd(jac64_t p, aff64_t q) {
+    if (q.inf) return p;
+    if (p.inf) {
+        jac64_t out = { q.x, q.y, fe64_one(), 0u };
+        return out;
+    }
+    fe64_t z1z1 = fe64_sqr(p.z);
+    fe64_t u2   = fe64_mul(q.x, z1z1);
+    fe64_t s2   = fe64_mul(fe64_mul(q.y, p.z), z1z1);
+    if (fe64_eq(p.x, u2)) {
+        if (fe64_eq(p.y, s2)) return jac64_double(p);
+        jac64_t inf = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+        return inf;
+    }
+    fe64_t h   = fe64_sub(u2, p.x);
+    fe64_t hh  = fe64_sqr(h);
+    fe64_t i   = fe64_add(hh, hh);
+    i = fe64_add(i, i);
+    fe64_t j   = fe64_mul(h, i);
+    fe64_t r   = fe64_sub(s2, p.y);
+    r = fe64_add(r, r);
+    fe64_t v   = fe64_mul(p.x, i);
+    fe64_t rx  = fe64_sub(fe64_sub(fe64_sqr(r), j), fe64_add(v, v));
+    fe64_t ry  = fe64_sub(fe64_mul(r, fe64_sub(v, rx)),
+                          fe64_mul(fe64_add(p.y, p.y), j));
+    fe64_t zph = fe64_add(p.z, h);
+    fe64_t rz  = fe64_sub(fe64_sub(fe64_sqr(zph), z1z1), hh);
+    jac64_t out = { rx, ry, rz, 0u };
+    return out;
+}
+
+static void batch_jac64_to_aff64(aff64_t *out, const jac64_t *in, size_t n) {
+    if (n == 0u) return;
+    fe64_t *zs = (fe64_t *)malloc(n * sizeof(fe64_t));
+    fe64_t *invs = (fe64_t *)malloc(n * sizeof(fe64_t));
+    fe64_t *pref = (fe64_t *)malloc(n * sizeof(fe64_t));
+    if (!zs || !invs || !pref) {
+        free(zs); free(invs); free(pref);
+        for (size_t i = 0u; i < n; ++i) {
+            if (in[i].inf || fe64_is_zero(in[i].z)) {
+                out[i].x = fe64_zero(); out[i].y = fe64_zero(); out[i].inf = 1u;
+            } else {
+                fe64_t iz = fe64_inv(in[i].z);
+                fe64_t iz2 = fe64_sqr(iz);
+                fe64_t iz3 = fe64_mul(iz2, iz);
+                out[i].x = fe64_mul(in[i].x, iz2);
+                out[i].y = fe64_mul(in[i].y, iz3);
+                out[i].inf = 0u;
+            }
+        }
+        return;
+    }
+    bool has_z = false;
+    for (size_t i = 0u; i < n; ++i) {
+        if (in[i].inf) {
+            zs[i] = fe64_zero();
+            has_z = true;
+        } else {
+            zs[i] = in[i].z;
+            if (fe64_is_zero(zs[i])) has_z = true;
+        }
+    }
+    fe64_batch_inv_scratch(invs, zs, pref, n, has_z);
+    for (size_t i = 0u; i < n; ++i) {
+        if (in[i].inf || fe64_is_zero(invs[i])) {
+            out[i].x = fe64_zero(); out[i].y = fe64_zero(); out[i].inf = 1u;
+        } else {
+            fe64_t iz2 = fe64_sqr(invs[i]);
+            fe64_t iz3 = fe64_mul(iz2, invs[i]);
+            out[i].x = fe64_mul(in[i].x, iz2);
+            out[i].y = fe64_mul(in[i].y, iz3);
+            out[i].inf = 0u;
+        }
+    }
+    free(zs); free(invs); free(pref);
 }
 
 /* ============================================================================
@@ -311,61 +958,53 @@ bool bsgs_cubic_stride_init(bsgs_cubic_stride_t *out, uint64_t stride_S, bool re
     kng_scalar_mul_u256(&J, &s_fe, &G);
     if (J.inf || kng_fe_is_zero(&J.y)) return false;
 
+    fe64_t jx = fe64_from_fe256(&J.x);
+    fe64_t jy = fe64_from_fe256(&J.y);
+
     /* w = 4 * b^2 mod p */
-    kng_fe256_t b2, two_b2, four_b2;
-    kng_fe_sqr(&b2, &J.y);
-    kng_fe_add(&two_b2, &b2, &b2);
-    kng_fe_add(&four_b2, &two_b2, &two_b2);
+    fe64_t b2 = fe64_sqr(jy);
+    fe64_t two_b2 = fe64_add(b2, b2);
+    fe64_t four_b2 = fe64_add(two_b2, two_b2);
 
     /* gamma = (4 * b^2)^((p + 2) / 9) mod p; valid cubic residue iff gamma^3 == 4 * b^2 */
-    kng_fe256_t gamma, g2, g3;
-    bsgs_fe_pow_u32x8(&gamma, &four_b2, SECP_EXP_CBRT);
-    kng_fe_sqr(&g2, &gamma);
-    kng_fe_mul(&g3, &g2, &gamma);
-    if (!kng_fe_eq(&g3, &four_b2)) return false;
+    fe64_t gamma = fe64_pow_u32x8(four_b2, SECP_EXP_CBRT);
+    fe64_t g3 = fe64_mul(fe64_sqr(gamma), gamma);
+    if (!fe64_eq(g3, four_b2)) return false;
 
-    /* Optional quadratic residue check sigma^2 == gamma (density 1/2 -> total 1/6)
-     * so E : y^2 = x^3 + 7 maps isomorphically to E' : w^2 = z^3 + 7*gamma^{-3}
-     * via (z, w) = (sigma^{-2}*x, sigma^{-3}*y)! */
-    kng_fe256_t sigma, s2;
-    bsgs_fe_pow_u32x8(&sigma, &gamma, SECP_EXP_SQRT);
-    kng_fe_sqr(&s2, &sigma);
-    bool has_sigma = kng_fe_eq(&s2, &gamma);
+    fe64_t sigma = fe64_pow_u32x8(gamma, SECP_EXP_SQRT);
+    fe64_t s2 = fe64_sqr(sigma);
+    bool has_sigma = fe64_eq(s2, gamma);
     if (require_sigma && !has_sigma) return false;
 
-    kng_fe256_t inv_gamma, inv_sigma3;
-    kng_fe_zero(&inv_sigma3);
+    fe64_t inv_gamma, inv_sigma3 = fe64_zero();
     if (has_sigma) {
-        kng_fe256_t inv_sigma;
-        kng_fe_inv(&inv_sigma, &sigma);
-        kng_fe_sqr(&inv_gamma, &inv_sigma);
-        kng_fe_mul(&inv_sigma3, &inv_gamma, &inv_sigma);
+        fe64_t inv_sigma = fe64_inv(sigma);
+        inv_gamma  = fe64_sqr(inv_sigma);
+        inv_sigma3 = fe64_mul(inv_gamma, inv_sigma);
     } else {
-        kng_fe_inv(&inv_gamma, &gamma);
+        inv_gamma = fe64_inv(gamma);
     }
 
     /* a_tilde = a * gamma^{-1}
      * D_tilde = 3 * a_tilde^2 = 3 * a^2 * gamma^{-2}
      * C_tilde = 2 * a_tilde - D_tilde^2 = (2*a - 9*a^4/(4*b^2)) * gamma^{-1} */
-    kng_fe256_t a_tilde, at2, D_tilde, D2, two_a, C_tilde;
-    kng_fe_mul(&a_tilde, &J.x, &inv_gamma);
-    kng_fe_sqr(&at2, &a_tilde);
-    kng_fe_add(&D_tilde, &at2, &at2);
-    kng_fe_add(&D_tilde, &D_tilde, &at2);
-    kng_fe_sqr(&D2, &D_tilde);
-    kng_fe_add(&two_a, &a_tilde, &a_tilde);
-    kng_fe_sub(&C_tilde, &two_a, &D2);
+    fe64_t a_tilde = fe64_mul(jx, inv_gamma);
+    fe64_t at2     = fe64_sqr(a_tilde);
+    fe64_t D_tilde = fe64_add(fe64_add(at2, at2), at2);
+    fe64_t D2      = fe64_sqr(D_tilde);
+    fe64_t two_a   = fe64_add(a_tilde, a_tilde);
+    fe64_t C_tilde = fe64_sub(two_a, D2);
 
-    out->stride_S   = stride_S;
-    out->J          = J;
-    out->gamma      = gamma;
-    out->sigma      = has_sigma ? sigma : (kng_fe256_t){{0}};
-    out->inv_gamma  = inv_gamma;
-    out->inv_sigma3 = inv_sigma3;
-    out->a_tilde    = a_tilde;
-    out->C_tilde    = C_tilde;
-    out->D_tilde    = D_tilde;
-    out->has_sigma  = has_sigma;
+    out->stride_S  = stride_S;
+    out->J         = J;
+    out->has_sigma = has_sigma;
+    fe64_to_fe256(&out->gamma, gamma);
+    if (has_sigma) fe64_to_fe256(&out->sigma, sigma);
+    fe64_to_fe256(&out->inv_gamma, inv_gamma);
+    fe64_to_fe256(&out->inv_sigma3, inv_sigma3);
+    fe64_to_fe256(&out->a_tilde, a_tilde);
+    fe64_to_fe256(&out->C_tilde, C_tilde);
+    fe64_to_fe256(&out->D_tilde, D_tilde);
     return true;
 }
 
@@ -381,6 +1020,52 @@ bool bsgs_cubic_stride_find(bsgs_cubic_stride_t *out, uint64_t max_S, bool requi
     return false;
 }
 
+static inline void bsgs_cubic_xonly_batch_step_fe64(
+    fe64_t *z_prev,
+    fe64_t *z_cur,
+    size_t count,
+    fe64_t a_tilde,
+    fe64_t C_tilde,
+    fe64_t D_tilde,
+    fe64_t *dx_buf,
+    fe64_t *inv_buf,
+    fe64_t *pref_buf,
+    size_t *zero_indices,
+    size_t *out_zero_count
+) {
+    size_t nz_zeros = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        fe64_t dx = fe64_sub(z_cur[i], a_tilde);
+        dx_buf[i] = dx;
+        if (fe64_is_zero(dx)) {
+            if (zero_indices) zero_indices[nz_zeros] = i;
+            nz_zeros++;
+        }
+    }
+    if (out_zero_count) *out_zero_count = nz_zeros;
+
+    fe64_batch_inv_scratch(inv_buf, dx_buf, pref_buf, count, nz_zeros != 0u);
+
+    if (nz_zeros == 0u) {
+        for (size_t i = 0u; i < count; ++i) {
+            fe64_t v = fe64_add(inv_buf[i], D_tilde);
+            fe64_t s = fe64_sqr(v);
+            fe64_t z_nxt = fe64_add(fe64_sub(C_tilde, z_prev[i]), s);
+            z_prev[i] = z_cur[i];
+            z_cur[i]  = z_nxt;
+        }
+    } else {
+        for (size_t i = 0u; i < count; ++i) {
+            if (fe64_is_zero(dx_buf[i])) continue;
+            fe64_t v = fe64_add(inv_buf[i], D_tilde);
+            fe64_t s = fe64_sqr(v);
+            fe64_t z_nxt = fe64_add(fe64_sub(C_tilde, z_prev[i]), s);
+            z_prev[i] = z_cur[i];
+            z_cur[i]  = z_nxt;
+        }
+    }
+}
+
 void bsgs_cubic_xonly_batch_step(
     kng_fe256_t *z_prev,
     kng_fe256_t *z_cur,
@@ -392,29 +1077,42 @@ void bsgs_cubic_xonly_batch_step(
     size_t *zero_indices,
     size_t *out_zero_count
 ) {
-    size_t nz_zeros = 0u;
-    for (size_t i = 0; i < count; ++i) {
-        kng_fe_sub(&dx_buf[i], &z_cur[i], &stride->a_tilde);
-        if (kng_fe_is_zero(&dx_buf[i])) {
-            if (zero_indices) zero_indices[nz_zeros] = i;
-            nz_zeros++;
-        }
+    (void)dx_buf;
+    (void)inv_buf;
+    (void)pref_buf;
+    if (count == 0u) {
+        if (out_zero_count) *out_zero_count = 0u;
+        return;
     }
-    if (out_zero_count) *out_zero_count = nz_zeros;
 
-    /* 3*(count-1)/count M + 1/count I */
-    bsgs_fe_batch_inv_scratch(inv_buf, dx_buf, pref_buf, count);
+    fe64_t a_tilde = fe64_from_fe256(&stride->a_tilde);
+    fe64_t C_tilde = fe64_from_fe256(&stride->C_tilde);
+    fe64_t D_tilde = fe64_from_fe256(&stride->D_tilde);
 
-    /* 1S + 3A per lane: z_{k+1} = C_tilde - z_{k-1} + ((z_k - a_tilde)^{-1} + D_tilde)^2 */
-    for (size_t i = 0; i < count; ++i) {
-        if (kng_fe_is_zero(&dx_buf[i])) continue;
-        kng_fe256_t v, s, tmp, z_nxt;
-        kng_fe_add(&v, &inv_buf[i], &stride->D_tilde);
-        kng_fe_sqr(&s, &v);
-        kng_fe_sub(&tmp, &stride->C_tilde, &z_prev[i]);
-        kng_fe_add(&z_nxt, &tmp, &s);
-        z_prev[i] = z_cur[i];
-        z_cur[i]  = z_nxt;
+    fe64_t s_zp[256], s_zc[256], s_dx[256], s_inv[256], s_pref[256];
+    fe64_t *zp = s_zp, *zc = s_zc, *dx = s_dx, *inv = s_inv, *pref = s_pref;
+    bool heap = (count > 256u);
+    if (heap) {
+        zp   = (fe64_t *)malloc(count * sizeof(fe64_t));
+        zc   = (fe64_t *)malloc(count * sizeof(fe64_t));
+        dx   = (fe64_t *)malloc(count * sizeof(fe64_t));
+        inv  = (fe64_t *)malloc(count * sizeof(fe64_t));
+        pref = (fe64_t *)malloc(count * sizeof(fe64_t));
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        zp[i] = fe64_from_fe256(&z_prev[i]);
+        zc[i] = fe64_from_fe256(&z_cur[i]);
+    }
+    bsgs_cubic_xonly_batch_step_fe64(
+        zp, zc, count, a_tilde, C_tilde, D_tilde,
+        dx, inv, pref, zero_indices, out_zero_count
+    );
+    for (size_t i = 0u; i < count; ++i) {
+        fe64_to_fe256(&z_prev[i], zp[i]);
+        fe64_to_fe256(&z_cur[i], zc[i]);
+    }
+    if (heap) {
+        free(zp); free(zc); free(dx); free(inv); free(pref);
     }
 }
 
@@ -422,27 +1120,42 @@ void bsgs_cubic_xonly_batch_step(
  * Ternary Signed-Digit Twin-Leaf Baby-Step Tree (17/6 M + 1S = 3.6333 M-eq/pt)
  * ============================================================================ */
 
-bool bsgs_ternary_expand_batch(
-    const bsgs_tree_node_t *roots,
+enum {
+    BSGS_EMIT_CALLBACK = 0,
+    BSGS_EMIT_BABY     = 1,
+    BSGS_EMIT_RESCAN   = 2
+};
+
+static inline bool bsgs_emit_point(
+    int mode,
+    fe64_t x,
+    int64_t idx,
+    bsgs_point_cb_t cb,
+    void *user
+);
+
+static inline bool bsgs_ternary_expand_core(
+    const tree_node64_t *roots,
     size_t m_roots,
     uint32_t d_tree,
-    const kng_affine_t *steps_3r,
+    const aff64_t *steps_3r,
     const int64_t *pow3,
-    bsgs_tree_node_t *cur_buf,
-    bsgs_tree_node_t *nxt_buf,
-    kng_fe256_t *dx_buf,
-    kng_fe256_t *inv_buf,
-    kng_fe256_t *pref_buf,
+    tree_node64_t *cur_buf,
+    tree_node64_t *nxt_buf,
+    fe64_t *dx_buf,
+    fe64_t *inv_buf,
+    fe64_t *pref_buf,
+    int emit_mode,
     bsgs_point_cb_t cb,
     void *user,
     uint64_t *out_points_emitted
 ) {
     uint64_t emitted = 0ULL;
-    for (size_t i = 0; i < m_roots; ++i) {
+    for (size_t i = 0u; i < m_roots; ++i) {
         cur_buf[i] = roots[i];
         if (!cur_buf[i].pt.inf) {
             emitted++;
-            if (cb && cb(&cur_buf[i].pt.x, cur_buf[i].idx, user)) {
+            if (bsgs_emit_point(emit_mode, cur_buf[i].pt.x, cur_buf[i].idx, cb, user)) {
                 if (out_points_emitted) *out_points_emitted += emitted;
                 return true;
             }
@@ -451,81 +1164,75 @@ bool bsgs_ternary_expand_batch(
 
     size_t cur_n = m_roots;
     for (int r = (int)d_tree - 1; r >= 0; --r) {
-        const kng_affine_t J = steps_3r[r];
-        kng_fe256_t neg_Jy;
-        kng_fe_neg(&neg_Jy, &J.y);
+        const aff64_t J = steps_3r[r];
+        const fe64_t neg_Jy = fe64_neg(J.y);
         const int64_t step_val = pow3[r];
         const bool is_leaf = (r == 0);
 
-        for (size_t i = 0; i < cur_n; ++i) {
-            if (cur_buf[i].pt.inf || J.inf || kng_fe_eq(&cur_buf[i].pt.x, &J.x)) {
-                kng_fe_zero(&dx_buf[i]);
-            } else {
-                kng_fe_sub(&dx_buf[i], &J.x, &cur_buf[i].pt.x);
+        size_t nz_zeros = 0u;
+        if (J.inf) {
+            for (size_t i = 0u; i < cur_n; ++i) {
+                dx_buf[i] = fe64_zero();
+            }
+            nz_zeros = cur_n;
+        } else {
+            for (size_t i = 0u; i < cur_n; ++i) {
+                if (cur_buf[i].pt.inf || fe64_eq(cur_buf[i].pt.x, J.x)) {
+                    dx_buf[i] = fe64_zero();
+                    nz_zeros++;
+                } else {
+                    dx_buf[i] = fe64_sub(J.x, cur_buf[i].pt.x);
+                }
             }
         }
 
-        bsgs_fe_batch_inv_scratch(inv_buf, dx_buf, pref_buf, cur_n);
+        fe64_batch_inv_scratch(inv_buf, dx_buf, pref_buf, cur_n, nz_zeros != 0u);
 
         size_t nxt_n = 0u;
-        for (size_t i = 0; i < cur_n; ++i) {
-            const kng_affine_t P = cur_buf[i].pt;
+        for (size_t i = 0u; i < cur_n; ++i) {
+            const aff64_t P = cur_buf[i].pt;
             const int64_t idx_p = cur_buf[i].idx + step_val;
             const int64_t idx_m = cur_buf[i].idx - step_val;
-            kng_affine_t child_p, child_m;
+            aff64_t child_p, child_m;
 
-            if (kng_fe_is_zero(&dx_buf[i])) {
-                kng_affine_t neg_J = J;
+            if (nz_zeros != 0u && fe64_is_zero(dx_buf[i])) {
+                aff64_t neg_J = J;
                 neg_J.y = neg_Jy;
-                kng_affine_add(&child_p, &P, &J);
-                kng_affine_add(&child_m, &P, &neg_J);
+                child_p = aff64_add(P, J);
+                child_m = aff64_add(P, neg_J);
             } else {
-                kng_fe256_t dy_p, lam_p, xp, dy_m, lam_m, xm;
-                /* +3^r * G */
-                kng_fe_sub(&dy_p, &J.y, &P.y);
-                kng_fe_mul(&lam_p, &dy_p, &inv_buf[i]);
-                kng_fe_sqr(&xp, &lam_p);
-                kng_fe_sub(&xp, &xp, &P.x);
-                kng_fe_sub(&xp, &xp, &J.x);
+                const fe64_t inv = inv_buf[i];
+                const fe64_t dy_p = fe64_sub(J.y, P.y);
+                const fe64_t lam_p = fe64_mul(dy_p, inv);
+                const fe64_t xp = fe64_sub(fe64_sub(fe64_sqr(lam_p), P.x), J.x);
                 child_p.x = xp;
                 child_p.inf = 0u;
 
-                /* -3^r * G reusing identical denominator inv_buf[i] */
-                kng_fe_sub(&dy_m, &neg_Jy, &P.y);
-                kng_fe_mul(&lam_m, &dy_m, &inv_buf[i]);
-                kng_fe_sqr(&xm, &lam_m);
-                kng_fe_sub(&xm, &xm, &P.x);
-                kng_fe_sub(&xm, &xm, &J.x);
+                const fe64_t dy_m = fe64_sub(neg_Jy, P.y);
+                const fe64_t lam_m = fe64_mul(dy_m, inv);
+                const fe64_t xm = fe64_sub(fe64_sub(fe64_sqr(lam_m), P.x), J.x);
                 child_m.x = xm;
                 child_m.inf = 0u;
 
                 if (!is_leaf) {
-                    kng_fe256_t t_p, yp, t_m, ym;
-                    kng_fe_sub(&t_p, &P.x, &xp);
-                    kng_fe_mul(&yp, &lam_p, &t_p);
-                    kng_fe_sub(&yp, &yp, &P.y);
-                    child_p.y = yp;
-
-                    kng_fe_sub(&t_m, &P.x, &xm);
-                    kng_fe_mul(&ym, &lam_m, &t_m);
-                    kng_fe_sub(&ym, &ym, &P.y);
-                    child_m.y = ym;
+                    child_p.y = fe64_sub(fe64_mul(lam_p, fe64_sub(P.x, xp)), P.y);
+                    child_m.y = fe64_sub(fe64_mul(lam_m, fe64_sub(P.x, xm)), P.y);
                 } else {
-                    kng_fe_zero(&child_p.y);
-                    kng_fe_zero(&child_m.y);
+                    child_p.y = fe64_zero();
+                    child_m.y = fe64_zero();
                 }
             }
 
             if (!child_p.inf) {
                 emitted++;
-                if (cb && cb(&child_p.x, idx_p, user)) {
+                if (bsgs_emit_point(emit_mode, child_p.x, idx_p, cb, user)) {
                     if (out_points_emitted) *out_points_emitted += emitted;
                     return true;
                 }
             }
             if (!child_m.inf) {
                 emitted++;
-                if (cb && cb(&child_m.x, idx_m, user)) {
+                if (bsgs_emit_point(emit_mode, child_m.x, idx_m, cb, user)) {
                     if (out_points_emitted) *out_points_emitted += emitted;
                     return true;
                 }
@@ -542,12 +1249,59 @@ bool bsgs_ternary_expand_batch(
             }
         }
         if (!is_leaf) {
-            memcpy(cur_buf, nxt_buf, nxt_n * sizeof(bsgs_tree_node_t));
+            tree_node64_t *tmp = cur_buf;
+            cur_buf = nxt_buf;
+            nxt_buf = tmp;
             cur_n = nxt_n;
         }
     }
     if (out_points_emitted) *out_points_emitted += emitted;
     return false;
+}
+
+bool bsgs_ternary_expand_batch(
+    const bsgs_tree_node_t *roots,
+    size_t m_roots,
+    uint32_t d_tree,
+    const kng_affine_t *steps_3r,
+    const int64_t *pow3,
+    bsgs_tree_node_t *cur_buf,
+    bsgs_tree_node_t *nxt_buf,
+    kng_fe256_t *dx_buf,
+    kng_fe256_t *inv_buf,
+    kng_fe256_t *pref_buf,
+    bsgs_point_cb_t cb,
+    void *user,
+    uint64_t *out_points_emitted
+) {
+    (void)cur_buf; (void)nxt_buf; (void)dx_buf; (void)inv_buf; (void)pref_buf;
+    if (m_roots == 0u) return false;
+    size_t max_nodes = m_roots * (size_t)pow3[d_tree];
+    tree_node64_t *r64  = (tree_node64_t *)malloc(m_roots * sizeof(tree_node64_t));
+    tree_node64_t *c64  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    tree_node64_t *n64  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    fe64_t *dx64        = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *inv64       = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *pref64      = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    aff64_t steps64[16];
+    if (!r64 || !c64 || !n64 || !dx64 || !inv64 || !pref64 || d_tree > 16u) {
+        free(r64); free(c64); free(n64); free(dx64); free(inv64); free(pref64);
+        return false;
+    }
+    for (size_t i = 0u; i < m_roots; ++i) {
+        r64[i].pt  = aff64_from_kng(&roots[i].pt);
+        r64[i].idx = roots[i].idx;
+    }
+    for (uint32_t r = 0u; r < d_tree; ++r) {
+        steps64[r] = aff64_from_kng(&steps_3r[r]);
+    }
+    bool hit = bsgs_ternary_expand_core(
+        r64, m_roots, d_tree, steps64, pow3,
+        c64, n64, dx64, inv64, pref64,
+        BSGS_EMIT_CALLBACK, cb, user, out_points_emitted
+    );
+    free(r64); free(c64); free(n64); free(dx64); free(inv64); free(pref64);
+    return hit;
 }
 
 /* ============================================================================
@@ -563,20 +1317,29 @@ static inline uint64_t bsgs_mix64(uint64_t x) {
     return x;
 }
 
-static inline void filter_hash_z(
+static inline void filter_hash_fe64(
     const bsgs_seg_filter_t *f,
-    const kng_fe256_t *z,
+    fe64_t z,
     size_t *out_slot,
     uint64_t *out_fp
 ) {
-    uint64_t lo = ((uint64_t)z->d[1] << 32) | (uint64_t)z->d[0];
-    uint64_t hi = ((uint64_t)z->d[3] << 32) | (uint64_t)z->d[2];
+    uint64_t lo = z.v[0];
+    uint64_t hi = z.v[1];
     uint64_t h_slot = bsgs_mix64(lo ^ (hi * 0x9e3779b97f4a7c15ULL));
     uint64_t h_fp   = bsgs_mix64(hi ^ (lo * 0x94d049bb133111ebULL) ^ 0x517cc1b727220a95ULL);
     *out_slot = (size_t)bsgs_mulhi64(h_slot, (uint64_t)f->n_slots);
     uint64_t fp = h_fp & f->fp_mask;
     if (fp == 0ULL) fp = 1ULL; /* 0 is reserved for empty slots */
     *out_fp = fp;
+}
+
+static inline void filter_hash_z(
+    const bsgs_seg_filter_t *f,
+    const kng_fe256_t *z,
+    size_t *out_slot,
+    uint64_t *out_fp
+) {
+    filter_hash_fe64(f, fe64_from_fe256(z), out_slot, out_fp);
 }
 
 static inline uint64_t filter_read_slot(const bsgs_seg_filter_t *f, size_t idx) {
@@ -695,15 +1458,15 @@ void bsgs_seg_filter_insert(bsgs_seg_filter_t *f, const kng_fe256_t *z, uint32_t
     filter_insert_prehashed(f, slot, entry);
 }
 
-size_t bsgs_seg_filter_query(
+static size_t filter_query_fe64(
     const bsgs_seg_filter_t *f,
-    const kng_fe256_t *z,
+    fe64_t z,
     uint32_t *out_seg_ids,
     size_t max_out
 ) {
     size_t slot = 0u;
     uint64_t fp = 0ULL;
-    filter_hash_z(f, z, &slot, &fp);
+    filter_hash_fe64(f, z, &slot, &fp);
 
     size_t hits = 0u;
     size_t pos = slot;
@@ -727,6 +1490,15 @@ size_t bsgs_seg_filter_query(
         if (pos == f->n_slots) pos = 0u;
     }
     return hits;
+}
+
+size_t bsgs_seg_filter_query(
+    const bsgs_seg_filter_t *f,
+    const kng_fe256_t *z,
+    uint32_t *out_seg_ids,
+    size_t max_out
+) {
+    return filter_query_fe64(f, fe64_from_fe256(z), out_seg_ids, max_out);
 }
 
 /* ============================================================================
@@ -757,14 +1529,15 @@ typedef struct {
     uint64_t            n_blocks;
     uint64_t            L;
     uint32_t            n_segments;
-    uint64_t           *seg_blk_start;
-    uint64_t           *seg_blk_end;
-    kng_affine_t       *seg_roots_zw;   /* Rescaled (z, w) starting root per segment */
-    kng_affine_t        steps_zw[BSGS_MAX_TREE_DEPTH];
-    kng_affine_t        block_step_zw;  /* phi(W_block * G) */
-    kng_affine_t        block_mult_zw[BSGS_BABY_CHUNK]; /* phi((k+1)*W_block*G) */
-    bsgs_cubic_stride_t stride;
-    bsgs_seg_filter_t   filter;
+    uint64_t              *seg_blk_start;
+    uint64_t              *seg_blk_end;
+    aff64_t               *seg_roots_zw64;
+    aff64_t                steps_zw64[BSGS_MAX_TREE_DEPTH];
+    aff64_t                block_step_zw64;
+    aff64_t                block_mult_zw64[BSGS_BABY_CHUNK];
+    bsgs_cubic_stride_t    stride;
+    bsgs_cubic_stride64_t  stride64;
+    bsgs_seg_filter_t      filter;
     uint64_t            n_giant;
     uint32_t            n_threads;
 
@@ -782,18 +1555,20 @@ typedef struct {
 #endif
 } bsgs_ctx_t;
 
-static inline void rescale_point_to_zw(
-    kng_affine_t *out,
+static inline aff64_t rescale_point_to_zw64(
     const kng_affine_t *in,
-    const bsgs_cubic_stride_t *st
+    fe64_t inv_gamma,
+    fe64_t inv_sigma3
 ) {
     if (in->inf) {
-        *out = *in;
-        return;
+        aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
+        return inf;
     }
-    kng_fe_mul(&out->x, &in->x, &st->inv_gamma);
-    kng_fe_mul(&out->y, &in->y, &st->inv_sigma3);
-    out->inf = 0u;
+    aff64_t out;
+    out.x   = fe64_mul(fe64_from_fe256(&in->x), inv_gamma);
+    out.y   = fe64_mul(fe64_from_fe256(&in->y), inv_sigma3);
+    out.inf = 0u;
+    return out;
 }
 
 static bool bsgs_verify_candidate(const bsgs_ctx_t *ctx, const kng_fe256_t *cand) {
@@ -833,60 +1608,54 @@ static void bsgs_center_scalar(kng_fe256_t *out, const bsgs_ctx_t *ctx, uint64_t
 }
 
 /* Batch-compute up to cnt consecutive block roots from cur_root using precomputed
- * block_mult_zw[0..cnt-2] in a single Montgomery batch inversion. */
+ * block_mult_zw64[0..cnt-1] in a single Montgomery batch inversion. */
 static void bsgs_build_chunk_roots(
-    bsgs_tree_node_t *out_roots,
-    kng_affine_t *io_cur_pt,
+    tree_node64_t *out_roots,
+    aff64_t *io_cur_pt,
     int64_t *io_cur_idx,
     size_t cnt,
     const bsgs_ctx_t *ctx,
-    kng_fe256_t *dx_buf,
-    kng_fe256_t *inv_buf,
-    kng_fe256_t *pref_buf
+    fe64_t *dx_buf,
+    fe64_t *inv_buf,
+    fe64_t *pref_buf
 ) {
     if (cnt == 0u) return;
-    const kng_affine_t base_pt = *io_cur_pt;
+    const aff64_t base_pt = *io_cur_pt;
     const int64_t base_idx = *io_cur_idx;
 
     out_roots[0].pt  = base_pt;
     out_roots[0].idx = base_idx;
 
     if (cnt == 1u) {
-        kng_affine_t nxt;
-        kng_affine_add(&nxt, &base_pt, &ctx->block_step_zw);
-        *io_cur_pt = nxt;
+        *io_cur_pt  = aff64_add(base_pt, ctx->block_step_zw64);
         *io_cur_idx = base_idx + ctx->W_block;
         return;
     }
 
-    /* Compute base_pt + block_mult_zw[k] for k = 0 .. cnt-1 (cnt points, last advances io_cur_pt) */
+    size_t nz_zeros = 0u;
     for (size_t k = 0u; k < cnt; ++k) {
-        const kng_affine_t *step = &ctx->block_mult_zw[k];
-        if (base_pt.inf || step->inf || kng_fe_eq(&base_pt.x, &step->x)) {
-            kng_fe_zero(&dx_buf[k]);
+        const aff64_t step = ctx->block_mult_zw64[k];
+        if (base_pt.inf || step.inf || fe64_eq(base_pt.x, step.x)) {
+            dx_buf[k] = fe64_zero();
+            nz_zeros++;
         } else {
-            kng_fe_sub(&dx_buf[k], &step->x, &base_pt.x);
+            dx_buf[k] = fe64_sub(step.x, base_pt.x);
         }
     }
-    bsgs_fe_batch_inv_scratch(inv_buf, dx_buf, pref_buf, cnt);
+    fe64_batch_inv_scratch(inv_buf, dx_buf, pref_buf, cnt, nz_zeros != 0u);
 
     for (size_t k = 0u; k < cnt; ++k) {
-        const kng_affine_t *step = &ctx->block_mult_zw[k];
-        kng_affine_t sum;
-        if (kng_fe_is_zero(&dx_buf[k])) {
-            kng_affine_add(&sum, &base_pt, step);
+        const aff64_t step = ctx->block_mult_zw64[k];
+        aff64_t sum;
+        if (nz_zeros != 0u && fe64_is_zero(dx_buf[k])) {
+            sum = aff64_add(base_pt, step);
         } else {
-            kng_fe256_t dy, lam, x3, t, y3;
-            kng_fe_sub(&dy, &step->y, &base_pt.y);
-            kng_fe_mul(&lam, &dy, &inv_buf[k]);
-            kng_fe_sqr(&x3, &lam);
-            kng_fe_sub(&x3, &x3, &base_pt.x);
-            kng_fe_sub(&x3, &x3, &step->x);
-            kng_fe_sub(&t, &base_pt.x, &x3);
-            kng_fe_mul(&y3, &lam, &t);
-            kng_fe_sub(&y3, &y3, &base_pt.y);
-            sum.x = x3;
-            sum.y = y3;
+            fe64_t dy  = fe64_sub(step.y, base_pt.y);
+            fe64_t lam = fe64_mul(dy, inv_buf[k]);
+            fe64_t x3  = fe64_sub(fe64_sub(fe64_sqr(lam), base_pt.x), step.x);
+            fe64_t y3  = fe64_sub(fe64_mul(lam, fe64_sub(base_pt.x, x3)), base_pt.y);
+            sum.x   = x3;
+            sum.y   = y3;
             sum.inf = 0u;
         }
         if (k + 1u < cnt) {
@@ -923,25 +1692,23 @@ static void flush_pending_inserts(baby_cb_state_t *st) {
     st->buf_count = 0u;
 }
 
-static bool on_baby_point(const kng_fe256_t *z, int64_t idx, void *user) {
-    (void)idx;
-    baby_cb_state_t *st = (baby_cb_state_t *)user;
+static inline void baby_emit_fe64(baby_cb_state_t *st, fe64_t z) {
     bsgs_ctx_t *ctx = st->ctx;
-    if (ctx->n_threads == 1u) {
-        bsgs_seg_filter_insert(&ctx->filter, z, st->seg_id);
-        return false;
-    }
     size_t slot = 0u;
     uint64_t fp = 0ULL;
-    filter_hash_z(&ctx->filter, z, &slot, &fp);
+    filter_hash_fe64(&ctx->filter, z, &slot, &fp);
+    uint64_t entry = (fp << ctx->filter.seg_bits)
+                   | ((uint64_t)st->seg_id & ctx->filter.seg_mask);
+    if (ctx->n_threads == 1u) {
+        filter_insert_prehashed(&ctx->filter, slot, entry);
+        return;
+    }
     st->buf[st->buf_count].slot  = slot;
-    st->buf[st->buf_count].entry = (fp << ctx->filter.seg_bits)
-                                 | ((uint64_t)st->seg_id & ctx->filter.seg_mask);
+    st->buf[st->buf_count].entry = entry;
     st->buf_count++;
     if (st->buf_count == BSGS_FLUSH_CAP) {
         flush_pending_inserts(st);
     }
-    return false;
 }
 
 typedef struct {
@@ -959,13 +1726,13 @@ static void *baby_worker_fn(void *arg_ptr) {
     if (seg_begin >= seg_end) return NULL;
 
     size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
-    bsgs_tree_node_t *cur_buf = (bsgs_tree_node_t *)malloc(max_nodes * sizeof(bsgs_tree_node_t));
-    bsgs_tree_node_t *nxt_buf = (bsgs_tree_node_t *)malloc(max_nodes * sizeof(bsgs_tree_node_t));
-    bsgs_tree_node_t *roots   = (bsgs_tree_node_t *)malloc(BSGS_BABY_CHUNK * sizeof(bsgs_tree_node_t));
-    kng_fe256_t *dx_buf       = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
-    kng_fe256_t *inv_buf      = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
-    kng_fe256_t *pref_buf     = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
-    bsgs_pending_ins_t *pbuf  = (bsgs_pending_ins_t *)malloc(BSGS_FLUSH_CAP * sizeof(bsgs_pending_ins_t));
+    tree_node64_t *cur_buf = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    tree_node64_t *nxt_buf = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    tree_node64_t *roots   = (tree_node64_t *)malloc(BSGS_BABY_CHUNK * sizeof(tree_node64_t));
+    fe64_t *dx_buf         = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *inv_buf        = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    fe64_t *pref_buf       = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    bsgs_pending_ins_t *pbuf = (bsgs_pending_ins_t *)malloc(BSGS_FLUSH_CAP * sizeof(bsgs_pending_ins_t));
 
     if (!cur_buf || !nxt_buf || !roots || !dx_buf || !inv_buf || !pref_buf || !pbuf) {
         free(cur_buf); free(nxt_buf); free(roots);
@@ -980,17 +1747,17 @@ static void *baby_worker_fn(void *arg_ptr) {
         cb_st.seg_id = s;
         uint64_t b_start = ctx->seg_blk_start[s];
         uint64_t b_end   = ctx->seg_blk_end[s];
-        kng_affine_t cur_pt = ctx->seg_roots_zw[s];
+        aff64_t cur_pt = ctx->seg_roots_zw64[s];
         int64_t cur_idx = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
 
         uint64_t rem = b_end - b_start;
         while (rem > 0ULL) {
             size_t cnt = (rem > (uint64_t)BSGS_BABY_CHUNK) ? (size_t)BSGS_BABY_CHUNK : (size_t)rem;
             bsgs_build_chunk_roots(roots, &cur_pt, &cur_idx, cnt, ctx, dx_buf, inv_buf, pref_buf);
-            bsgs_ternary_expand_batch(
-                roots, cnt, ctx->d_tree, ctx->steps_zw, ctx->pow3,
+            bsgs_ternary_expand_core(
+                roots, cnt, ctx->d_tree, ctx->steps_zw64, ctx->pow3,
                 cur_buf, nxt_buf, dx_buf, inv_buf, pref_buf,
-                on_baby_point, &cb_st, &local_pts
+                BSGS_EMIT_BABY, NULL, &cb_st, &local_pts
             );
             rem -= (uint64_t)cnt;
         }
@@ -1008,15 +1775,14 @@ static void *baby_worker_fn(void *arg_ptr) {
 
 typedef struct {
     const bsgs_ctx_t *ctx;
-    kng_fe256_t       target_z;
+    fe64_t            target_z;
     uint64_t          giant_j;
     bool              matched;
     kng_fe256_t       recovered_k;
 } rescan_cb_state_t;
 
-static bool on_rescan_point(const kng_fe256_t *z, int64_t idx, void *user) {
-    rescan_cb_state_t *st = (rescan_cb_state_t *)user;
-    if (!kng_fe_eq(z, &st->target_z)) return false;
+static inline bool rescan_check_fe64(rescan_cb_state_t *st, fe64_t z, int64_t idx) {
+    if (!fe64_eq(z, st->target_z)) return false;
 
     /* Exact z match: P_j = (c_j - k)*G has x(P_j) == x(idx * G) => k = c_j +- idx */
     kng_fe256_t c_j, cand1, cand2;
@@ -1041,19 +1807,39 @@ static bool on_rescan_point(const kng_fe256_t *z, int64_t idx, void *user) {
     return false;
 }
 
+static inline bool bsgs_emit_point(
+    int mode,
+    fe64_t x,
+    int64_t idx,
+    bsgs_point_cb_t cb,
+    void *user
+) {
+    if (mode == BSGS_EMIT_BABY) {
+        baby_emit_fe64((baby_cb_state_t *)user, x);
+        return false;
+    }
+    if (mode == BSGS_EMIT_RESCAN) {
+        return rescan_check_fe64((rescan_cb_state_t *)user, x, idx);
+    }
+    if (!cb) return false;
+    kng_fe256_t fx;
+    fe64_to_fe256(&fx, x);
+    return cb(&fx, idx, user);
+}
+
 typedef struct {
-    bsgs_tree_node_t *cur_buf;
-    bsgs_tree_node_t *nxt_buf;
-    bsgs_tree_node_t *roots;
-    kng_fe256_t      *dx_buf;
-    kng_fe256_t      *inv_buf;
-    kng_fe256_t      *pref_buf;
+    tree_node64_t *cur_buf;
+    tree_node64_t *nxt_buf;
+    tree_node64_t *roots;
+    fe64_t        *dx_buf;
+    fe64_t        *inv_buf;
+    fe64_t        *pref_buf;
 } rescan_scratch_t;
 
 static bool rescan_segment_for_hit(
     bsgs_ctx_t *ctx,
     uint32_t seg_id,
-    const kng_fe256_t *target_z,
+    fe64_t target_z,
     uint64_t giant_j,
     rescan_scratch_t *sc,
     uint64_t *io_rescan_pts
@@ -1061,25 +1847,25 @@ static bool rescan_segment_for_hit(
     if (seg_id >= ctx->n_segments) return false;
     rescan_cb_state_t cb_st;
     cb_st.ctx      = ctx;
-    cb_st.target_z = *target_z;
+    cb_st.target_z = target_z;
     cb_st.giant_j  = giant_j;
     cb_st.matched  = false;
     kng_fe_zero(&cb_st.recovered_k);
 
     uint64_t b_start = ctx->seg_blk_start[seg_id];
     uint64_t b_end   = ctx->seg_blk_end[seg_id];
-    kng_affine_t cur_pt = ctx->seg_roots_zw[seg_id];
-    int64_t cur_idx = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
+    aff64_t cur_pt   = ctx->seg_roots_zw64[seg_id];
+    int64_t cur_idx  = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
 
     uint64_t rem = b_end - b_start;
     while (rem > 0ULL) {
         if (BSGS_ATOMIC_LOAD(&ctx->found)) return false;
         size_t cnt = (rem > (uint64_t)BSGS_BABY_CHUNK) ? (size_t)BSGS_BABY_CHUNK : (size_t)rem;
         bsgs_build_chunk_roots(sc->roots, &cur_pt, &cur_idx, cnt, ctx, sc->dx_buf, sc->inv_buf, sc->pref_buf);
-        if (bsgs_ternary_expand_batch(
-                sc->roots, cnt, ctx->d_tree, ctx->steps_zw, ctx->pow3,
+        if (bsgs_ternary_expand_core(
+                sc->roots, cnt, ctx->d_tree, ctx->steps_zw64, ctx->pow3,
                 sc->cur_buf, sc->nxt_buf, sc->dx_buf, sc->inv_buf, sc->pref_buf,
-                on_rescan_point, &cb_st, io_rescan_pts)) {
+                BSGS_EMIT_RESCAN, NULL, &cb_st, io_rescan_pts)) {
             if (cb_st.matched) {
                 bsgs_record_solution(ctx, &cb_st.recovered_k);
                 return true;
@@ -1092,14 +1878,14 @@ static bool rescan_segment_for_hit(
 
 static bool probe_giant_z(
     bsgs_ctx_t *ctx,
-    const kng_fe256_t *z,
+    fe64_t z,
     uint64_t giant_j,
     rescan_scratch_t *sc,
     uint64_t *io_hits,
     uint64_t *io_rescan_pts
 ) {
     uint32_t seg_ids[64];
-    size_t n_hits = bsgs_seg_filter_query(&ctx->filter, z, seg_ids, 64u);
+    size_t n_hits = filter_query_fe64(&ctx->filter, z, seg_ids, 64u);
     if (n_hits == 0u) return false;
     *io_hits += (uint64_t)n_hits;
     for (size_t h = 0u; h < n_hits; ++h) {
@@ -1140,24 +1926,24 @@ static void *giant_worker_fn(void *arg_ptr) {
 
     size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
     rescan_scratch_t sc;
-    sc.cur_buf  = (bsgs_tree_node_t *)malloc(max_nodes * sizeof(bsgs_tree_node_t));
-    sc.nxt_buf  = (bsgs_tree_node_t *)malloc(max_nodes * sizeof(bsgs_tree_node_t));
-    sc.roots    = (bsgs_tree_node_t *)malloc(BSGS_BABY_CHUNK * sizeof(bsgs_tree_node_t));
-    sc.dx_buf   = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
-    sc.inv_buf  = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
-    sc.pref_buf = (kng_fe256_t *)malloc(max_nodes * sizeof(kng_fe256_t));
+    sc.cur_buf  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    sc.nxt_buf  = (tree_node64_t *)malloc(max_nodes * sizeof(tree_node64_t));
+    sc.roots    = (tree_node64_t *)malloc(BSGS_BABY_CHUNK * sizeof(tree_node64_t));
+    sc.dx_buf   = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    sc.inv_buf  = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
+    sc.pref_buf = (fe64_t *)malloc(max_nodes * sizeof(fe64_t));
 
-    uint64_t    *lane_j0     = (uint64_t *)malloc(B * sizeof(uint64_t));
-    uint64_t    *lane_len    = (uint64_t *)malloc(B * sizeof(uint64_t));
-    uint8_t     *lane_active = (uint8_t *)calloc(B, sizeof(uint8_t));
-    kng_fe256_t *z_prev      = (kng_fe256_t *)malloc(B * sizeof(kng_fe256_t));
-    kng_fe256_t *z_cur       = (kng_fe256_t *)malloc(B * sizeof(kng_fe256_t));
-    kng_fe256_t *g_dx        = (kng_fe256_t *)malloc(B * sizeof(kng_fe256_t));
-    kng_fe256_t *g_inv       = (kng_fe256_t *)malloc(B * sizeof(kng_fe256_t));
-    kng_fe256_t *g_pref      = (kng_fe256_t *)malloc(B * sizeof(kng_fe256_t));
-    size_t      *zero_idx    = (size_t *)malloc(B * sizeof(size_t));
-    kng_jac_t   *init_jacs   = (kng_jac_t *)malloc(2u * B * sizeof(kng_jac_t));
-    kng_affine_t *init_affs  = (kng_affine_t *)malloc(2u * B * sizeof(kng_affine_t));
+    uint64_t *lane_j0     = (uint64_t *)malloc(B * sizeof(uint64_t));
+    uint64_t *lane_len    = (uint64_t *)malloc(B * sizeof(uint64_t));
+    uint8_t  *lane_active = (uint8_t *)calloc(B, sizeof(uint8_t));
+    fe64_t   *z_prev      = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *z_cur       = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_dx        = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_inv       = (fe64_t *)malloc(B * sizeof(fe64_t));
+    fe64_t   *g_pref      = (fe64_t *)malloc(B * sizeof(fe64_t));
+    size_t   *zero_idx    = (size_t *)malloc(B * sizeof(size_t));
+    jac64_t  *init_jacs   = (jac64_t *)malloc(2u * B * sizeof(jac64_t));
+    aff64_t  *init_affs   = (aff64_t *)malloc(2u * B * sizeof(aff64_t));
 
     if (!sc.cur_buf || !sc.nxt_buf || !sc.roots || !sc.dx_buf || !sc.inv_buf || !sc.pref_buf ||
         !lane_j0 || !lane_len || !lane_active || !z_prev || !z_cur ||
@@ -1180,39 +1966,42 @@ static void *giant_worker_fn(void *arg_ptr) {
         if (lane_len[i] > max_steps) max_steps = lane_len[i];
     }
 
+    const bsgs_cubic_stride64_t st64 = ctx->stride64;
+    const aff64_t p_base64 = aff64_from_kng(&ctx->P_base);
+
     /* Precompute 64 powers of J = S * G for O(log j) lane initialization */
-    kng_affine_t j_pow[64];
+    aff64_t j_pow[64];
     {
-        kng_jac_t jp[64];
-        jp[0].x = ctx->stride.J.x;
-        jp[0].y = ctx->stride.J.y;
-        kng_fe_one(&jp[0].z);
-        jp[0].inf = ctx->stride.J.inf;
+        jac64_t jp[64];
+        jp[0].x   = st64.J.x;
+        jp[0].y   = st64.J.y;
+        jp[0].z   = fe64_one();
+        jp[0].inf = st64.J.inf;
         for (uint32_t bit = 1u; bit < 64u; ++bit) {
-            kng_jac_double(&jp[bit], &jp[bit - 1u]);
+            jp[bit] = jac64_double(jp[bit - 1u]);
         }
-        kng_batch_jac_to_affine(j_pow, jp, 64u);
+        batch_jac64_to_aff64(j_pow, jp, 64u);
     }
 
     /* Compute initial P_{i, 0} = P_base + j0[i]*J and P_{i, 1} = P_{i, 0} + J in 1 batch inv */
     for (size_t i = 0u; i < B; ++i) {
-        kng_jac_t acc;
-        if (ctx->P_base.inf) {
-            kng_fe_zero(&acc.x); kng_fe_zero(&acc.y); kng_fe_one(&acc.z); acc.inf = 1u;
+        jac64_t acc;
+        if (p_base64.inf) {
+            acc.x = fe64_zero(); acc.y = fe64_zero(); acc.z = fe64_one(); acc.inf = 1u;
         } else {
-            acc.x = ctx->P_base.x; acc.y = ctx->P_base.y; kng_fe_one(&acc.z); acc.inf = 0u;
+            acc.x = p_base64.x; acc.y = p_base64.y; acc.z = fe64_one(); acc.inf = 0u;
         }
         uint64_t mult = lane_j0[i];
         for (uint32_t bit = 0u; bit < 64u && mult != 0ULL; ++bit) {
             if (mult & 1ULL) {
-                kng_jac_madd(&acc, &acc, &j_pow[bit]);
+                acc = jac64_madd(acc, j_pow[bit]);
             }
             mult >>= 1;
         }
         init_jacs[2u * i] = acc;
-        kng_jac_madd(&init_jacs[2u * i + 1u], &acc, &ctx->stride.J);
+        init_jacs[2u * i + 1u] = jac64_madd(acc, st64.J);
     }
-    kng_batch_jac_to_affine(init_affs, init_jacs, 2u * B);
+    batch_jac64_to_aff64(init_affs, init_jacs, 2u * B);
 
     uint64_t local_steps = 0ULL;
     uint64_t local_hits  = 0ULL;
@@ -1228,8 +2017,8 @@ static void *giant_worker_fn(void *arg_ptr) {
         if (init_affs[2u * i].inf) {
             if (check_exact_center_j(ctx, lane_j0[i])) break;
         } else {
-            kng_fe_mul(&z_prev[i], &init_affs[2u * i].x, &ctx->stride.inv_gamma);
-            if (probe_giant_z(ctx, &z_prev[i], lane_j0[i], &sc, &local_hits, &local_resc)) break;
+            z_prev[i] = fe64_mul(init_affs[2u * i].x, st64.inv_gamma);
+            if (probe_giant_z(ctx, z_prev[i], lane_j0[i], &sc, &local_hits, &local_resc)) break;
         }
 
         if (lane_len[i] == 1ULL) continue;
@@ -1239,27 +2028,24 @@ static void *giant_worker_fn(void *arg_ptr) {
         if (init_affs[2u * i + 1u].inf) {
             if (check_exact_center_j(ctx, lane_j0[i] + 1ULL)) break;
         } else {
-            kng_fe_mul(&z_cur[i], &init_affs[2u * i + 1u].x, &ctx->stride.inv_gamma);
-            if (probe_giant_z(ctx, &z_cur[i], lane_j0[i] + 1ULL, &sc, &local_hits, &local_resc)) break;
+            z_cur[i] = fe64_mul(init_affs[2u * i + 1u].x, st64.inv_gamma);
+            if (probe_giant_z(ctx, z_cur[i], lane_j0[i] + 1ULL, &sc, &local_hits, &local_resc)) break;
         }
 
         if (lane_len[i] > 2ULL && !init_affs[2u * i].inf && !init_affs[2u * i + 1u].inf) {
             lane_active[i] = 1u;
         } else if (lane_len[i] > 2ULL) {
             /* Rare case where P_{i,0} or P_{i,1} was infinity (key outside range): fallback affine */
-            kng_affine_t cur_pt = init_affs[2u * i + 1u];
+            aff64_t cur_pt = init_affs[2u * i + 1u];
             for (uint64_t st = 2ULL; st < lane_len[i]; ++st) {
                 if (BSGS_ATOMIC_LOAD(&ctx->found)) break;
-                kng_affine_t nxt;
-                kng_affine_add(&nxt, &cur_pt, &ctx->stride.J);
-                cur_pt = nxt;
+                cur_pt = aff64_add(cur_pt, st64.J);
                 local_steps++;
                 if (cur_pt.inf) {
                     if (check_exact_center_j(ctx, lane_j0[i] + st)) break;
                 } else {
-                    kng_fe256_t z;
-                    kng_fe_mul(&z, &cur_pt.x, &ctx->stride.inv_gamma);
-                    if (probe_giant_z(ctx, &z, lane_j0[i] + st, &sc, &local_hits, &local_resc)) break;
+                    fe64_t z = fe64_mul(cur_pt.x, st64.inv_gamma);
+                    if (probe_giant_z(ctx, z, lane_j0[i] + st, &sc, &local_hits, &local_resc)) break;
                 }
             }
         }
@@ -1280,8 +2066,8 @@ static void *giant_worker_fn(void *arg_ptr) {
 
         if (all_active) {
             size_t n_zeros = 0u;
-            bsgs_cubic_xonly_batch_step(
-                z_prev, z_cur, B, &ctx->stride,
+            bsgs_cubic_xonly_batch_step_fe64(
+                z_prev, z_cur, B, st64.a_tilde, st64.C_tilde, st64.D_tilde,
                 g_dx, g_inv, g_pref, zero_idx, &n_zeros
             );
 
@@ -1299,42 +2085,43 @@ static void *giant_worker_fn(void *arg_ptr) {
             for (size_t i = 0u; i < B; ++i) {
                 if (!lane_active[i]) continue;
                 local_steps++;
-                if (probe_giant_z(ctx, &z_cur[i], lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
+                if (probe_giant_z(ctx, z_cur[i], lane_j0[i] + step, &sc, &local_hits, &local_resc)) {
                     break;
                 }
             }
         } else {
             /* Tail iteration when a subset of lanes remains active */
             size_t act_cnt = 0u;
+            size_t nz_zeros = 0u;
             for (size_t i = 0u; i < B; ++i) {
                 if (lane_active[i] && step < lane_len[i]) {
-                    kng_fe_sub(&g_dx[act_cnt], &z_cur[i], &ctx->stride.a_tilde);
+                    fe64_t dx = fe64_sub(z_cur[i], st64.a_tilde);
+                    g_dx[act_cnt] = dx;
+                    if (fe64_is_zero(dx)) nz_zeros++;
                     zero_idx[act_cnt] = i;
                     act_cnt++;
                 }
             }
             if (act_cnt == 0u) break;
 
-            bsgs_fe_batch_inv_scratch(g_inv, g_dx, g_pref, act_cnt);
+            fe64_batch_inv_scratch(g_inv, g_dx, g_pref, act_cnt, nz_zeros != 0u);
             for (size_t k = 0u; k < act_cnt; ++k) {
                 size_t i = zero_idx[k];
                 uint64_t j_cur = lane_j0[i] + step;
-                if (kng_fe_is_zero(&g_dx[k])) {
+                if (nz_zeros != 0u && fe64_is_zero(g_dx[k])) {
                     if (check_exact_center_j(ctx, j_cur) || check_exact_center_j(ctx, j_cur - 2ULL)) {
                         break;
                     }
                     lane_active[i] = 0u;
                     continue;
                 }
-                kng_fe256_t v, s, tmp, z_nxt;
-                kng_fe_add(&v, &g_inv[k], &ctx->stride.D_tilde);
-                kng_fe_sqr(&s, &v);
-                kng_fe_sub(&tmp, &ctx->stride.C_tilde, &z_prev[i]);
-                kng_fe_add(&z_nxt, &tmp, &s);
+                fe64_t v = fe64_add(g_inv[k], st64.D_tilde);
+                fe64_t s = fe64_sqr(v);
+                fe64_t z_nxt = fe64_add(fe64_sub(st64.C_tilde, z_prev[i]), s);
                 z_prev[i] = z_cur[i];
                 z_cur[i]  = z_nxt;
                 local_steps++;
-                if (probe_giant_z(ctx, &z_cur[i], j_cur, &sc, &local_hits, &local_resc)) {
+                if (probe_giant_z(ctx, z_cur[i], j_cur, &sc, &local_hits, &local_resc)) {
                     break;
                 }
             }
@@ -1547,61 +2334,72 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
         return false;
     }
 
-    /* Precompute rescaled ternary steps phi(3^r * G) and block multiples phi(k * W * G) */
+    /* Precompute native 64-bit stride constants & rescaled ternary steps phi(3^r * G) */
+    ctx.stride64.J         = aff64_from_kng(&ctx.stride.J);
+    ctx.stride64.inv_gamma = fe64_from_fe256(&ctx.stride.inv_gamma);
+    ctx.stride64.a_tilde   = fe64_from_fe256(&ctx.stride.a_tilde);
+    ctx.stride64.C_tilde   = fe64_from_fe256(&ctx.stride.C_tilde);
+    ctx.stride64.D_tilde   = fe64_from_fe256(&ctx.stride.D_tilde);
+    const fe64_t inv_gamma64  = ctx.stride64.inv_gamma;
+    const fe64_t inv_sigma364 = fe64_from_fe256(&ctx.stride.inv_sigma3);
+
     {
         kng_affine_t step_aff;
         kng_fe256_t sc;
         for (uint32_t r = 0u; r < ctx.d_tree; ++r) {
             u256_set_u64(&sc, (uint64_t)ctx.pow3[r]);
             kng_scalar_mul_u256(&step_aff, &sc, &ctx.G);
-            rescale_point_to_zw(&ctx.steps_zw[r], &step_aff, &ctx.stride);
+            ctx.steps_zw64[r] = rescale_point_to_zw64(&step_aff, inv_gamma64, inv_sigma364);
         }
         u256_set_u64(&sc, (uint64_t)ctx.W_block);
         kng_scalar_mul_u256(&step_aff, &sc, &ctx.G);
-        rescale_point_to_zw(&ctx.block_step_zw, &step_aff, &ctx.stride);
+        ctx.block_step_zw64 = rescale_point_to_zw64(&step_aff, inv_gamma64, inv_sigma364);
 
-        kng_jac_t bjac[BSGS_BABY_CHUNK];
-        kng_affine_t baff[BSGS_BABY_CHUNK];
-        bjac[0].x = ctx.block_step_zw.x;
-        bjac[0].y = ctx.block_step_zw.y;
-        kng_fe_one(&bjac[0].z);
-        bjac[0].inf = ctx.block_step_zw.inf;
+        jac64_t bjac[BSGS_BABY_CHUNK];
+        aff64_t baff[BSGS_BABY_CHUNK];
+        bjac[0].x   = ctx.block_step_zw64.x;
+        bjac[0].y   = ctx.block_step_zw64.y;
+        bjac[0].z   = fe64_one();
+        bjac[0].inf = ctx.block_step_zw64.inf;
         for (uint32_t k = 1u; k < BSGS_BABY_CHUNK; ++k) {
-            kng_jac_madd(&bjac[k], &bjac[k - 1u], &ctx.block_step_zw);
+            bjac[k] = jac64_madd(bjac[k - 1u], ctx.block_step_zw64);
         }
-        kng_batch_jac_to_affine(baff, bjac, BSGS_BABY_CHUNK);
+        batch_jac64_to_aff64(baff, bjac, BSGS_BABY_CHUNK);
         for (uint32_t k = 0u; k < BSGS_BABY_CHUNK; ++k) {
-            ctx.block_mult_zw[k] = baff[k];
+            ctx.block_mult_zw64[k] = baff[k];
         }
     }
 
     /* Precompute segment boundaries & starting rescaled root checkpoints */
-    ctx.seg_blk_start = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
-    ctx.seg_blk_end   = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
-    ctx.seg_roots_zw  = (kng_affine_t *)malloc((size_t)ctx.n_segments * sizeof(kng_affine_t));
-    if (!ctx.seg_blk_start || !ctx.seg_blk_end || !ctx.seg_roots_zw) {
+    ctx.seg_blk_start  = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
+    ctx.seg_blk_end    = (uint64_t *)malloc((size_t)ctx.n_segments * sizeof(uint64_t));
+    ctx.seg_roots_zw64 = (aff64_t *)malloc((size_t)ctx.n_segments * sizeof(aff64_t));
+    if (!ctx.seg_blk_start || !ctx.seg_blk_end || !ctx.seg_roots_zw64) {
         free(ctx.seg_blk_start);
         free(ctx.seg_blk_end);
-        free(ctx.seg_roots_zw);
+        free(ctx.seg_roots_zw64);
         bsgs_seg_filter_free(&ctx.filter);
         snprintf(out->error_msg, sizeof(out->error_msg), "out of memory allocating segment table");
         return false;
     }
 
     {
-        kng_affine_t g_pow[64];
-        kng_jac_t gp[64];
-        gp[0].x = ctx.G.x; gp[0].y = ctx.G.y; kng_fe_one(&gp[0].z); gp[0].inf = 0u;
+        aff64_t g_pow[64];
+        jac64_t gp[64];
+        gp[0].x = fe64_from_fe256(&ctx.G.x);
+        gp[0].y = fe64_from_fe256(&ctx.G.y);
+        gp[0].z = fe64_one();
+        gp[0].inf = 0u;
         for (uint32_t bit = 1u; bit < 64u; ++bit) {
-            kng_jac_double(&gp[bit], &gp[bit - 1u]);
+            gp[bit] = jac64_double(gp[bit - 1u]);
         }
-        kng_batch_jac_to_affine(g_pow, gp, 64u);
+        batch_jac64_to_aff64(g_pow, gp, 64u);
 
-        kng_jac_t *sjac = (kng_jac_t *)malloc((size_t)ctx.n_segments * sizeof(kng_jac_t));
-        kng_affine_t *saff = (kng_affine_t *)malloc((size_t)ctx.n_segments * sizeof(kng_affine_t));
+        jac64_t *sjac = (jac64_t *)malloc((size_t)ctx.n_segments * sizeof(jac64_t));
+        aff64_t *saff = (aff64_t *)malloc((size_t)ctx.n_segments * sizeof(aff64_t));
         if (!sjac || !saff) {
             free(sjac); free(saff);
-            free(ctx.seg_blk_start); free(ctx.seg_blk_end); free(ctx.seg_roots_zw);
+            free(ctx.seg_blk_start); free(ctx.seg_blk_end); free(ctx.seg_roots_zw64);
             bsgs_seg_filter_free(&ctx.filter);
             snprintf(out->error_msg, sizeof(out->error_msg), "out of memory computing segment roots");
             return false;
@@ -1610,17 +2408,22 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
             ctx.seg_blk_start[s] = ((uint64_t)s * ctx.n_blocks) / (uint64_t)ctx.n_segments;
             ctx.seg_blk_end[s]   = ((uint64_t)(s + 1u) * ctx.n_blocks) / (uint64_t)ctx.n_segments;
             uint64_t scalar = 1ULL + (uint64_t)ctx.half_blk + ctx.seg_blk_start[s] * (uint64_t)ctx.W_block;
-            kng_jac_t acc;
-            kng_fe_zero(&acc.x); kng_fe_zero(&acc.y); kng_fe_one(&acc.z); acc.inf = 1u;
+            jac64_t acc = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
             for (uint32_t bit = 0u; bit < 64u && scalar != 0ULL; ++bit) {
-                if (scalar & 1ULL) kng_jac_madd(&acc, &acc, &g_pow[bit]);
+                if (scalar & 1ULL) acc = jac64_madd(acc, g_pow[bit]);
                 scalar >>= 1;
             }
             sjac[s] = acc;
         }
-        kng_batch_jac_to_affine(saff, sjac, (size_t)ctx.n_segments);
+        batch_jac64_to_aff64(saff, sjac, (size_t)ctx.n_segments);
         for (uint32_t s = 0u; s < ctx.n_segments; ++s) {
-            rescale_point_to_zw(&ctx.seg_roots_zw[s], &saff[s], &ctx.stride);
+            if (saff[s].inf) {
+                ctx.seg_roots_zw64[s] = saff[s];
+            } else {
+                ctx.seg_roots_zw64[s].x   = fe64_mul(saff[s].x, inv_gamma64);
+                ctx.seg_roots_zw64[s].y   = fe64_mul(saff[s].y, inv_sigma364);
+                ctx.seg_roots_zw64[s].inf = 0u;
+            }
         }
         free(sjac);
         free(saff);
@@ -1755,7 +2558,7 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
 
     free(ctx.seg_blk_start);
     free(ctx.seg_blk_end);
-    free(ctx.seg_roots_zw);
+    free(ctx.seg_roots_zw64);
     bsgs_seg_filter_free(&ctx.filter);
 
     if (!out->solved) {
