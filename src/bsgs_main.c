@@ -46,7 +46,8 @@ static void print_usage(const char *prog) {
         "  Ternary Twin-Leaf Baby Tree (3.6333 M-eq/pt) + Round 5 Cubic-Rescaled 3M+1S\n"
         "  Weierstrass x-Only Giant Scanner (3.8000 M-eq/step) + Segmented Fingerprint Filter\n\n"
         "Usage:\n"
-        "  %s --pubkey <66-hex> --bits <B> [--start-hex <H>] [--threads <T>]\n"
+        "  %s --pubkey <66-hex> --bits <B> [--start-hex <H>] [--max-ram-mb <M>] [--threads <T>]\n"
+        "  %s --plan --bits <B> [--max-ram-mb <M>]\n"
         "  %s --self-test [--threads <T>]\n"
         "  %s --bench [--threads <T>]\n\n"
         "Options:\n"
@@ -54,11 +55,13 @@ static void print_usage(const char *prog) {
         "  --bits <B>          Interval bit-width B in [%u, %u] (search width N = 2^(B-1))\n"
         "                      For B > %u, use btcroo-native (Design XIII Kangaroo)\n"
         "  --start-hex <H>     Optional 256-bit hex interval start (default: 2^(B-1))\n"
+        "  --max-ram-mb <M>    Optional filter RAM budget in MiB (enables unbalanced BSGS)\n"
+        "  --plan              Print exact sizing, RAM, and expected M-equiv plan (no solve)\n"
         "  --threads <T>       Worker thread count (default: auto-detect CPU cores)\n"
         "  --self-test         Run built-in algebraic, filter, boundary & puzzle self-tests\n"
         "  --bench             Benchmark real Bitcoin Puzzle vectors #28, #32, #36, #40\n"
         "  --help, -h          Show this help message\n",
-        KNG_NATIVE_CLIENT_VERSION, prog, prog, prog,
+        KNG_NATIVE_CLIENT_VERSION, prog, prog, prog, prog,
         BSGS_MIN_BITS, BSGS_MAX_BITS, BSGS_MAX_BITS
     );
 }
@@ -166,15 +169,15 @@ static int run_self_test(uint32_t threads) {
         printf("[PASS] 2. Boundary & 140-bit shifted --start-hex subrange tests (5/5 exact)\n");
     }
 
-    /* 3. Verify clean rejection of b > 68 recommending Design XIII Kangaroo */
+    /* 3. Verify clean rejection of b > BSGS_MAX_BITS recommending Design XIII Kangaroo */
     {
         bsgs_config_t cfg;
         bsgs_result_t res;
         memset(&cfg, 0, sizeof(cfg));
         snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", KNG_PUBKEY_COMPRESSED_HEX);
-        cfg.bits = 69u;
+        cfg.bits = BSGS_MAX_BITS + 1u;
         if (bsgs_solve(&cfg, &res) || strstr(res.error_msg, "Design XIII") == NULL) {
-            fprintf(stderr, "[FAIL] expected b=69 rejection recommending Design XIII\n");
+            fprintf(stderr, "[FAIL] expected b=%u rejection recommending Design XIII\n", BSGS_MAX_BITS + 1u);
             return 1;
         }
         cfg.bits = 140u;
@@ -182,7 +185,21 @@ static int run_self_test(uint32_t threads) {
             fprintf(stderr, "[FAIL] expected b=140 rejection recommending btcroo-native\n");
             return 1;
         }
-        printf("[PASS] 3. Clean b > 68 guard (rejects b=69, b=140 -> recommends btcroo-native Design XIII)\n");
+        /* Verify b=71 dry-run plan succeeds (both optimal & 22 GiB VRAM-capped) */
+        bsgs_plan_t pl;
+        cfg.bits = 71u;
+        cfg.max_ram_mb = 0ULL;
+        if (!bsgs_plan(&cfg, &pl) || pl.baby_L == 0ULL || pl.max_giants == 0ULL) {
+            fprintf(stderr, "[FAIL] b=71 optimal plan failed: %s\n", pl.error_msg);
+            return 1;
+        }
+        cfg.max_ram_mb = 22528ULL;
+        if (!bsgs_plan(&cfg, &pl) || pl.filter_bytes > 22528ULL * 1024ULL * 1024ULL) {
+            fprintf(stderr, "[FAIL] b=71 22 GiB capped plan failed\n");
+            return 1;
+        }
+        printf("[PASS] 3. Clean b > %u guard + b=71 planner (22 GiB cap: L=%" PRIu64 ", %.2f GiB, %.2f B/baby)\n",
+               BSGS_MAX_BITS, pl.baby_L, (double)pl.filter_bytes / (1024.0 * 1024.0 * 1024.0), pl.bytes_per_baby);
     }
 
     /* 4. Verify real Bitcoin Puzzles #28 and #32 */
@@ -254,6 +271,7 @@ int main(int argc, char **argv) {
     memset(&cfg, 0, sizeof(cfg));
     bool do_self_test = false;
     bool do_bench     = false;
+    bool do_plan      = false;
     bool has_pubkey   = false;
     bool has_bits     = false;
 
@@ -265,6 +283,16 @@ int main(int argc, char **argv) {
             do_self_test = true;
         } else if (strcmp(argv[i], "--bench") == 0) {
             do_bench = true;
+        } else if (strcmp(argv[i], "--plan") == 0) {
+            do_plan = true;
+        } else if (strcmp(argv[i], "--max-ram-mb") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            unsigned long long v = strtoull(argv[++i], &end, 10);
+            if (!end || *end != '\0') {
+                fprintf(stderr, "Error: invalid --max-ram-mb value\n");
+                return 2;
+            }
+            cfg.max_ram_mb = (uint64_t)v;
         } else if (strcmp(argv[i], "--pubkey") == 0 && i + 1 < argc) {
             snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", argv[++i]);
             has_pubkey = true;
@@ -304,6 +332,27 @@ int main(int argc, char **argv) {
     }
     if (do_bench) {
         return run_bench(cfg.threads);
+    }
+    if (do_plan) {
+        if (!has_bits) {
+            fprintf(stderr, "Error: --plan requires --bits <B>\n");
+            return 2;
+        }
+        bsgs_plan_t pl;
+        if (!bsgs_plan(&cfg, &pl)) {
+            fprintf(stderr, "[btcroo-bsgs] PLAN FAILED: %s\n", pl.error_msg);
+            return 2;
+        }
+        printf("[btcroo-bsgs] PLAN (b=%u, max_ram_mb=%" PRIu64 ")\n", pl.bits, cfg.max_ram_mb);
+        printf("  Baby table   : L=%" PRIu64 " (d=%u ternary twin-leaf, %.4f M-eq/pt)\n",
+               pl.baby_L, pl.d_tree, pl.baby_m_equiv_per_pt);
+        printf("  Giant scan   : max %" PRIu64 " steps (S=%" PRIu64 ", %.4f M-eq/step)\n",
+               pl.max_giants, pl.giant_stride_S, pl.giant_m_equiv_per_step);
+        printf("  Filter RAM   : %.2f GiB (%.2f B/baby, %u-bit slots, %u segments)\n",
+               (double)pl.filter_bytes / (1024.0 * 1024.0 * 1024.0),
+               pl.bytes_per_baby, pl.slot_bits, pl.n_segments);
+        printf("  Expected work: %.4e ops (%.4e M-equiv)\n", pl.expected_ops, pl.expected_m_equiv);
+        return 0;
     }
 
     if (!has_pubkey || !has_bits) {

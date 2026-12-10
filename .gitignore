@@ -2,6 +2,8 @@ verify_parity
 btcroo-native-host
 btcroo-native
 btcroo-bsgs
+bsgs_p71_bench
+.auto/
 kangaroo-native-host
 kangaroo-native
 build_*.o

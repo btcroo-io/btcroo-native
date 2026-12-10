@@ -32,7 +32,7 @@ extern "C" {
  * ============================================================================ */
 
 #define BSGS_MIN_BITS 16u
-#define BSGS_MAX_BITS 68u
+#define BSGS_MAX_BITS 74u
 
 /* Precomputed Cubic-Rescaled Weierstrass x-Only Giant Stride Constants */
 typedef struct {
@@ -77,8 +77,26 @@ typedef struct {
     bool        has_start;    /* If false, default start = 2^(B-1) */
     kng_fe256_t start_key;    /* 256-bit unsigned interval start */
     uint32_t    threads;      /* 0 = auto-detect CPU cores */
+    uint64_t    max_ram_mb;   /* 0 = unconstrained optimal L*; >0 = cap filter RAM to MiB */
     bool        verbose;
 } bsgs_config_t;
+
+typedef struct {
+    uint32_t    bits;
+    uint32_t    d_tree;
+    uint32_t    slot_bits;
+    uint32_t    n_segments;
+    uint64_t    baby_L;
+    uint64_t    giant_stride_S;
+    uint64_t    max_giants;
+    uint64_t    filter_bytes;
+    double      bytes_per_baby;
+    double      baby_m_equiv_per_pt;
+    double      giant_m_equiv_per_step;
+    double      expected_ops;
+    double      expected_m_equiv;
+    char        error_msg[256];
+} bsgs_plan_t;
 
 typedef struct {
     bool        solved;
@@ -149,7 +167,10 @@ size_t bsgs_seg_filter_query(
     size_t max_out
 );
 
-/* Top-level interval-ECDLP BSGS solver (b in [16, 68]) */
+/* Dry-run sizing & cost planner (zero filter allocation, supports up to BSGS_MAX_BITS) */
+bool bsgs_plan(const bsgs_config_t *cfg, bsgs_plan_t *out);
+
+/* Top-level interval-ECDLP BSGS solver (b in [16, 74]) */
 bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out);
 
 /* Utility: format 256-bit key without leading zeros ("0" if zero) */

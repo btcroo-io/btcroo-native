@@ -1354,8 +1354,97 @@ static void *giant_worker_fn(void *arg_ptr) {
 }
 
 /* ============================================================================
- * Public Entrypoint: bsgs_solve
+ * Public Entrypoint: bsgs_plan & bsgs_solve
  * ============================================================================ */
+
+bool bsgs_plan(const bsgs_config_t *cfg, bsgs_plan_t *out) {
+    if (!cfg || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (cfg->bits > BSGS_MAX_BITS) {
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "interval bit-width b=%u exceeds BSGS limit (%u). "
+                 "For b > %u (e.g. Puzzle #75..#140), use btcroo-native (Design XIII Kangaroo).",
+                 cfg->bits, BSGS_MAX_BITS, BSGS_MAX_BITS);
+        return false;
+    }
+    if (cfg->bits < BSGS_MIN_BITS) {
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "interval bit-width b=%u is below minimum supported width (%u).",
+                 cfg->bits, BSGS_MIN_BITS);
+        return false;
+    }
+
+    uint32_t n_bits = cfg->bits - 1u;
+    uint32_t d_tree = (cfg->bits <= 24u) ? 4u : 5u;
+    uint64_t W_block = 1ULL;
+    for (uint32_t r = 0u; r < d_tree; ++r) W_block *= 3ULL;
+
+    uint32_t slot_bytes = 0u, fp_bits = 0u, seg_bits = 0u;
+    choose_filter_geometry(cfg->bits, &slot_bytes, &fp_bits, &seg_bits);
+
+    double c_B = 17.0 / 6.0 + 0.8;
+    double c_G = 3.0 + 0.8;
+    double sqrt_N = ldexp(1.0, (int)(n_bits / 2u)) * ((n_bits & 1u) ? sqrt(2.0) : 1.0);
+    double target_L_d = ceil(sqrt(c_G / (4.0 * c_B)) * sqrt_N);
+    uint64_t target_L = (target_L_d < (double)W_block) ? W_block : (uint64_t)target_L_d;
+
+    /* Respect optional --max-ram-mb budget (unbalanced BSGS sizing for 24 GiB VRAM / RAM caps) */
+    if (cfg->max_ram_mb > 0ULL) {
+        double max_bytes = (double)cfg->max_ram_mb * 1024.0 * 1024.0;
+        double est_bpb = 1.25 * (double)slot_bytes;
+        uint64_t cap_L = (uint64_t)floor(max_bytes / est_bpb);
+        if (cap_L < W_block) cap_L = W_block;
+        if (target_L > cap_L) target_L = cap_L;
+    }
+
+    uint64_t n_blocks = (target_L + W_block - 1ULL) / W_block;
+    if (n_blocks < 1ULL) n_blocks = 1ULL;
+    if (cfg->max_ram_mb > 0ULL && n_blocks > 1ULL) {
+        double max_bytes = (double)cfg->max_ram_mb * 1024.0 * 1024.0;
+        while (n_blocks > 1ULL) {
+            uint64_t cand_L = n_blocks * W_block;
+            uint64_t slots64 = cand_L + (cand_L + 3ULL) / 4ULL + 16ULL;
+            if ((double)slots64 * (double)slot_bytes <= max_bytes) break;
+            n_blocks--;
+        }
+    }
+    uint64_t L = n_blocks * W_block;
+    uint64_t slots64 = L + (L + 3ULL) / 4ULL + 16ULL;
+    if (slots64 < 64ULL) slots64 = 64ULL;
+    uint64_t filter_bytes = slots64 * (uint64_t)slot_bytes;
+
+    uint32_t max_segs = 1u << seg_bits;
+    uint32_t n_segments = (n_blocks < (uint64_t)max_segs) ? (uint32_t)n_blocks : max_segs;
+    if (n_segments < 1u) n_segments = 1u;
+
+    uint64_t approx_S = 2ULL * L + 1ULL;
+    bsgs_u128_t N128 = u128_pow2(n_bits);
+    bsgs_u128_t one128 = { 1ULL, 0ULL };
+    bsgs_u128_t max_off = u128_sub(N128, one128);
+    bsgs_u128_t twoL128 = { 2ULL * L, 0ULL };
+    uint64_t j_max = 0ULL;
+    if (u128_cmp(max_off, twoL128) > 0) {
+        bsgs_u128_t rem_span = u128_sub(max_off, twoL128);
+        j_max = u128_ceil_div_u64(rem_span, approx_S);
+    }
+    uint64_t max_giants = j_max + 1ULL;
+    double exp_giants = 0.5 * (double)max_giants;
+
+    out->bits                   = cfg->bits;
+    out->d_tree                 = d_tree;
+    out->slot_bits              = slot_bytes * 8u;
+    out->n_segments             = n_segments;
+    out->baby_L                 = L;
+    out->giant_stride_S         = approx_S;
+    out->max_giants             = max_giants;
+    out->filter_bytes           = filter_bytes;
+    out->bytes_per_baby         = (double)filter_bytes / (double)L;
+    out->baby_m_equiv_per_pt    = c_B;
+    out->giant_m_equiv_per_step = c_G;
+    out->expected_ops           = (double)L + exp_giants;
+    out->expected_m_equiv       = (double)L * c_B + exp_giants * c_G;
+    return true;
+}
 
 bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     if (!cfg || !out) return false;
@@ -1365,7 +1454,7 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     if (cfg->bits > BSGS_MAX_BITS) {
         snprintf(out->error_msg, sizeof(out->error_msg),
                  "interval bit-width b=%u exceeds BSGS limit (%u). "
-                 "For b > %u (e.g. Puzzle #71..#140), use btcroo-native (Design XIII Kangaroo).",
+                 "For b > %u (e.g. Puzzle #75..#140), use btcroo-native (Design XIII Kangaroo).",
                  cfg->bits, BSGS_MAX_BITS, BSGS_MAX_BITS);
         return false;
     }
@@ -1408,13 +1497,20 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     double sqrt_N = ldexp(1.0, (int)n_bits / 2) * ((n_bits & 1u) ? sqrt(2.0) : 1.0);
     double target_L_d = ceil(sqrt(3.80 / (4.0 * (17.0 / 6.0 + 0.8))) * sqrt_N);
     uint64_t target_L = (target_L_d < (double)ctx.W_block) ? (uint64_t)ctx.W_block : (uint64_t)target_L_d;
+
+    /* Determine filter geometry and optional --max-ram-mb unbalanced cap */
+    uint32_t slot_bytes = 0u, fp_bits = 0u, seg_bits = 0u;
+    choose_filter_geometry(cfg->bits, &slot_bytes, &fp_bits, &seg_bits);
+    if (cfg->max_ram_mb > 0ULL) {
+        double max_bytes = (double)cfg->max_ram_mb * 1024.0 * 1024.0;
+        uint64_t cap_L = (uint64_t)floor(max_bytes / (1.25 * (double)slot_bytes));
+        if (cap_L < (uint64_t)ctx.W_block) cap_L = (uint64_t)ctx.W_block;
+        if (target_L > cap_L) target_L = cap_L;
+    }
     ctx.n_blocks = (target_L + (uint64_t)ctx.W_block - 1ULL) / (uint64_t)ctx.W_block;
     if (ctx.n_blocks < 1ULL) ctx.n_blocks = 1ULL;
     ctx.L = ctx.n_blocks * (uint64_t)ctx.W_block;
 
-    /* Determine filter geometry and segment count */
-    uint32_t slot_bytes = 0u, fp_bits = 0u, seg_bits = 0u;
-    choose_filter_geometry(cfg->bits, &slot_bytes, &fp_bits, &seg_bits);
     uint32_t max_segs = 1u << seg_bits;
     ctx.n_segments = (ctx.n_blocks < (uint64_t)max_segs) ? (uint32_t)ctx.n_blocks : max_segs;
     if (ctx.n_segments < 1u) ctx.n_segments = 1u;

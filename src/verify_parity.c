@@ -3770,17 +3770,17 @@ static int test_bsgs_engine_and_cubic_xonly_parity(void) {
         }
     }
 
-    /* 4. End-to-end BSGS solve on Bitcoin Puzzle #28 & #32 + boundary + b>68 rejection */
+    /* 4. End-to-end BSGS solve on Bitcoin Puzzle #28 & #32 + boundary + b>BSGS_MAX_BITS rejection */
     {
         bsgs_config_t cfg;
         bsgs_result_t res;
 
-        /* Reject b = 69 & b = 140 */
+        /* Reject b = BSGS_MAX_BITS + 1 & b = 140 */
         memset(&cfg, 0, sizeof(cfg));
         snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", KNG_PUBKEY_COMPRESSED_HEX);
-        cfg.bits = 69u;
+        cfg.bits = BSGS_MAX_BITS + 1u;
         if (bsgs_solve(&cfg, &res) || strstr(res.error_msg, "Design XIII") == NULL) {
-            fprintf(stderr, "[FAIL] Test 14: b=69 was not rejected cleanly\n");
+            fprintf(stderr, "[FAIL] Test 14: b=%u was not rejected cleanly\n", BSGS_MAX_BITS + 1u);
             return 1;
         }
 
