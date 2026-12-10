@@ -1935,10 +1935,10 @@ size_t bsgs_seg_filter_query(
 
 #define BSGS_MAX_TREE_DEPTH   6u
 #define BSGS_BABY_CHUNK       16u
-#define BSGS_GIANT_LANES      256u
+#define BSGS_GIANT_LANES      1024u
 #define BSGS_MAX_SHARDS       64u
 #define BSGS_SHARD_FLUSH_CAP  64u
-#define BSGS_GIANT_PREFETCH_D 24u
+#define BSGS_GIANT_PREFETCH_D 32u
 
 typedef struct {
     size_t   slot;
@@ -1976,6 +1976,7 @@ typedef struct {
     bsgs_atomic_u64_t   total_giant_steps;
     bsgs_atomic_u64_t   total_filter_hits;
     bsgs_atomic_u64_t   total_rescan_pts;
+    bsgs_atomic_u64_t   next_baby_seg;
 
     bool                solved;
     kng_fe256_t         privkey;
@@ -2170,11 +2171,11 @@ typedef struct {
 static void *baby_worker_fn(void *arg_ptr) {
     bsgs_worker_arg_t *arg = (bsgs_worker_arg_t *)arg_ptr;
     bsgs_ctx_t *ctx = arg->ctx;
-    uint32_t tid = arg->tid;
+    (void)arg->tid;
 
-    uint32_t seg_begin = (uint32_t)(((uint64_t)tid * (uint64_t)ctx->n_segments) / (uint64_t)ctx->n_threads);
-    uint32_t seg_end   = (uint32_t)(((uint64_t)(tid + 1u) * (uint64_t)ctx->n_segments) / (uint64_t)ctx->n_threads);
-    if (seg_begin >= seg_end) return NULL;
+    uint32_t seg_chunk = ctx->n_segments / (ctx->n_threads * 8u);
+    if (seg_chunk < 1u) seg_chunk = 1u;
+    if (seg_chunk > 8u) seg_chunk = 8u;
 
     size_t max_nodes = (size_t)BSGS_BABY_CHUNK * (size_t)ctx->W_block;
     size_t pbuf_cap  = (size_t)ctx->filter.n_shards * (size_t)BSGS_SHARD_FLUSH_CAP;
@@ -2198,25 +2199,32 @@ static void *baby_worker_fn(void *arg_ptr) {
     cb_st.buf = pbuf;
     uint64_t local_pts = 0ULL;
 
-    for (uint32_t s = seg_begin; s < seg_end; ++s) {
-        cb_st.seg_id = s;
-        uint64_t b_start = ctx->seg_blk_start[s];
-        uint64_t b_end   = ctx->seg_blk_end[s];
-        aff64_t cur_pt = ctx->seg_roots_zw64[s];
-        int64_t cur_idx = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
+    for (;;) {
+        uint64_t sb0 = BSGS_ATOMIC_ADD_U64(&ctx->next_baby_seg, (uint64_t)seg_chunk);
+        if (sb0 >= (uint64_t)ctx->n_segments) break;
+        uint32_t sb1 = (sb0 + (uint64_t)seg_chunk > (uint64_t)ctx->n_segments)
+            ? ctx->n_segments
+            : (uint32_t)(sb0 + (uint64_t)seg_chunk);
+        for (uint32_t s = (uint32_t)sb0; s < sb1; ++s) {
+            cb_st.seg_id = s;
+            uint64_t b_start = ctx->seg_blk_start[s];
+            uint64_t b_end   = ctx->seg_blk_end[s];
+            aff64_t cur_pt = ctx->seg_roots_zw64[s];
+            int64_t cur_idx = 1LL + ctx->half_blk + (int64_t)b_start * ctx->W_block;
 
-        uint64_t rem = b_end - b_start;
-        while (rem > 0ULL) {
-            size_t cnt = (rem > (uint64_t)BSGS_BABY_CHUNK) ? (size_t)BSGS_BABY_CHUNK : (size_t)rem;
-            bsgs_build_chunk_roots(roots, &cur_pt, &cur_idx, cnt, ctx, dx_buf, inv_buf, pref_buf);
-            bsgs_ternary_expand_core(
-                roots, cnt, ctx->d_tree, ctx->steps_zw64, ctx->pow3,
-                cur_buf, nxt_buf, dx_buf, inv_buf, pref_buf,
-                BSGS_EMIT_BABY, NULL, &cb_st, &local_pts
-            );
-            rem -= (uint64_t)cnt;
+            uint64_t rem = b_end - b_start;
+            while (rem > 0ULL) {
+                size_t cnt = (rem > (uint64_t)BSGS_BABY_CHUNK) ? (size_t)BSGS_BABY_CHUNK : (size_t)rem;
+                bsgs_build_chunk_roots(roots, &cur_pt, &cur_idx, cnt, ctx, dx_buf, inv_buf, pref_buf);
+                bsgs_ternary_expand_core(
+                    roots, cnt, ctx->d_tree, ctx->steps_zw64, ctx->pow3,
+                    cur_buf, nxt_buf, dx_buf, inv_buf, pref_buf,
+                    BSGS_EMIT_BABY, NULL, &cb_st, &local_pts
+                );
+                rem -= (uint64_t)cnt;
+            }
+            flush_all_shards(&cb_st);
         }
-        flush_all_shards(&cb_st);
     }
 
     BSGS_ATOMIC_ADD_U64(&ctx->total_baby_pts, local_pts);
@@ -2968,6 +2976,7 @@ bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out) {
     BSGS_ATOMIC_INIT(&ctx.total_giant_steps, 0ULL);
     BSGS_ATOMIC_INIT(&ctx.total_filter_hits, 0ULL);
     BSGS_ATOMIC_INIT(&ctx.total_rescan_pts, 0ULL);
+    BSGS_ATOMIC_INIT(&ctx.next_baby_seg, 0ULL);
 
 #if !defined(_WIN32)
     for (uint32_t sh = 0u; sh < ctx.filter.n_shards; ++sh) {
