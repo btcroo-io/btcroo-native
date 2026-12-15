@@ -50,14 +50,22 @@ typedef struct {
     uint64_t    max_keys;           /* 0 = scan full range / until duration or SIGINT */
     double      duration_sec;       /* 0.0 = unlimited */
     bool        random_mode;        /* Randomly sample aligned chunks inside [start, end] */
+    bool        middle_out_mode;    /* Expand random jump radius smoothly from midpoint outward */
+    double      min_radius_pct;     /* Initial half-width % around midpoint (default 10.0 -> middle 20%) */
+    double      max_radius_pct;     /* Max outer half-width % around midpoint (default 45.0 -> middle 90%) */
+    double      expand_hours;       /* Hours to expand from min_radius to max_radius (default 168.0 = 7d) */
     uint32_t    random_chunk_bits;  /* Default 28 (256M keys/chunk) */
     uint64_t    random_seed;        /* 0 = OS CSPRNG (/dev/urandom) */
     char        checkpoint_path[512];
     uint32_t    threads;            /* CPU threads (0 = auto-detect) */
     bool        use_cuda;           /* Prefer CUDA backend when compiled in */
-    int32_t     cuda_device;        /* -1 = all GPUs, >= 0 = specific GPU ordinal */
+    int32_t     cuda_device;        /* -1 = multi-GPU (all / cuda_devices_spec), >= 0 = specific GPU ordinal */
+    char        cuda_devices_spec[128]; /* Optional "all", "0,1", or substring spec */
     uint32_t    cuda_blocks;        /* 0 = auto (SMs * occupancy) */
-    uint32_t    cuda_threads;       /* 0 = auto (256) */
+    uint32_t    cuda_threads;       /* 0 = auto */
+    char        profile_name[32];   /* Optional safety profile: eco|balanced|high|rig */
+    bool        accept_rig_mode;    /* Required when profile_name == "rig" */
+    char        found_path[512];    /* Durable 0600 fsync output path on hit (default: FOUND_PUZZLE71_KEY.txt) */
     bool        quiet;
 } p71_config_t;
 
@@ -96,13 +104,27 @@ void p71_pubkey_to_hash160(uint8_t out20[20], const kng_affine_t *pub);
 /* Validate & normalize config bounds ([start_key, end_key]) */
 bool p71_resolve_range(const p71_config_t *cfg, kng_fe256_t *out_start, kng_fe256_t *out_end, char *err, size_t err_cap);
 
-/* Execute scan on CPU (ARM64 asm + HW SHA-256 + 4-way NEON RIPEMD-160, or portable C11) */
+/* Compute expanding middle-out sampling window [out_lo, out_hi] inside [outer_start, outer_end] */
+bool p71_middle_out_window(
+    const p71_config_t *cfg,
+    const kng_fe256_t *outer_start,
+    const kng_fe256_t *outer_end,
+    double elapsed_sec,
+    kng_fe256_t *out_lo,
+    kng_fe256_t *out_hi,
+    double *out_radius_pct
+);
+
+/* Execute scan on CPU (ARM64 asm + HW SHA-256 + 4-way NEON RIPEMD-160, or x86_64 4-way SSE2 RIPEMD-160) */
 bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out);
 
 #ifdef P71_ENABLE_CUDA
 int  p71_cuda_device_count(void);
 bool p71_scan_cuda(const p71_config_t *cfg, p71_result_t *out);
 #endif
+
+/* Unified CLI entrypoint for Puzzle #71 mode (`btcroo-native --puzzle 71 ...` or `btcroo-native p71 ...`) */
+int p71_cli_run(int argc, char **argv);
 
 #ifdef __cplusplus
 }

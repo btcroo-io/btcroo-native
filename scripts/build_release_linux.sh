@@ -20,7 +20,7 @@ docker run --rm \
   bash -euo pipefail -c '
     cp -a /src /tmp/build-src
     cd /tmp/build-src
-    rm -rf dist .git .auto build_*.o btcroo-native btcroo-native-host btcroo-bsgs kangaroo-native kangaroo-native-host verify_parity
+    rm -rf dist .git .auto build_*.o btcroo btcroo-native btcroo-native-host btcroo-bsgs btcroo-p71 btcroo-p71-cuda btcroo-glv6 kangaroo-native kangaroo-native-host verify_parity
     export PATH="/usr/local/cuda/bin:$PATH"
     nvcc --version | tail -n 2
     ldd --version | awk 'NR==1'
@@ -36,7 +36,7 @@ docker run --rm \
 
     # 2. Portable 9-arch CUDA 12.8 fatbin (0 link-time libcurl, static libstdc++/libgcc)
     make clean >/dev/null
-    make PORTABLE=1 cuda-fatbin 2>&1 | tee /tmp/ptxas_fatbin.log
+    make -j"$(nproc)" PORTABLE=1 cuda-fatbin 2>&1 | tee /tmp/ptxas_fatbin.log
 
     # 3. Hard gate: 0 B / 0 B spills across all 9 active 512-thread kernels + promoted onchip kernels (pure awk)
     awk '\''
@@ -50,8 +50,7 @@ docker run --rm \
         act["sm_90"]  = "k_walk_batch_sm61<512>"
         act["sm_100"] = "k_walk_batch_sm61<512>"
         act["sm_120"] = "k_walk_batch_sm61<512>"
-        extra["sm_89:onchip_512_0_3"] = "k_walk_m1_onchip<512,1,0,3>"
-        extra["sm_86:onchip_256_4_6"] = "k_walk_m1_onchip<256,1,4,6>"
+        extra["sm_89:onchip_512_0_3"] = "k_walk_m1_onchip<512,1,0,3,0>"
         cur_key = ""; want_entry = 0
       }
       /Compiling entry function/ {
@@ -65,10 +64,8 @@ docker run --rm \
         } else if ($0 ~ /_Z12k_walk_batchILj512E(Lj1)?E/) {
           cur_k = "k_walk_batch<512>"
           if (cur_sm != "" && act[cur_sm] == cur_k) cur_key = cur_sm
-        } else if ($0 ~ /_Z16k_walk_m1_onchipILj512ELj1ELj0ELj3EE/ && cur_sm == "sm_89") {
+        } else if ($0 ~ /_Z16k_walk_m1_onchipILj512ELj1ELj0ELj3E(Lj0)?E/ && cur_sm == "sm_89") {
           cur_key = "sm_89:onchip_512_0_3"
-        } else if ($0 ~ /_Z16k_walk_m1_onchipILj256ELj1ELj4ELj6EE/ && cur_sm == "sm_86") {
-          cur_key = "sm_86:onchip_256_4_6"
         }
         if (cur_key != "") {
           want_entry = 1
@@ -114,8 +111,8 @@ docker run --rm \
           printf "[ptxas] %-6s ACTIVE %-28s regs=%3d spills=%d B / %d B\n", sm, act[sm], rg[sm], sp_st[sm], sp_ld[sm]
           if (sp_st[sm] != 0 || sp_ld[sm] != 0) bad++
         }
-        split("sm_89:onchip_512_0_3 sm_86:onchip_256_4_6", exs, " ")
-        for (i = 1; i <= 2; i++) {
+        split("sm_89:onchip_512_0_3", exs, " ")
+        for (i = 1; i <= 1; i++) {
           ek = exs[i]
           if (!seen[ek]) {
             printf "[ptxas] FAIL: missing onchip kernel for %s\n", ek
@@ -126,11 +123,11 @@ docker run --rm \
           printf "[ptxas] %-6s ONCHIP %-28s regs=%3d spills=%d B / %d B\n", substr(ek, 1, 5), extra[ek], rg[ek], sp_st[ek], sp_ld[ek]
           if (sp_st[ek] != 0 || sp_ld[ek] != 0) bad++
         }
-        if (count != 11 || bad != 0) {
+        if (count != 10 || bad != 0) {
           printf "[ptxas] FAIL: count=%d bad=%d\n", count, bad
           exit 1
         }
-        print "[ptxas] PASS: 11/11 active + promoted onchip kernels have 0 B / 0 B register spills."
+        print "[ptxas] PASS: 10/10 active + promoted onchip kernels have 0 B / 0 B register spills."
       }
     '\'' /tmp/ptxas_fatbin.log
 
@@ -141,6 +138,8 @@ docker run --rm \
     readelf -V ./btcroo-native | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 5
     ./btcroo-native --version
     ./btcroo-native --selftest
+    ./btcroo-native p71 --self-test --cpu
+    ./btcroo-native glv6 --self-test --cpu
 
     # 3b. Build & verify standalone sub-70-bit BSGS engine (btcroo-bsgs)
     make PORTABLE=1 bsgs

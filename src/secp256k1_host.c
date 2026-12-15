@@ -12,15 +12,23 @@
 
 #if defined(__SIZEOF_INT128__)
 typedef unsigned __int128 kng_uint128_native_t;
+typedef __int128          kng_int128_native_t;
+typedef struct { uint64_t v[4]; } kng_fe64_t;
+typedef struct { kng_fe64_t x, y, z; uint32_t inf; } kng_jac64_t;
 #endif
 
 /* secp256k1 prime p in 4x64-bit little-endian limbs */
+#define SECP_P0_64  0xFFFFFFFEFFFFFC2FULL
+#define SECP_C64    0x1000003D1ULL
+
+#if !defined(__SIZEOF_INT128__)
 static const uint64_t SECP_P64[4] = {
-    0xFFFFFFFEFFFFFC2FULL,
+    SECP_P0_64,
     0xFFFFFFFFFFFFFFFFULL,
     0xFFFFFFFFFFFFFFFFULL,
     0xFFFFFFFFFFFFFFFFULL
 };
+#endif
 
 /* secp256k1 prime p in 8x32-bit little-endian limbs */
 static const uint32_t SECP_P32[8] = {
@@ -38,9 +46,6 @@ static const kng_fe256_t SECP_GY = {{
     0xFB10D4B8u, 0x9C47D08Fu, 0xA6855419u, 0xFD17B448u,
     0x0E1108A8u, 0x5DA4FBFCu, 0x26A3C465u, 0x483ADA77u
 }};
-
-/* 2^256 - p = 2^32 + 977 = 0x1000003D1 */
-static const uint64_t SECP_C64 = 0x1000003D1ULL;
 
 void kng_puzzle_default_140(kng_puzzle_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
@@ -65,6 +70,470 @@ void kng_puzzle_default_140(kng_puzzle_config_t *cfg) {
     cfg->expected_ops          = 0.992491 * 834804648918480560000.0; /* 0.992491 * 2^69.5 */
 }
 
+#if defined(__SIZEOF_INT128__)
+
+static inline kng_fe64_t fe64_zero(void) { kng_fe64_t r = {{0, 0, 0, 0}}; return r; }
+static inline kng_fe64_t fe64_one(void)  { kng_fe64_t r = {{1, 0, 0, 0}}; return r; }
+
+static inline bool fe64_is_zero(kng_fe64_t a) {
+    return (a.v[0] | a.v[1] | a.v[2] | a.v[3]) == 0ULL;
+}
+
+static inline kng_fe64_t fe64_from_fe256(const kng_fe256_t *a) {
+    kng_fe64_t r;
+    r.v[0] = ((uint64_t)a->d[1] << 32) | (uint64_t)a->d[0];
+    r.v[1] = ((uint64_t)a->d[3] << 32) | (uint64_t)a->d[2];
+    r.v[2] = ((uint64_t)a->d[5] << 32) | (uint64_t)a->d[4];
+    r.v[3] = ((uint64_t)a->d[7] << 32) | (uint64_t)a->d[6];
+    return r;
+}
+
+static inline void fe64_to_fe256(kng_fe256_t *out, kng_fe64_t a) {
+    out->d[0] = (uint32_t)a.v[0]; out->d[1] = (uint32_t)(a.v[0] >> 32);
+    out->d[2] = (uint32_t)a.v[1]; out->d[3] = (uint32_t)(a.v[1] >> 32);
+    out->d[4] = (uint32_t)a.v[2]; out->d[5] = (uint32_t)(a.v[2] >> 32);
+    out->d[6] = (uint32_t)a.v[3]; out->d[7] = (uint32_t)(a.v[3] >> 32);
+}
+
+static inline kng_fe64_t fe64_norm_t(kng_fe64_t r) {
+    if (__builtin_expect((r.v[3] & r.v[2] & r.v[1]) != ~0ULL || r.v[0] < SECP_P0_64, 1)) {
+        return r;
+    }
+    kng_fe64_t out = {{ r.v[0] - SECP_P0_64, 0ULL, 0ULL, 0ULL }};
+    return out;
+}
+
+static inline kng_fe64_t fe64_add_t(kng_fe64_t a, kng_fe64_t b) {
+    kng_uint128_native_t t = (kng_uint128_native_t)a.v[0] + b.v[0]; uint64_t s0 = (uint64_t)t; t >>= 64;
+    t += (kng_uint128_native_t)a.v[1] + b.v[1];                      uint64_t s1 = (uint64_t)t; t >>= 64;
+    t += (kng_uint128_native_t)a.v[2] + b.v[2];                      uint64_t s2 = (uint64_t)t; t >>= 64;
+    t += (kng_uint128_native_t)a.v[3] + b.v[3];                      uint64_t s3 = (uint64_t)t;
+    uint64_t c1 = (uint64_t)(t >> 64);
+    if (__builtin_expect(c1 != 0ULL, 0)) {
+        t = (kng_uint128_native_t)s0 + SECP_C64; s0 = (uint64_t)t; t >>= 64;
+        t += s1; s1 = (uint64_t)t; t >>= 64;
+        t += s2; s2 = (uint64_t)t; t >>= 64;
+        t += s3; s3 = (uint64_t)t;
+    }
+    kng_fe64_t out = {{ s0, s1, s2, s3 }};
+    return fe64_norm_t(out);
+}
+
+static inline kng_fe64_t fe64_sub_t(kng_fe64_t a, kng_fe64_t b) {
+    uint64_t d0 = a.v[0] - b.v[0]; uint64_t br = (a.v[0] < b.v[0]) ? 1ULL : 0ULL;
+    uint64_t s1 = b.v[1] + br; uint64_t br1 = (a.v[1] < b.v[1]) || (br && a.v[1] == b.v[1]);
+    uint64_t d1 = a.v[1] - s1;
+    uint64_t s2 = b.v[2] + br1; uint64_t br2 = (a.v[2] < b.v[2]) || (br1 && a.v[2] == b.v[2]);
+    uint64_t d2 = a.v[2] - s2;
+    uint64_t s3 = b.v[3] + br2; uint64_t br3 = (a.v[3] < b.v[3]) || (br2 && a.v[3] == b.v[3]);
+    uint64_t d3 = a.v[3] - s3;
+    if (br3) {
+        uint64_t nb = (d0 < SECP_C64) ? 1ULL : 0ULL;
+        d0 -= SECP_C64;
+        if (__builtin_expect(nb != 0ULL, 0)) {
+            uint64_t nb1 = (d1 == 0ULL) ? 1ULL : 0ULL; d1 -= 1ULL;
+            uint64_t nb2 = (nb1 && d2 == 0ULL) ? 1ULL : 0ULL; d2 -= nb1;
+            d3 -= nb2;
+        }
+    }
+    kng_fe64_t out = {{ d0, d1, d2, d3 }};
+    return fe64_norm_t(out);
+}
+
+static inline kng_fe64_t fe64_neg_t(kng_fe64_t a) {
+    a = fe64_norm_t(a);
+    if (fe64_is_zero(a)) return a;
+    kng_fe64_t p = {{ SECP_P0_64, ~0ULL, ~0ULL, ~0ULL }};
+    return fe64_sub_t(p, a);
+}
+
+static inline kng_fe64_t fe64_reduce512_t(const uint64_t t[8], bool do_norm) {
+    kng_uint128_native_t acc;
+    acc  = (kng_uint128_native_t)t[4] * SECP_C64 + t[0]; uint64_t r0 = (uint64_t)acc; acc >>= 64;
+    acc += (kng_uint128_native_t)t[5] * SECP_C64 + t[1]; uint64_t r1 = (uint64_t)acc; acc >>= 64;
+    acc += (kng_uint128_native_t)t[6] * SECP_C64 + t[2]; uint64_t r2 = (uint64_t)acc; acc >>= 64;
+    acc += (kng_uint128_native_t)t[7] * SECP_C64 + t[3]; uint64_t r3 = (uint64_t)acc;
+    uint64_t r4 = (uint64_t)(acc >> 64);
+
+    kng_uint128_native_t fold = (kng_uint128_native_t)r4 * SECP_C64 + r0;
+    r0 = (uint64_t)fold; fold = (fold >> 64) + r1;
+    r1 = (uint64_t)fold; fold = (fold >> 64) + r2;
+    r2 = (uint64_t)fold; fold = (fold >> 64) + r3;
+    r3 = (uint64_t)fold;
+    if (__builtin_expect((fold >> 64) != 0, 0)) {
+        kng_uint128_native_t w = (kng_uint128_native_t)r0 + SECP_C64;
+        r0 = (uint64_t)w; w = (w >> 64) + r1;
+        r1 = (uint64_t)w; w = (w >> 64) + r2;
+        r2 = (uint64_t)w; w = (w >> 64) + r3;
+        r3 = (uint64_t)w;
+    }
+    kng_fe64_t out = {{ r0, r1, r2, r3 }};
+    return do_norm ? fe64_norm_t(out) : out;
+}
+
+static inline kng_fe64_t fe64_mul_core_t(kng_fe64_t a, kng_fe64_t b, bool do_norm) {
+    uint64_t t[8];
+    kng_uint128_native_t c;
+    c  = (kng_uint128_native_t)a.v[0] * b.v[0];        t[0] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[0] * b.v[1];        t[1] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[0] * b.v[2];        t[2] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[0] * b.v[3];        t[3] = (uint64_t)c; t[4] = (uint64_t)(c >> 64);
+
+    c  = (kng_uint128_native_t)a.v[1] * b.v[0] + t[1]; t[1] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[1] * b.v[1] + t[2]; t[2] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[1] * b.v[2] + t[3]; t[3] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[1] * b.v[3] + t[4]; t[4] = (uint64_t)c; t[5] = (uint64_t)(c >> 64);
+
+    c  = (kng_uint128_native_t)a.v[2] * b.v[0] + t[2]; t[2] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[2] * b.v[1] + t[3]; t[3] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[2] * b.v[2] + t[4]; t[4] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[2] * b.v[3] + t[5]; t[5] = (uint64_t)c; t[6] = (uint64_t)(c >> 64);
+
+    c  = (kng_uint128_native_t)a.v[3] * b.v[0] + t[3]; t[3] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[3] * b.v[1] + t[4]; t[4] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[3] * b.v[2] + t[5]; t[5] = (uint64_t)c; c >>= 64;
+    c += (kng_uint128_native_t)a.v[3] * b.v[3] + t[6]; t[6] = (uint64_t)c; t[7] = (uint64_t)(c >> 64);
+    return fe64_reduce512_t(t, do_norm);
+}
+
+static inline kng_fe64_t fe64_mul_t(kng_fe64_t a, kng_fe64_t b) {
+    return fe64_mul_core_t(a, b, true);
+}
+
+static inline kng_fe64_t fe64_sqr_t(kng_fe64_t a) {
+    uint64_t t[8];
+    const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
+    kng_uint128_native_t p, c;
+    p = (kng_uint128_native_t)a0 * a1;            t[1] = (uint64_t)p; c = p >> 64;
+    p = (kng_uint128_native_t)a0 * a2 + c;        t[2] = (uint64_t)p; c = p >> 64;
+    p = (kng_uint128_native_t)a0 * a3 + c;        t[3] = (uint64_t)p; t[4] = (uint64_t)(p >> 64);
+    p = (kng_uint128_native_t)a1 * a2 + t[3];     t[3] = (uint64_t)p; c = p >> 64;
+    p = (kng_uint128_native_t)a1 * a3 + t[4] + c; t[4] = (uint64_t)p; t[5] = (uint64_t)(p >> 64);
+    p = (kng_uint128_native_t)a2 * a3 + t[5];     t[5] = (uint64_t)p; t[6] = (uint64_t)(p >> 64);
+    t[7] = t[6] >> 63;
+    t[6] = (t[6] << 1) | (t[5] >> 63);
+    t[5] = (t[5] << 1) | (t[4] >> 63);
+    t[4] = (t[4] << 1) | (t[3] >> 63);
+    t[3] = (t[3] << 1) | (t[2] >> 63);
+    t[2] = (t[2] << 1) | (t[1] >> 63);
+    t[1] = t[1] << 1;
+    p = (kng_uint128_native_t)a0 * a0; t[0] = (uint64_t)p;
+    p = (kng_uint128_native_t)t[1] + (p >> 64); t[1] = (uint64_t)p; c = p >> 64;
+    p = (kng_uint128_native_t)a1 * a1;
+    kng_uint128_native_t s = (kng_uint128_native_t)t[2] + (uint64_t)p + c; t[2] = (uint64_t)s; c = s >> 64;
+    s = (kng_uint128_native_t)t[3] + (p >> 64) + c; t[3] = (uint64_t)s; c = s >> 64;
+    p = (kng_uint128_native_t)a2 * a2;
+    s = (kng_uint128_native_t)t[4] + (uint64_t)p + c; t[4] = (uint64_t)s; c = s >> 64;
+    s = (kng_uint128_native_t)t[5] + (p >> 64) + c; t[5] = (uint64_t)s; c = s >> 64;
+    p = (kng_uint128_native_t)a3 * a3;
+    s = (kng_uint128_native_t)t[6] + (uint64_t)p + c; t[6] = (uint64_t)s; c = s >> 64;
+    t[7] = t[7] + (uint64_t)(p >> 64) + (uint64_t)c;
+    return fe64_reduce512_t(t, true);
+}
+
+#define KNG_M62_MASK 0x3FFFFFFFFFFFFFFFULL
+#define KNG_P_INV62  0x1838091DD2253531ULL
+typedef struct { int64_t v[5]; } kng_fe62_t;
+static const int64_t KNG_P62[5] = {
+    0x3FFFFFFEFFFFFC2FLL, 0x3FFFFFFFFFFFFFFFLL, 0x3FFFFFFFFFFFFFFFLL, 0x3FFFFFFFFFFFFFFFLL, 0xFFLL
+};
+
+static kng_fe64_t fe64_inv_t(kng_fe64_t a) {
+    a = fe64_norm_t(a);
+    if (fe64_is_zero(a)) return fe64_zero();
+    kng_fe62_t f = {{ KNG_P62[0], KNG_P62[1], KNG_P62[2], KNG_P62[3], KNG_P62[4] }};
+    kng_fe62_t g = {{
+        (int64_t)(a.v[0] & KNG_M62_MASK),
+        (int64_t)(((a.v[0] >> 62) | (a.v[1] << 2)) & KNG_M62_MASK),
+        (int64_t)(((a.v[1] >> 60) | (a.v[2] << 4)) & KNG_M62_MASK),
+        (int64_t)(((a.v[2] >> 58) | (a.v[3] << 6)) & KNG_M62_MASK),
+        (int64_t)(a.v[3] >> 56)
+    }};
+    kng_fe62_t d = {{ 0, 0, 0, 0, 0 }};
+    kng_fe62_t e = {{ 1, 0, 0, 0, 0 }};
+    int64_t eta = -1;
+    while ((g.v[0] | g.v[1] | g.v[2] | g.v[3] | g.v[4]) != 0) {
+        int64_t u = 1, v = 0, q = 0, r = 1;
+        int i = 62;
+        uint64_t f0 = (uint64_t)f.v[0] & KNG_M62_MASK;
+        uint64_t g0 = (uint64_t)g.v[0] & KNG_M62_MASK;
+        for (;;) {
+            if (g0 == 0ULL) {
+                u = (int64_t)((uint64_t)u << i);
+                v = (int64_t)((uint64_t)v << i);
+                eta -= i;
+                break;
+            }
+            int z = __builtin_ctzll(g0);
+            if (z > 0) {
+                if (z > i) z = i;
+                g0 >>= z;
+                u = (int64_t)((uint64_t)u << z);
+                v = (int64_t)((uint64_t)v << z);
+                eta -= z;
+                i -= z;
+                if (i == 0) break;
+            }
+            if (eta < 0) {
+                eta = -eta;
+                uint64_t tf = f0; f0 = g0; g0 = tf;
+                int64_t tu = u; u = q; q = tu;
+                int64_t tv = v; v = r; r = tv;
+            }
+            if (((f0 ^ g0) & 2ULL) == 0ULL) {
+                g0 = (g0 - f0) & KNG_M62_MASK; q -= u; r -= v;
+            } else {
+                g0 = (g0 + f0) & KNG_M62_MASK; q += u; r += v;
+            }
+            if (g0 == 0ULL) {
+                u = (int64_t)((uint64_t)u << i);
+                v = (int64_t)((uint64_t)v << i);
+                eta -= i;
+                break;
+            }
+            z = __builtin_ctzll(g0);
+            if (z > i) z = i;
+            g0 >>= z;
+            u = (int64_t)((uint64_t)u << z);
+            v = (int64_t)((uint64_t)v << z);
+            eta -= z;
+            i -= z;
+            if (i == 0) break;
+        }
+
+        kng_fe62_t nf, ng;
+        kng_int128_native_t cf = ((kng_int128_native_t)u * f.v[0] + (kng_int128_native_t)v * g.v[0]) >> 62;
+        kng_int128_native_t cg = ((kng_int128_native_t)q * f.v[0] + (kng_int128_native_t)r * g.v[0]) >> 62;
+        for (int k = 1; k < 5; ++k) {
+            cf += (kng_int128_native_t)u * f.v[k] + (kng_int128_native_t)v * g.v[k];
+            cg += (kng_int128_native_t)q * f.v[k] + (kng_int128_native_t)r * g.v[k];
+            uint64_t lf = (uint64_t)cf & KNG_M62_MASK;
+            uint64_t lg = (uint64_t)cg & KNG_M62_MASK;
+            nf.v[k - 1] = (int64_t)lf;
+            ng.v[k - 1] = (int64_t)lg;
+            cf = (cf - (kng_int128_native_t)lf) >> 62;
+            cg = (cg - (kng_int128_native_t)lg) >> 62;
+        }
+        nf.v[4] = (int64_t)cf;
+        ng.v[4] = (int64_t)cg;
+        f = nf; g = ng;
+
+        int64_t uu[2] = { u, q }, vv[2] = { v, r };
+        kng_fe62_t out_de[2];
+        for (int s = 0; s < 2; ++s) {
+            int64_t us = uu[s], vs = vv[s];
+            kng_int128_native_t c = (kng_int128_native_t)us * d.v[0] + (kng_int128_native_t)vs * e.v[0];
+            int64_t S = ((d.v[4] < 0) ? us : 0) + ((e.v[4] < 0) ? vs : 0);
+            int64_t U = ((us > 0) ? us : 0) + ((vs > 0) ? vs : 0);
+            uint64_t m0  = (((uint64_t)c & KNG_M62_MASK) * KNG_P_INV62) & KNG_M62_MASK;
+            uint64_t m2u = (m0 - (uint64_t)S) & KNG_M62_MASK;
+            uint64_t thresh = (1ULL << 62) - (uint64_t)U;
+            int64_t m2 = (m2u >= thresh) ? ((int64_t)m2u - (1LL << 62)) : (int64_t)m2u;
+            int64_t md = m2 + S;
+            c = (c + (kng_int128_native_t)md * KNG_P62[0]) >> 62;
+            for (int k = 1; k < 5; ++k) {
+                c += (kng_int128_native_t)us * d.v[k] + (kng_int128_native_t)vs * e.v[k]
+                   + (kng_int128_native_t)md * KNG_P62[k];
+                uint64_t l = (uint64_t)c & KNG_M62_MASK;
+                out_de[s].v[k - 1] = (int64_t)l;
+                c = (c - (kng_int128_native_t)l) >> 62;
+            }
+            out_de[s].v[4] = (int64_t)c;
+        }
+        d = out_de[0]; e = out_de[1];
+    }
+    if (f.v[4] < 0) {
+        int64_t borrow = 0;
+        for (int k = 0; k < 4; ++k) {
+            int64_t v = -d.v[k] - borrow;
+            if (v < 0) { v += (1LL << 62); borrow = 1; } else { borrow = 0; }
+            d.v[k] = v;
+        }
+        d.v[4] = -d.v[4] - borrow;
+    }
+    if (d.v[4] < 0) {
+        int64_t carry = 0;
+        for (int k = 0; k < 4; ++k) {
+            int64_t v = d.v[k] + KNG_P62[k] + carry;
+            d.v[k] = (int64_t)((uint64_t)v & KNG_M62_MASK);
+            carry = v >> 62;
+        }
+        d.v[4] += KNG_P62[4] + carry;
+    }
+    uint64_t a0 = (uint64_t)d.v[0], a1 = (uint64_t)d.v[1], a2 = (uint64_t)d.v[2];
+    uint64_t a3 = (uint64_t)d.v[3], a4 = (uint64_t)d.v[4];
+    kng_fe64_t res = {{ a0 | (a1 << 62), (a1 >> 2) | (a2 << 60),
+                        (a2 >> 4) | (a3 << 58), (a3 >> 6) | (a4 << 56) }};
+    return fe64_norm_t(res);
+}
+
+static inline void fe64_jac_double_t(kng_jac64_t *r, const kng_jac64_t *p) {
+    if (p->inf || fe64_is_zero(p->y)) {
+        r->x = fe64_zero();
+        r->y = fe64_zero();
+        r->z = fe64_one();
+        r->inf = 1u;
+        return;
+    }
+    kng_fe64_t xx = fe64_sqr_t(p->x);
+    kng_fe64_t yy = fe64_sqr_t(p->y);
+    kng_fe64_t yyyy = fe64_sqr_t(yy);
+    kng_fe64_t t = fe64_mul_t(p->x, yy);
+    kng_fe64_t s = fe64_add_t(t, t); s = fe64_add_t(s, s);
+    kng_fe64_t m = fe64_add_t(xx, xx); m = fe64_add_t(m, xx);
+    kng_fe64_t rx = fe64_sub_t(fe64_sub_t(fe64_sqr_t(m), s), s);
+    kng_fe64_t e8 = fe64_add_t(yyyy, yyyy); e8 = fe64_add_t(e8, e8); e8 = fe64_add_t(e8, e8);
+    kng_fe64_t ry = fe64_sub_t(fe64_mul_t(m, fe64_sub_t(s, rx)), e8);
+    kng_fe64_t yz = fe64_mul_t(p->y, p->z);
+    r->z = fe64_add_t(yz, yz);
+    r->x = rx;
+    r->y = ry;
+    r->inf = 0u;
+}
+
+static inline void fe64_jac_madd_t(kng_jac64_t *r, const kng_jac64_t *p, kng_fe64_t qx, kng_fe64_t qy, uint32_t q_inf) {
+    if (q_inf) {
+        *r = *p;
+        return;
+    }
+    if (p->inf) {
+        r->x = qx;
+        r->y = qy;
+        r->z = fe64_one();
+        r->inf = 0u;
+        return;
+    }
+    kng_fe64_t z1z1 = fe64_sqr_t(p->z);
+    kng_fe64_t u2 = fe64_mul_t(qx, z1z1);
+    kng_fe64_t s2 = fe64_mul_t(fe64_mul_t(qy, p->z), z1z1);
+    kng_fe64_t h = fe64_sub_t(u2, p->x);
+    kng_fe64_t rr = fe64_sub_t(s2, p->y);
+    if (fe64_is_zero(h)) {
+        if (fe64_is_zero(rr)) {
+            fe64_jac_double_t(r, p);
+        } else {
+            r->x = fe64_zero();
+            r->y = fe64_zero();
+            r->z = fe64_one();
+            r->inf = 1u;
+        }
+        return;
+    }
+    kng_fe64_t hh = fe64_sqr_t(h);
+    kng_fe64_t hhh = fe64_mul_t(h, hh);
+    kng_fe64_t v = fe64_mul_t(p->x, hh);
+    kng_fe64_t rx = fe64_sub_t(fe64_sub_t(fe64_sub_t(fe64_sqr_t(rr), hhh), v), v);
+    kng_fe64_t ry = fe64_sub_t(fe64_mul_t(rr, fe64_sub_t(v, rx)), fe64_mul_t(p->y, hhh));
+    r->z = fe64_mul_t(p->z, h);
+    r->x = rx;
+    r->y = ry;
+    r->inf = 0u;
+}
+
+void kng_fe_zero(kng_fe256_t *r) {
+    memset(r, 0, sizeof(*r));
+}
+
+void kng_fe_one(kng_fe256_t *r) {
+    memset(r, 0, sizeof(*r));
+    r->d[0] = 1u;
+}
+
+bool kng_fe_is_zero(const kng_fe256_t *a) {
+    uint32_t acc = 0;
+    for (int i = 0; i < 8; ++i) acc |= a->d[i];
+    return acc == 0u;
+}
+
+bool kng_fe_eq(const kng_fe256_t *a, const kng_fe256_t *b) {
+    uint32_t diff = 0;
+    for (int i = 0; i < 8; ++i) diff |= (a->d[i] ^ b->d[i]);
+    return diff == 0u;
+}
+
+int kng_fe_cmp(const kng_fe256_t *a, const kng_fe256_t *b) {
+    for (int i = 7; i >= 0; --i) {
+        if (a->d[i] < b->d[i]) return -1;
+        if (a->d[i] > b->d[i]) return 1;
+    }
+    return 0;
+}
+
+void kng_fe_add(kng_fe256_t *r, const kng_fe256_t *a, const kng_fe256_t *b) {
+    fe64_to_fe256(r, fe64_add_t(fe64_from_fe256(a), fe64_from_fe256(b)));
+}
+
+void kng_fe_sub(kng_fe256_t *r, const kng_fe256_t *a, const kng_fe256_t *b) {
+    fe64_to_fe256(r, fe64_sub_t(fe64_from_fe256(a), fe64_from_fe256(b)));
+}
+
+void kng_fe_neg(kng_fe256_t *r, const kng_fe256_t *a) {
+    fe64_to_fe256(r, fe64_neg_t(fe64_from_fe256(a)));
+}
+
+void kng_fe_mul(kng_fe256_t *r, const kng_fe256_t *a, const kng_fe256_t *b) {
+    fe64_to_fe256(r, fe64_mul_t(fe64_from_fe256(a), fe64_from_fe256(b)));
+}
+
+void kng_fe_sqr(kng_fe256_t *r, const kng_fe256_t *a) {
+    fe64_to_fe256(r, fe64_sqr_t(fe64_from_fe256(a)));
+}
+
+void kng_fe_inv(kng_fe256_t *r, const kng_fe256_t *a) {
+    fe64_to_fe256(r, fe64_inv_t(fe64_from_fe256(a)));
+}
+
+static void fe_sqrt(kng_fe256_t *r, const kng_fe256_t *a) {
+    static const uint32_t EXP[8] = {
+        0xBFFFFF0Cu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x3FFFFFFFu
+    };
+    kng_fe64_t res = fe64_one();
+    kng_fe64_t base = fe64_from_fe256(a);
+    for (int w = 0; w < 8; ++w) {
+        uint32_t bits = EXP[w];
+        for (int b = 0; b < 32; ++b) {
+            if (bits & (1u << b)) {
+                res = fe64_mul_t(res, base);
+            }
+            base = fe64_sqr_t(base);
+        }
+    }
+    fe64_to_fe256(r, res);
+}
+
+void kng_fe_batch_inv(kng_fe256_t *out, const kng_fe256_t *in, size_t n) {
+    if (n == 0) return;
+    kng_fe64_t pref_stack[256];
+    kng_fe64_t *pref = (n <= 256u) ? pref_stack : (kng_fe64_t *)malloc(n * sizeof(kng_fe64_t));
+    if (!pref) {
+        for (size_t i = 0; i < n; ++i) kng_fe_inv(&out[i], &in[i]);
+        return;
+    }
+    kng_fe64_t acc = fe64_one();
+    for (size_t i = 0; i < n; ++i) {
+        kng_fe64_t xi = fe64_from_fe256(&in[i]);
+        pref[i] = acc;
+        if (!fe64_is_zero(xi)) {
+            acc = fe64_mul_t(acc, xi);
+        }
+    }
+    kng_fe64_t inv_acc = fe64_inv_t(acc);
+    for (size_t k = n; k > 0; --k) {
+        size_t i = k - 1;
+        kng_fe64_t xi = fe64_from_fe256(&in[i]);
+        if (fe64_is_zero(xi)) {
+            fe64_to_fe256(&out[i], fe64_zero());
+        } else {
+            fe64_to_fe256(&out[i], fe64_mul_t(inv_acc, pref[i]));
+            inv_acc = fe64_mul_t(inv_acc, xi);
+        }
+    }
+    if (pref != pref_stack) free(pref);
+}
+
+#else /* !__SIZEOF_INT128__ */
+
 static inline void fe_to_u64(uint64_t out[4], const kng_fe256_t *a) {
     out[0] = ((uint64_t)a->d[1] << 32) | a->d[0];
     out[1] = ((uint64_t)a->d[3] << 32) | a->d[2];
@@ -84,11 +553,6 @@ static inline void u64_to_fe(kng_fe256_t *out, const uint64_t a[4]) {
 }
 
 static inline void mul64x64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
-#if defined(__SIZEOF_INT128__)
-    kng_uint128_native_t p = (kng_uint128_native_t)a * (kng_uint128_native_t)b;
-    *lo = (uint64_t)p;
-    *hi = (uint64_t)(p >> 64);
-#else
     uint64_t a_lo = (uint32_t)a, a_hi = a >> 32;
     uint64_t b_lo = (uint32_t)b, b_hi = b >> 32;
     uint64_t p00 = a_lo * b_lo;
@@ -98,7 +562,6 @@ static inline void mul64x64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) 
     uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
     *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
     *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-#endif
 }
 
 static inline void fe64_norm(uint64_t r[4]) {
@@ -399,6 +862,7 @@ void kng_fe_batch_inv(kng_fe256_t *out, const kng_fe256_t *in, size_t n) {
     }
     free(pref);
 }
+#endif
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -572,6 +1036,15 @@ void kng_secp_gen_g(kng_affine_t *g) {
 }
 
 void kng_jac_double(kng_jac_t *r, const kng_jac_t *p) {
+#if defined(__SIZEOF_INT128__)
+    kng_jac64_t jp = { fe64_from_fe256(&p->x), fe64_from_fe256(&p->y), fe64_from_fe256(&p->z), p->inf };
+    kng_jac64_t jr;
+    fe64_jac_double_t(&jr, &jp);
+    fe64_to_fe256(&r->x, jr.x);
+    fe64_to_fe256(&r->y, jr.y);
+    fe64_to_fe256(&r->z, jr.z);
+    r->inf = jr.inf;
+#else
     if (p->inf || kng_fe_is_zero(&p->y)) {
         kng_fe_zero(&r->x);
         kng_fe_zero(&r->y);
@@ -614,9 +1087,19 @@ void kng_jac_double(kng_jac_t *r, const kng_jac_t *p) {
     r->y = ry;
     r->z = rz;
     r->inf = 0u;
+#endif
 }
 
 void kng_jac_madd(kng_jac_t *r, const kng_jac_t *p, const kng_affine_t *q) {
+#if defined(__SIZEOF_INT128__)
+    kng_jac64_t jp = { fe64_from_fe256(&p->x), fe64_from_fe256(&p->y), fe64_from_fe256(&p->z), p->inf };
+    kng_jac64_t jr;
+    fe64_jac_madd_t(&jr, &jp, fe64_from_fe256(&q->x), fe64_from_fe256(&q->y), q->inf);
+    fe64_to_fe256(&r->x, jr.x);
+    fe64_to_fe256(&r->y, jr.y);
+    fe64_to_fe256(&r->z, jr.z);
+    r->inf = jr.inf;
+#else
     if (q->inf) {
         *r = *p;
         return;
@@ -668,11 +1151,43 @@ void kng_jac_madd(kng_jac_t *r, const kng_jac_t *p, const kng_affine_t *q) {
     r->y = ry;
     r->z = rz;
     r->inf = 0u;
+#endif
 }
 
 void kng_affine_add(kng_affine_t *r, const kng_affine_t *a, const kng_affine_t *b) {
     if (a->inf) { *r = *b; return; }
     if (b->inf) { *r = *a; return; }
+#if defined(__SIZEOF_INT128__)
+    kng_fe64_t ax = fe64_from_fe256(&a->x), ay = fe64_from_fe256(&a->y);
+    kng_fe64_t bx = fe64_from_fe256(&b->x), by = fe64_from_fe256(&b->y);
+    if (kng_fe_eq(&a->x, &b->x)) {
+        kng_fe64_t ys = fe64_add_t(ay, by);
+        if (fe64_is_zero(ys)) {
+            kng_fe_zero(&r->x);
+            kng_fe_zero(&r->y);
+            r->inf = 1u;
+            return;
+        }
+        kng_jac64_t jp = { ax, ay, fe64_one(), 0u }, jr;
+        fe64_jac_double_t(&jr, &jp);
+        kng_fe64_t zi = fe64_inv_t(jr.z);
+        kng_fe64_t z2 = fe64_sqr_t(zi);
+        kng_fe64_t z3 = fe64_mul_t(z2, zi);
+        fe64_to_fe256(&r->x, fe64_mul_t(jr.x, z2));
+        fe64_to_fe256(&r->y, fe64_mul_t(jr.y, z3));
+        r->inf = 0u;
+        return;
+    }
+    kng_fe64_t dx = fe64_sub_t(bx, ax);
+    kng_fe64_t dy = fe64_sub_t(by, ay);
+    kng_fe64_t inv = fe64_inv_t(dx);
+    kng_fe64_t lam = fe64_mul_t(dy, inv);
+    kng_fe64_t x3 = fe64_sub_t(fe64_sub_t(fe64_sqr_t(lam), ax), bx);
+    kng_fe64_t y3 = fe64_sub_t(fe64_mul_t(lam, fe64_sub_t(ax, x3)), ay);
+    fe64_to_fe256(&r->x, x3);
+    fe64_to_fe256(&r->y, y3);
+    r->inf = 0u;
+#else
     if (kng_fe_eq(&a->x, &b->x)) {
         kng_fe256_t ys;
         kng_fe_add(&ys, &a->y, &b->y);
@@ -701,10 +1216,65 @@ void kng_affine_add(kng_affine_t *r, const kng_affine_t *a, const kng_affine_t *
     r->x = x3;
     r->y = y3;
     r->inf = 0u;
+#endif
 }
 
 void kng_batch_jac_to_affine(kng_affine_t *out, const kng_jac_t *in, size_t n) {
     if (n == 0) return;
+#if defined(__SIZEOF_INT128__)
+    if (n == 1u) {
+        if (in[0].inf || kng_fe_is_zero(&in[0].z)) {
+            kng_fe_zero(&out[0].x);
+            kng_fe_zero(&out[0].y);
+            out[0].inf = 1u;
+        } else {
+            kng_fe64_t zi = fe64_inv_t(fe64_from_fe256(&in[0].z));
+            kng_fe64_t z2 = fe64_sqr_t(zi);
+            kng_fe64_t z3 = fe64_mul_t(z2, zi);
+            fe64_to_fe256(&out[0].x, fe64_mul_t(fe64_from_fe256(&in[0].x), z2));
+            fe64_to_fe256(&out[0].y, fe64_mul_t(fe64_from_fe256(&in[0].y), z3));
+            out[0].inf = 0u;
+        }
+        return;
+    }
+    kng_fe64_t pref_stack[256];
+    kng_fe64_t *pref = (n <= 256u) ? pref_stack : (kng_fe64_t *)malloc(n * sizeof(kng_fe64_t));
+    if (!pref) {
+        for (size_t i = 0; i < n; ++i) {
+            kng_batch_jac_to_affine(&out[i], &in[i], 1u);
+        }
+        return;
+    }
+    kng_fe64_t acc = fe64_one();
+    for (size_t i = 0; i < n; ++i) {
+        pref[i] = acc;
+        if (!in[i].inf) {
+            kng_fe64_t zi = fe64_from_fe256(&in[i].z);
+            if (!fe64_is_zero(zi)) {
+                acc = fe64_mul_t(acc, zi);
+            }
+        }
+    }
+    kng_fe64_t inv_acc = fe64_inv_t(acc);
+    for (size_t k = n; k > 0; --k) {
+        size_t i = k - 1;
+        kng_fe64_t zi = in[i].inf ? fe64_zero() : fe64_from_fe256(&in[i].z);
+        if (in[i].inf || fe64_is_zero(zi)) {
+            kng_fe_zero(&out[i].x);
+            kng_fe_zero(&out[i].y);
+            out[i].inf = 1u;
+        } else {
+            kng_fe64_t inv_i = fe64_mul_t(inv_acc, pref[i]);
+            inv_acc = fe64_mul_t(inv_acc, zi);
+            kng_fe64_t z2 = fe64_sqr_t(inv_i);
+            kng_fe64_t z3 = fe64_mul_t(z2, inv_i);
+            fe64_to_fe256(&out[i].x, fe64_mul_t(fe64_from_fe256(&in[i].x), z2));
+            fe64_to_fe256(&out[i].y, fe64_mul_t(fe64_from_fe256(&in[i].y), z3));
+            out[i].inf = 0u;
+        }
+    }
+    if (pref != pref_stack) free(pref);
+#else
     kng_fe256_t *zs   = (kng_fe256_t *)malloc(n * sizeof(kng_fe256_t));
     kng_fe256_t *invs = (kng_fe256_t *)malloc(n * sizeof(kng_fe256_t));
     if (!zs || !invs) {
@@ -748,6 +1318,7 @@ void kng_batch_jac_to_affine(kng_affine_t *out, const kng_jac_t *in, size_t n) {
     }
     free(zs);
     free(invs);
+#endif
 }
 
 static void scalar_mul_words(
@@ -762,6 +1333,68 @@ static void scalar_mul_words(
         out->inf = 1u;
         return;
     }
+#if defined(__SIZEOF_INT128__)
+    kng_fe64_t bx = fe64_from_fe256(&base->x);
+    kng_fe64_t by = fe64_from_fe256(&base->y);
+    kng_jac64_t wjac[16];
+    kng_fe64_t wx_aff[16], wy_aff[16], pref[16];
+    wjac[0].x = fe64_zero(); wjac[0].y = fe64_zero(); wjac[0].z = fe64_one(); wjac[0].inf = 1u;
+    wjac[1].x = bx; wjac[1].y = by; wjac[1].z = fe64_one(); wjac[1].inf = 0u;
+    for (int i = 2; i < 16; ++i) {
+        fe64_jac_madd_t(&wjac[i], &wjac[i - 1], bx, by, 0u);
+    }
+    kng_fe64_t bacc = fe64_one();
+    for (int i = 0; i < 16; ++i) {
+        pref[i] = bacc;
+        if (!wjac[i].inf && !fe64_is_zero(wjac[i].z)) bacc = fe64_mul_t(bacc, wjac[i].z);
+    }
+    kng_fe64_t binv = fe64_inv_t(bacc);
+    uint32_t winf[16];
+    for (int i = 15; i >= 0; --i) {
+        if (wjac[i].inf || fe64_is_zero(wjac[i].z)) {
+            wx_aff[i] = fe64_zero();
+            wy_aff[i] = fe64_zero();
+            winf[i] = 1u;
+        } else {
+            kng_fe64_t zi = fe64_mul_t(binv, pref[i]);
+            binv = fe64_mul_t(binv, wjac[i].z);
+            kng_fe64_t z2 = fe64_sqr_t(zi);
+            kng_fe64_t z3 = fe64_mul_t(z2, zi);
+            wx_aff[i] = fe64_mul_t(wjac[i].x, z2);
+            wy_aff[i] = fe64_mul_t(wjac[i].y, z3);
+            winf[i] = 0u;
+        }
+    }
+
+    kng_jac64_t acc = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+    for (int w = n_words - 1; w >= 0; --w) {
+        uint32_t val = words[w];
+        for (int nib_idx = 7; nib_idx >= 0; --nib_idx) {
+            if (!acc.inf) {
+                fe64_jac_double_t(&acc, &acc);
+                fe64_jac_double_t(&acc, &acc);
+                fe64_jac_double_t(&acc, &acc);
+                fe64_jac_double_t(&acc, &acc);
+            }
+            uint32_t nib = (val >> (nib_idx * 4)) & 0xFu;
+            if (nib != 0u) {
+                fe64_jac_madd_t(&acc, &acc, wx_aff[nib], wy_aff[nib], winf[nib]);
+            }
+        }
+    }
+    if (acc.inf || fe64_is_zero(acc.z)) {
+        kng_fe_zero(&out->x);
+        kng_fe_zero(&out->y);
+        out->inf = 1u;
+    } else {
+        kng_fe64_t zi = fe64_inv_t(acc.z);
+        kng_fe64_t z2 = fe64_sqr_t(zi);
+        kng_fe64_t z3 = fe64_mul_t(z2, zi);
+        fe64_to_fe256(&out->x, fe64_mul_t(acc.x, z2));
+        fe64_to_fe256(&out->y, fe64_mul_t(acc.y, z3));
+        out->inf = 0u;
+    }
+#else
     /* 4-bit windowed precomputation */
     kng_jac_t wjac[16];
     kng_affine_t waff[16];
@@ -791,6 +1424,7 @@ static void scalar_mul_words(
         }
     }
     kng_batch_jac_to_affine(out, &acc, 1);
+#endif
 }
 
 void kng_scalar_mul_u256(kng_affine_t *out, const kng_fe256_t *k, const kng_affine_t *base) {

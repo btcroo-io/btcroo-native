@@ -23,11 +23,11 @@ The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — 
 ### 1. Download and verify the latest release
 
 ```bash
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.4/btcroo-native-v0.3.4-linux-x86_64.tar.gz
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.4/SHA256SUMS.txt
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.9/btcroo-native-v0.3.9-linux-x86_64.tar.gz
+curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.3.9/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
-tar -xzf btcroo-native-v0.3.4-linux-x86_64.tar.gz
-cd btcroo-native-v0.3.4-linux-x86_64
+tar -xzf btcroo-native-v0.3.9-linux-x86_64.tar.gz
+cd btcroo-native-v0.3.9-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*
@@ -51,6 +51,13 @@ Replace `YOUR_BTC_ADDRESS` with a Bitcoin mainnet address you control (`bc1...`,
 
 # Multi-GPU dedicated rig (runs all NVIDIA GPUs under one supervisor):
 ./btcroo-native --devices all --address YOUR_BTC_ADDRESS --profile rig --i-accept-rig-mode
+
+# Puzzle #71 P2PKH expanding middle-out key scanner (single or multi-GPU):
+./btcroo-native --puzzle 71 --devices all --bits 71 --middle-out --profile rig --i-accept-rig-mode
+
+# Full-Curve 256-Bit secp256k1 Covariant GLV-6 (mu_6) + Tree-Batched Implicit-y ECDLP engine:
+./btcroo-native glv6 --self-test
+./btcroo-native glv6 --pubkey <66-or-130-hex-pubkey> --devices all
 ```
 
 Press **`Ctrl+C`** at any time to stop cleanly — the client finishes the current slice, flushes points, and saves a CRC32C-verified local checkpoint so progress resumes automatically on the next run.
@@ -92,7 +99,7 @@ docker run --rm --gpus all \
 | `BTCROO_DATA_DIR` | `/data` | Directory passed via `--checkpoint-dir` for checkpoints, `.pending-dps`, and `receipts.jsonl`. |
 
 - **Ephemeral cloud containers:** Cloud GPU containers are ephemeral and lose their local filesystem when stopped or destroyed. Mount `/data` with a named volume (`-v btcroo-data:/data`, which inherits `10001:10001` ownership automatically) or a host bind mount (`mkdir -p "$PWD/btcroo-data"` with `--user "$(id -u):$(id -g)" -v "$PWD/btcroo-data:/data"`, or `chown 10001:10001`) if you want to keep local copies of your signed Ed25519 receipts (`receipts*.jsonl`) and checkpoints across restarts — the pool still credits accepted Distinguished Points to your submitted `BTCROO_ADDRESS` even if the container is destroyed.
-- **Direct CLI flags & graceful stop:** Passing arguments starting with `-` (e.g. `--list-devices`, `--offline-bench 15`, `--selftest`, `--version`, `--help`) invokes `btcroo-native` directly without requiring `BTCROO_ADDRESS`. `docker stop` sends `SIGTERM` to PID 1, which finishes the current `<= 28 ms` slice, saves checkpoints, and flushes staged points before exiting.
+- **Direct CLI flags, subcommands & graceful stop:** Passing arguments starting with `-` (e.g. `--list-devices`, `--offline-bench 15`, `--cpu --offline-bench 15`, `--selftest`, `--version`, `--help`) or subcommands (`p140`, `p71`, `glv6`) invokes `btcroo-native` directly without requiring `BTCROO_ADDRESS`. `docker stop` sends `SIGTERM` to PID 1, which finishes the current `<= 28 ms` slice, saves checkpoints, and flushes staged points before exiting.
 
 ---
 

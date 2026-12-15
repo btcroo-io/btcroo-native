@@ -5,7 +5,7 @@ set -eu
 # --selftest, --offline-bench 15, or custom full flag invocations).
 if [ "$#" -gt 0 ]; then
   case "$1" in
-    -*)
+    -*|p140|puzzle140|p71|puzzle71|glv6|puzzle256)
       exec /usr/local/bin/btcroo-native "$@"
       ;;
   esac

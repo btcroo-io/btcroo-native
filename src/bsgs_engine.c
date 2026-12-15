@@ -1300,8 +1300,8 @@ static inline jac64_t jac64_madd(jac64_t p, aff64_t q) {
 
 static void batch_jac64_to_aff64(aff64_t *out, const jac64_t *in, size_t n) {
     if (n == 0u) return;
-    fe64_t *zs = (fe64_t *)malloc(n * sizeof(fe64_t));
-    fe64_t *invs = (fe64_t *)malloc(n * sizeof(fe64_t));
+    fe64_t *zs = (fe64_t *)calloc(n, sizeof(fe64_t));
+    fe64_t *invs = (fe64_t *)calloc(n, sizeof(fe64_t));
     if (!zs || !invs) {
         free(zs); free(invs);
         for (size_t i = 0u; i < n; ++i) {

@@ -1,9 +1,11 @@
 verify_parity
+btcroo
 btcroo-native-host
 btcroo-native
 btcroo-bsgs
 btcroo-p71
 btcroo-p71-cuda
+btcroo-glv6
 bsgs_p71_bench
 .auto/
 kangaroo-native-host

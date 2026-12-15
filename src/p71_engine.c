@@ -18,14 +18,30 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 #  include <arm_neon.h>
 #  define P71_HAS_NEON 1
 #else
 #  define P71_HAS_NEON 0
 #endif
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#if !defined(P71_FORCE_PORTABLE_TEST) && !P71_HAS_NEON && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#  include <emmintrin.h>
+#  define P71_HAS_SSE2 1
+#else
+#  define P71_HAS_SSE2 0
+#endif
+
+#if !defined(P71_FORCE_PORTABLE_TEST) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#  include <immintrin.h>
+#  define P71_HAS_X86_RUNTIME_SIMD 1
+#else
+#  define P71_HAS_X86_RUNTIME_SIMD 0
+#endif
+
+#define P71_HAS_SIMD4 (P71_HAS_NEON || P71_HAS_SSE2)
+
+#if P71_HAS_NEON && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
 #  define P71_HAS_ARM_SHA2 1
 #else
 #  define P71_HAS_ARM_SHA2 0
@@ -191,19 +207,17 @@ static bool u256_fits_u64(const kng_fe256_t *a, uint64_t *out_v) {
 }
 
 static void u256_shl(kng_fe256_t *out, const kng_fe256_t *a, uint32_t shift) {
+    const kng_fe256_t in = *a;
     kng_fe_zero(out);
     if (shift >= 256u) return;
     uint32_t word_s = shift / 32u;
     uint32_t bit_s  = shift % 32u;
-    for (int i = 7; i >= 0; --i) {
-        uint32_t dst = (uint32_t)i;
-        if (dst < word_s) continue;
-        uint32_t src = dst - word_s;
-        uint32_t val = a->d[src] << bit_s;
-        if (bit_s > 0u && src > 0u) {
-            val |= a->d[src - 1u] >> (32u - bit_s);
+    for (uint32_t src = 0u; src < 8u - word_s; ++src) {
+        uint32_t val = in.d[src] << bit_s;
+        if (bit_s > 0u && src >= 1u && src < 8u) {
+            val |= in.d[src - 1u] >> (32u - bit_s);
         }
-        out->d[dst] = val;
+        out->d[src + word_s] = val;
     }
 }
 
@@ -397,10 +411,19 @@ bool p71_privkey_to_wif(char out_wif[64], const kng_fe256_t *k) {
 }
 
 /* ============================================================================
- * Specialized 33-Byte SHA-256 (ARMv8.2-A Hardware SHA2 + Portable C11)
+ * 4x64 secp256k1 Field / Point Types
  * ============================================================================ */
 
-static const uint32_t P71_SHA256_K[64] = {
+typedef struct { uint64_t v[4]; } p71_fe64_t;
+typedef struct { p71_fe64_t x, y; uint8_t inf; } p71_aff64_t;
+typedef struct { p71_fe64_t x, y, z; uint8_t inf; } p71_jac64_t;
+
+/* ============================================================================
+ * Specialized 33-Byte SHA-256 (ARMv8.2-A HW SHA2 + Unrolled Zero-Spec Scalar)
+ * ============================================================================ */
+
+#if P71_HAS_ARM_SHA2 || P71_HAS_X86_RUNTIME_SIMD
+static const uint32_t P71_SHA256_K[64] __attribute__((aligned(16))) = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -418,7 +441,34 @@ static const uint32_t P71_SHA256_K[64] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 };
+#endif
 
+#if P71_HAS_ARM_SHA2
+static inline void p71_load_pub33_msg_neon(
+    const uint64_t xv[4],
+    uint32_t y_odd,
+    uint32x4_t *m0,
+    uint32x4_t *m1,
+    uint32x4_t *m2,
+    uint32x4_t *m3
+) {
+    const uint32_t x0 = (uint32_t)(xv[3] >> 32), x1 = (uint32_t)(xv[3]);
+    const uint32_t x2 = (uint32_t)(xv[2] >> 32), x3 = (uint32_t)(xv[2]);
+    const uint32_t x4 = (uint32_t)(xv[1] >> 32), x5 = (uint32_t)(xv[1]);
+    const uint32_t x6 = (uint32_t)(xv[0] >> 32), x7 = (uint32_t)(xv[0]);
+    const uint32x4_t v0 = {
+        ((0x02u | (y_odd & 1u)) << 24) | (x0 >> 8),
+        (x0 << 24) | (x1 >> 8), (x1 << 24) | (x2 >> 8), (x2 << 24) | (x3 >> 8)
+    };
+    const uint32x4_t v1 = {
+        (x3 << 24) | (x4 >> 8), (x4 << 24) | (x5 >> 8),
+        (x5 << 24) | (x6 >> 8), (x6 << 24) | (x7 >> 8)
+    };
+    const uint32x4_t v2 = { (x7 << 24) | 0x00800000u, 0u, 0u, 0u };
+    const uint32x4_t v3 = { 0u, 0u, 0u, 0x00000108u };
+    *m0 = v0; *m1 = v1; *m2 = v2; *m3 = v3;
+}
+#endif
 #if !P71_HAS_ARM_SHA2
 static inline uint32_t p71_rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
@@ -432,6 +482,29 @@ static inline uint32_t p71_bswap32(uint32_t x) {
          | ((x & 0xFF0000u) >> 8) | ((x >> 24) & 0xFFu);
 #endif
 }
+
+#define P71_SHA_S0(x) (p71_rotr32((x), 7u) ^ p71_rotr32((x), 18u) ^ ((x) >> 3))
+#define P71_SHA_S1(x) (p71_rotr32((x), 17u) ^ p71_rotr32((x), 19u) ^ ((x) >> 10))
+#define P71_SHA_R(A, B, C, D, E, F, G, H, WI, KI) do { \
+    uint32_t _S1 = p71_rotr32((E), 6u) ^ p71_rotr32((E), 11u) ^ p71_rotr32((E), 25u); \
+    uint32_t _ch = ((G) ^ ((E) & ((F) ^ (G)))); \
+    uint32_t _t1 = (((H) + (KI)) + _S1 + _ch) + (WI); \
+    uint32_t _S0 = p71_rotr32((A), 2u) ^ p71_rotr32((A), 13u) ^ p71_rotr32((A), 22u); \
+    uint32_t _mj = (((A) & ((B) | (C))) | ((B) & (C))); \
+    uint32_t _t2 = _S0 + _mj; \
+    (D) += _t1; \
+    (H) = _t1 + _t2; \
+} while (0)
+#define P71_SHA_R_NOW(A, B, C, D, E, F, G, H, KI) do { \
+    uint32_t _S1 = p71_rotr32((E), 6u) ^ p71_rotr32((E), 11u) ^ p71_rotr32((E), 25u); \
+    uint32_t _ch = ((G) ^ ((E) & ((F) ^ (G)))); \
+    uint32_t _t1 = ((H) + (KI)) + _S1 + _ch; \
+    uint32_t _S0 = p71_rotr32((A), 2u) ^ p71_rotr32((A), 13u) ^ p71_rotr32((A), 22u); \
+    uint32_t _mj = (((A) & ((B) | (C))) | ((B) & (C))); \
+    uint32_t _t2 = _S0 + _mj; \
+    (D) += _t1; \
+    (H) = _t1 + _t2; \
+} while (0)
 #endif
 
 static inline uint32_t p71_rotl32(uint32_t x, uint32_t n) {
@@ -445,110 +518,158 @@ static inline void p71_sha256_pub33_to_le8(
     const uint64_t xv[4],
     uint32_t y_odd
 ) {
-    const uint32_t x0 = (uint32_t)(xv[3] >> 32);
-    const uint32_t x1 = (uint32_t)(xv[3]);
-    const uint32_t x2 = (uint32_t)(xv[2] >> 32);
-    const uint32_t x3 = (uint32_t)(xv[2]);
-    const uint32_t x4 = (uint32_t)(xv[1] >> 32);
-    const uint32_t x5 = (uint32_t)(xv[1]);
-    const uint32_t x6 = (uint32_t)(xv[0] >> 32);
-    const uint32_t x7 = (uint32_t)(xv[0]);
-
-    const uint32_t w0 = ((0x02u | (y_odd & 1u)) << 24) | (x0 >> 8);
-    const uint32_t w1 = (x0 << 24) | (x1 >> 8);
-    const uint32_t w2 = (x1 << 24) | (x2 >> 8);
-    const uint32_t w3 = (x2 << 24) | (x3 >> 8);
-    const uint32_t w4 = (x3 << 24) | (x4 >> 8);
-    const uint32_t w5 = (x4 << 24) | (x5 >> 8);
-    const uint32_t w6 = (x5 << 24) | (x6 >> 8);
-    const uint32_t w7 = (x6 << 24) | (x7 >> 8);
-    const uint32_t w8 = (x7 << 24) | 0x00800000u;
-
 #if P71_HAS_ARM_SHA2
     const uint32x4_t iv0 = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au };
     const uint32x4_t iv1 = { 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
-    uint32x4_t s0 = iv0;
-    uint32x4_t s1 = iv1;
-    uint32x4_t m0 = { w0, w1, w2, w3 };
-    uint32x4_t m1 = { w4, w5, w6, w7 };
-    uint32x4_t m2 = { w8, 0u, 0u, 0u };
-    uint32x4_t m3 = { 0u, 0u, 0u, 0x00000108u };
+    uint32x4_t s0 = iv0, s1 = iv1;
+    uint32x4_t m0, m1, m2, m3;
+    p71_load_pub33_msg_neon(xv, y_odd, &m0, &m1, &m2, &m3);
     uint32x4_t t0, t1, sp;
 
-#define P71_SHA2_R4(M_CUR, K_OFF) \
-    do { \
-        t0 = vaddq_u32((M_CUR), vld1q_u32(P71_SHA256_K + (K_OFF))); \
-        sp = s0; \
-        s0 = vsha256hq_u32(s0, s1, t0); \
-        s1 = vsha256h2q_u32(s1, sp, t0); \
-    } while (0)
+#define P71_SHA2_R4(M_CUR, K_OFF) do { \
+    t0 = vaddq_u32((M_CUR), vld1q_u32(P71_SHA256_K + (K_OFF))); \
+    sp = s0; s0 = vsha256hq_u32(s0, s1, t0); s1 = vsha256h2q_u32(s1, sp, t0); \
+} while (0)
 
-#define P71_SHA2_R4_UPD(M_A, M_B, M_C, M_D, K_OFF) \
-    do { \
-        t0 = vaddq_u32((M_A), vld1q_u32(P71_SHA256_K + (K_OFF))); \
-        t1 = vsha256su0q_u32((M_A), (M_B)); \
-        sp = s0; \
-        s0 = vsha256hq_u32(s0, s1, t0); \
-        s1 = vsha256h2q_u32(s1, sp, t0); \
-        (M_A) = vsha256su1q_u32(t1, (M_C), (M_D)); \
-    } while (0)
+#define P71_SHA2_R4_UPD(M_A, M_B, M_C, M_D, K_OFF) do { \
+    t0 = vaddq_u32((M_A), vld1q_u32(P71_SHA256_K + (K_OFF))); \
+    t1 = vsha256su0q_u32((M_A), (M_B)); \
+    sp = s0; s0 = vsha256hq_u32(s0, s1, t0); s1 = vsha256h2q_u32(s1, sp, t0); \
+    (M_A) = vsha256su1q_u32(t1, (M_C), (M_D)); \
+} while (0)
 
-    P71_SHA2_R4_UPD(m0, m1, m2, m3,  0);
-    P71_SHA2_R4_UPD(m1, m2, m3, m0,  4);
-    P71_SHA2_R4_UPD(m2, m3, m0, m1,  8);
-    P71_SHA2_R4_UPD(m3, m0, m1, m2, 12);
-
-    P71_SHA2_R4_UPD(m0, m1, m2, m3, 16);
-    P71_SHA2_R4_UPD(m1, m2, m3, m0, 20);
-    P71_SHA2_R4_UPD(m2, m3, m0, m1, 24);
-    P71_SHA2_R4_UPD(m3, m0, m1, m2, 28);
-
-    P71_SHA2_R4_UPD(m0, m1, m2, m3, 32);
-    P71_SHA2_R4_UPD(m1, m2, m3, m0, 36);
-    P71_SHA2_R4_UPD(m2, m3, m0, m1, 40);
-    P71_SHA2_R4_UPD(m3, m0, m1, m2, 44);
-
-    P71_SHA2_R4(m0, 48);
-    P71_SHA2_R4(m1, 52);
-    P71_SHA2_R4(m2, 56);
-    P71_SHA2_R4(m3, 60);
+    P71_SHA2_R4_UPD(m0, m1, m2, m3,  0); P71_SHA2_R4_UPD(m1, m2, m3, m0,  4);
+    P71_SHA2_R4_UPD(m2, m3, m0, m1,  8); P71_SHA2_R4_UPD(m3, m0, m1, m2, 12);
+    P71_SHA2_R4_UPD(m0, m1, m2, m3, 16); P71_SHA2_R4_UPD(m1, m2, m3, m0, 20);
+    P71_SHA2_R4_UPD(m2, m3, m0, m1, 24); P71_SHA2_R4_UPD(m3, m0, m1, m2, 28);
+    P71_SHA2_R4_UPD(m0, m1, m2, m3, 32); P71_SHA2_R4_UPD(m1, m2, m3, m0, 36);
+    P71_SHA2_R4_UPD(m2, m3, m0, m1, 40); P71_SHA2_R4_UPD(m3, m0, m1, m2, 44);
+    P71_SHA2_R4(m0, 48); P71_SHA2_R4(m1, 52); P71_SHA2_R4(m2, 56); P71_SHA2_R4(m3, 60);
 
 #undef P71_SHA2_R4
 #undef P71_SHA2_R4_UPD
 
     s0 = vaddq_u32(s0, iv0);
     s1 = vaddq_u32(s1, iv1);
-    /* Byte-swap each 32-bit BE SHA-256 word to LE word for RIPEMD-160 */
     s0 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(s0)));
     s1 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(s1)));
     vst1q_u32(out_le,      s0);
     vst1q_u32(out_le + 4u, s1);
 #else
-    uint32_t w[64];
-    w[0] = w0; w[1] = w1; w[2] = w2; w[3] = w3;
-    w[4] = w4; w[5] = w5; w[6] = w6; w[7] = w7;
-    w[8] = w8;
-    w[9] = 0u; w[10] = 0u; w[11] = 0u; w[12] = 0u; w[13] = 0u; w[14] = 0u;
-    w[15] = 0x00000108u;
-    for (int i = 16; i < 64; ++i) {
-        uint32_t w15 = w[i - 15];
-        uint32_t w2v = w[i - 2];
-        uint32_t s0  = p71_rotr32(w15, 7u) ^ p71_rotr32(w15, 18u) ^ (w15 >> 3);
-        uint32_t s1  = p71_rotr32(w2v, 17u) ^ p71_rotr32(w2v, 19u) ^ (w2v >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au;
-    uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = p71_rotr32(e, 6u) ^ p71_rotr32(e, 11u) ^ p71_rotr32(e, 25u);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + P71_SHA256_K[i] + w[i];
-        uint32_t S0 = p71_rotr32(a, 2u) ^ p71_rotr32(a, 13u) ^ p71_rotr32(a, 22u);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
+    const uint32_t x0 = (uint32_t)(xv[3] >> 32), x1 = (uint32_t)(xv[3]);
+    const uint32_t x2 = (uint32_t)(xv[2] >> 32), x3 = (uint32_t)(xv[2]);
+    const uint32_t x4 = (uint32_t)(xv[1] >> 32), x5 = (uint32_t)(xv[1]);
+    const uint32_t x6 = (uint32_t)(xv[0] >> 32), x7 = (uint32_t)(xv[0]);
+
+    uint32_t w0 = ((0x02u | (y_odd & 1u)) << 24) | (x0 >> 8);
+    uint32_t w1 = (x0 << 24) | (x1 >> 8);
+    uint32_t w2 = (x1 << 24) | (x2 >> 8);
+    uint32_t w3 = (x2 << 24) | (x3 >> 8);
+    uint32_t w4 = (x3 << 24) | (x4 >> 8);
+    uint32_t w5 = (x4 << 24) | (x5 >> 8);
+    uint32_t w6 = (x5 << 24) | (x6 >> 8);
+    uint32_t w7 = (x6 << 24) | (x7 >> 8);
+    uint32_t w8 = (x7 << 24) | 0x00800000u;
+
+    /* Round 0: compile-time constant IV collapse (2 adds total) */
+    const uint32_t r0_s1  = p71_rotr32(0x510e527fu, 6u) ^ p71_rotr32(0x510e527fu, 11u) ^ p71_rotr32(0x510e527fu, 25u);
+    const uint32_t r0_ch  = 0x1f83d9abu ^ (0x510e527fu & (0x9b05688cu ^ 0x1f83d9abu));
+    const uint32_t r0_t1c = 0x5be0cd19u + r0_s1 + r0_ch + 0x428a2f98u;
+    const uint32_t r0_s0  = p71_rotr32(0x6a09e667u, 2u) ^ p71_rotr32(0x6a09e667u, 13u) ^ p71_rotr32(0x6a09e667u, 22u);
+    const uint32_t r0_mj  = (0x6a09e667u & (0xbb67ae85u | 0x3c6ef372u)) | (0xbb67ae85u & 0x3c6ef372u);
+    const uint32_t r0_t2c = r0_s0 + r0_mj;
+
+    uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u;
+    uint32_t d = (0xa54ff53au + r0_t1c) + w0;
+    uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu;
+    uint32_t h = (r0_t1c + r0_t2c) + w0;
+
+    /* Rounds 1..15: drops W[9..14]=0, folds W[15]=0x108 */
+    P71_SHA_R(h, a, b, c, d, e, f, g, w1, 0x71374491u);
+    P71_SHA_R(g, h, a, b, c, d, e, f, w2, 0xb5c0fbcfu);
+    P71_SHA_R(f, g, h, a, b, c, d, e, w3, 0xe9b5dba5u);
+    P71_SHA_R(e, f, g, h, a, b, c, d, w4, 0x3956c25bu);
+    P71_SHA_R(d, e, f, g, h, a, b, c, w5, 0x59f111f1u);
+    P71_SHA_R(c, d, e, f, g, h, a, b, w6, 0x923f82a4u);
+    P71_SHA_R(b, c, d, e, f, g, h, a, w7, 0xab1c5ed5u);
+    P71_SHA_R(a, b, c, d, e, f, g, h, w8, 0xd807aa98u);
+    P71_SHA_R_NOW(h, a, b, c, d, e, f, g, 0x12835b01u);
+    P71_SHA_R_NOW(g, h, a, b, c, d, e, f, 0x243185beu);
+    P71_SHA_R_NOW(f, g, h, a, b, c, d, e, 0x550c7dc3u);
+    P71_SHA_R_NOW(e, f, g, h, a, b, c, d, 0x72be5d74u);
+    P71_SHA_R_NOW(d, e, f, g, h, a, b, c, 0x80deb1feu);
+    P71_SHA_R_NOW(c, d, e, f, g, h, a, b, 0x9bdc06a7u);
+    P71_SHA_R_NOW(b, c, d, e, f, g, h, a, 0xc19bf174u + 0x00000108u);
+
+    /* Rounds 16..31: 16-register expansion eliminating W[9..14]=0 and folding W[15]=0x108 */
+    w0 += P71_SHA_S0(w1);
+    P71_SHA_R(a, b, c, d, e, f, g, h, w0, 0xe49b69c1u);
+    w1 += P71_SHA_S0(w2) + P71_SHA_S1(0x00000108u);
+    P71_SHA_R(h, a, b, c, d, e, f, g, w1, 0xefbe4786u);
+    w2 += P71_SHA_S0(w3) + P71_SHA_S1(w0);
+    P71_SHA_R(g, h, a, b, c, d, e, f, w2, 0x0fc19dc6u);
+    w3 += P71_SHA_S0(w4) + P71_SHA_S1(w1);
+    P71_SHA_R(f, g, h, a, b, c, d, e, w3, 0x240ca1ccu);
+    w4 += P71_SHA_S0(w5) + P71_SHA_S1(w2);
+    P71_SHA_R(e, f, g, h, a, b, c, d, w4, 0x2de92c6fu);
+    w5 += P71_SHA_S0(w6) + P71_SHA_S1(w3);
+    P71_SHA_R(d, e, f, g, h, a, b, c, w5, 0x4a7484aau);
+    w6 += P71_SHA_S0(w7) + 0x00000108u + P71_SHA_S1(w4);
+    P71_SHA_R(c, d, e, f, g, h, a, b, w6, 0x5cb0a9dcu);
+    w7 += P71_SHA_S0(w8) + w0 + P71_SHA_S1(w5);
+    P71_SHA_R(b, c, d, e, f, g, h, a, w7, 0x76f988dau);
+    w8 += w1 + P71_SHA_S1(w6);
+    P71_SHA_R(a, b, c, d, e, f, g, h, w8, 0x983e5152u);
+    uint32_t w9  = w2 + P71_SHA_S1(w7);
+    P71_SHA_R(h, a, b, c, d, e, f, g, w9,  0xa831c66du);
+    uint32_t w10 = w3 + P71_SHA_S1(w8);
+    P71_SHA_R(g, h, a, b, c, d, e, f, w10, 0xb00327c8u);
+    uint32_t w11 = w4 + P71_SHA_S1(w9);
+    P71_SHA_R(f, g, h, a, b, c, d, e, w11, 0xbf597fc7u);
+    uint32_t w12 = w5 + P71_SHA_S1(w10);
+    P71_SHA_R(e, f, g, h, a, b, c, d, w12, 0xc6e00bf3u);
+    uint32_t w13 = w6 + P71_SHA_S1(w11);
+    P71_SHA_R(d, e, f, g, h, a, b, c, w13, 0xd5a79147u);
+    uint32_t w14 = P71_SHA_S0(0x00000108u) + w7 + P71_SHA_S1(w12);
+    P71_SHA_R(c, d, e, f, g, h, a, b, w14, 0x06ca6351u);
+    uint32_t w15 = 0x00000108u + P71_SHA_S0(w0) + w8 + P71_SHA_S1(w13);
+    P71_SHA_R(b, c, d, e, f, g, h, a, w15, 0x14292967u);
+
+    /* Rounds 32..63: unrolled 16-register schedule ring */
+    w0  += P71_SHA_S0(w1)  + w9  + P71_SHA_S1(w14); P71_SHA_R(a, b, c, d, e, f, g, h, w0,  0x27b70a85u);
+    w1  += P71_SHA_S0(w2)  + w10 + P71_SHA_S1(w15); P71_SHA_R(h, a, b, c, d, e, f, g, w1,  0x2e1b2138u);
+    w2  += P71_SHA_S0(w3)  + w11 + P71_SHA_S1(w0);  P71_SHA_R(g, h, a, b, c, d, e, f, w2,  0x4d2c6dfcu);
+    w3  += P71_SHA_S0(w4)  + w12 + P71_SHA_S1(w1);  P71_SHA_R(f, g, h, a, b, c, d, e, w3,  0x53380d13u);
+    w4  += P71_SHA_S0(w5)  + w13 + P71_SHA_S1(w2);  P71_SHA_R(e, f, g, h, a, b, c, d, w4,  0x650a7354u);
+    w5  += P71_SHA_S0(w6)  + w14 + P71_SHA_S1(w3);  P71_SHA_R(d, e, f, g, h, a, b, c, w5,  0x766a0abbu);
+    w6  += P71_SHA_S0(w7)  + w15 + P71_SHA_S1(w4);  P71_SHA_R(c, d, e, f, g, h, a, b, w6,  0x81c2c92eu);
+    w7  += P71_SHA_S0(w8)  + w0  + P71_SHA_S1(w5);  P71_SHA_R(b, c, d, e, f, g, h, a, w7,  0x92722c85u);
+    w8  += P71_SHA_S0(w9)  + w1  + P71_SHA_S1(w6);  P71_SHA_R(a, b, c, d, e, f, g, h, w8,  0xa2bfe8a1u);
+    w9  += P71_SHA_S0(w10) + w2  + P71_SHA_S1(w7);  P71_SHA_R(h, a, b, c, d, e, f, g, w9,  0xa81a664bu);
+    w10 += P71_SHA_S0(w11) + w3  + P71_SHA_S1(w8);  P71_SHA_R(g, h, a, b, c, d, e, f, w10, 0xc24b8b70u);
+    w11 += P71_SHA_S0(w12) + w4  + P71_SHA_S1(w9);  P71_SHA_R(f, g, h, a, b, c, d, e, w11, 0xc76c51a3u);
+    w12 += P71_SHA_S0(w13) + w5  + P71_SHA_S1(w10); P71_SHA_R(e, f, g, h, a, b, c, d, w12, 0xd192e819u);
+    w13 += P71_SHA_S0(w14) + w6  + P71_SHA_S1(w11); P71_SHA_R(d, e, f, g, h, a, b, c, w13, 0xd6990624u);
+    w14 += P71_SHA_S0(w15) + w7  + P71_SHA_S1(w12); P71_SHA_R(c, d, e, f, g, h, a, b, w14, 0xf40e3585u);
+    w15 += P71_SHA_S0(w0)  + w8  + P71_SHA_S1(w13); P71_SHA_R(b, c, d, e, f, g, h, a, w15, 0x106aa070u);
+
+    w0  += P71_SHA_S0(w1)  + w9  + P71_SHA_S1(w14); P71_SHA_R(a, b, c, d, e, f, g, h, w0,  0x19a4c116u);
+    w1  += P71_SHA_S0(w2)  + w10 + P71_SHA_S1(w15); P71_SHA_R(h, a, b, c, d, e, f, g, w1,  0x1e376c08u);
+    w2  += P71_SHA_S0(w3)  + w11 + P71_SHA_S1(w0);  P71_SHA_R(g, h, a, b, c, d, e, f, w2,  0x2748774cu);
+    w3  += P71_SHA_S0(w4)  + w12 + P71_SHA_S1(w1);  P71_SHA_R(f, g, h, a, b, c, d, e, w3,  0x34b0bcb5u);
+    w4  += P71_SHA_S0(w5)  + w13 + P71_SHA_S1(w2);  P71_SHA_R(e, f, g, h, a, b, c, d, w4,  0x391c0cb3u);
+    w5  += P71_SHA_S0(w6)  + w14 + P71_SHA_S1(w3);  P71_SHA_R(d, e, f, g, h, a, b, c, w5,  0x4ed8aa4au);
+    w6  += P71_SHA_S0(w7)  + w15 + P71_SHA_S1(w4);  P71_SHA_R(c, d, e, f, g, h, a, b, w6,  0x5b9cca4fu);
+    w7  += P71_SHA_S0(w8)  + w0  + P71_SHA_S1(w5);  P71_SHA_R(b, c, d, e, f, g, h, a, w7,  0x682e6ff3u);
+    w8  += P71_SHA_S0(w9)  + w1  + P71_SHA_S1(w6);  P71_SHA_R(a, b, c, d, e, f, g, h, w8,  0x748f82eeu);
+    w9  += P71_SHA_S0(w10) + w2  + P71_SHA_S1(w7);  P71_SHA_R(h, a, b, c, d, e, f, g, w9,  0x78a5636fu);
+    w10 += P71_SHA_S0(w11) + w3  + P71_SHA_S1(w8);  P71_SHA_R(g, h, a, b, c, d, e, f, w10, 0x84c87814u);
+    w11 += P71_SHA_S0(w12) + w4  + P71_SHA_S1(w9);  P71_SHA_R(f, g, h, a, b, c, d, e, w11, 0x8cc70208u);
+    w12 += P71_SHA_S0(w13) + w5  + P71_SHA_S1(w10); P71_SHA_R(e, f, g, h, a, b, c, d, w12, 0x90befffau);
+    w13 += P71_SHA_S0(w14) + w6  + P71_SHA_S1(w11); P71_SHA_R(d, e, f, g, h, a, b, c, w13, 0xa4506cebu);
+    w14 += P71_SHA_S0(w15) + w7  + P71_SHA_S1(w12); P71_SHA_R(c, d, e, f, g, h, a, b, w14, 0xbef9a3f7u);
+    w15 += P71_SHA_S0(w0)  + w8  + P71_SHA_S1(w13); P71_SHA_R(b, c, d, e, f, g, h, a, w15, 0xc67178f2u);
+
     out_le[0] = p71_bswap32(0x6a09e667u + a);
     out_le[1] = p71_bswap32(0xbb67ae85u + b);
     out_le[2] = p71_bswap32(0x3c6ef372u + c);
@@ -559,6 +680,324 @@ static inline void p71_sha256_pub33_to_le8(
     out_le[7] = p71_bswap32(0x5be0cd19u + h);
 #endif
 }
+
+#if !P71_HAS_ARM_SHA2
+/* 2-way scalar interleaved unrolled 16-register zero-schedule Round-0-collapsed 33-byte SHA-256 */
+static inline void p71_sha256_x2_pub33_to_le8(
+    uint32_t out0[8],
+    uint32_t out1[8],
+    const uint64_t xv0[4],
+    uint32_t y0,
+    const uint64_t xv1[4],
+    uint32_t y1
+) {
+    const uint32_t ax0 = (uint32_t)(xv0[3] >> 32), ax1 = (uint32_t)(xv0[3]);
+    const uint32_t ax2 = (uint32_t)(xv0[2] >> 32), ax3 = (uint32_t)(xv0[2]);
+    const uint32_t ax4 = (uint32_t)(xv0[1] >> 32), ax5 = (uint32_t)(xv0[1]);
+    const uint32_t ax6 = (uint32_t)(xv0[0] >> 32), ax7 = (uint32_t)(xv0[0]);
+    uint32_t wa0 = ((0x02u | (y0 & 1u)) << 24) | (ax0 >> 8);
+    uint32_t wa1 = (ax0 << 24) | (ax1 >> 8), wa2 = (ax1 << 24) | (ax2 >> 8);
+    uint32_t wa3 = (ax2 << 24) | (ax3 >> 8), wa4 = (ax3 << 24) | (ax4 >> 8);
+    uint32_t wa5 = (ax4 << 24) | (ax5 >> 8), wa6 = (ax5 << 24) | (ax6 >> 8);
+    uint32_t wa7 = (ax6 << 24) | (ax7 >> 8), wa8 = (ax7 << 24) | 0x00800000u;
+
+    const uint32_t bx0 = (uint32_t)(xv1[3] >> 32), bx1 = (uint32_t)(xv1[3]);
+    const uint32_t bx2 = (uint32_t)(xv1[2] >> 32), bx3 = (uint32_t)(xv1[2]);
+    const uint32_t bx4 = (uint32_t)(xv1[1] >> 32), bx5 = (uint32_t)(xv1[1]);
+    const uint32_t bx6 = (uint32_t)(xv1[0] >> 32), bx7 = (uint32_t)(xv1[0]);
+    uint32_t wb0 = ((0x02u | (y1 & 1u)) << 24) | (bx0 >> 8);
+    uint32_t wb1 = (bx0 << 24) | (bx1 >> 8), wb2 = (bx1 << 24) | (bx2 >> 8);
+    uint32_t wb3 = (bx2 << 24) | (bx3 >> 8), wb4 = (bx3 << 24) | (bx4 >> 8);
+    uint32_t wb5 = (bx4 << 24) | (bx5 >> 8), wb6 = (bx5 << 24) | (bx6 >> 8);
+    uint32_t wb7 = (bx6 << 24) | (bx7 >> 8), wb8 = (bx7 << 24) | 0x00800000u;
+
+    const uint32_t r0_s1  = p71_rotr32(0x510e527fu, 6u) ^ p71_rotr32(0x510e527fu, 11u) ^ p71_rotr32(0x510e527fu, 25u);
+    const uint32_t r0_ch  = 0x1f83d9abu ^ (0x510e527fu & (0x9b05688cu ^ 0x1f83d9abu));
+    const uint32_t r0_t1c = 0x5be0cd19u + r0_s1 + r0_ch + 0x428a2f98u;
+    const uint32_t r0_s0  = p71_rotr32(0x6a09e667u, 2u) ^ p71_rotr32(0x6a09e667u, 13u) ^ p71_rotr32(0x6a09e667u, 22u);
+    const uint32_t r0_mj  = (0x6a09e667u & (0xbb67ae85u | 0x3c6ef372u)) | (0xbb67ae85u & 0x3c6ef372u);
+    const uint32_t r0_t2c = r0_s0 + r0_mj;
+
+    uint32_t a0 = 0x6a09e667u, b0 = 0xbb67ae85u, c0 = 0x3c6ef372u, d0 = (0xa54ff53au + r0_t1c) + wa0;
+    uint32_t e0 = 0x510e527fu, f0 = 0x9b05688cu, g0 = 0x1f83d9abu, h0 = (r0_t1c + r0_t2c) + wa0;
+    uint32_t a1 = 0x6a09e667u, b1 = 0xbb67ae85u, c1 = 0x3c6ef372u, d1 = (0xa54ff53au + r0_t1c) + wb0;
+    uint32_t e1 = 0x510e527fu, f1 = 0x9b05688cu, g1 = 0x1f83d9abu, h1 = (r0_t1c + r0_t2c) + wb0;
+
+#define P71_SHA_R2(A, B, C, D, E, F, G, H, W0, W1, KI) do { \
+    P71_SHA_R(A##0, B##0, C##0, D##0, E##0, F##0, G##0, H##0, (W0), (KI)); \
+    P71_SHA_R(A##1, B##1, C##1, D##1, E##1, F##1, G##1, H##1, (W1), (KI)); \
+} while (0)
+#define P71_SHA_R2_NOW(A, B, C, D, E, F, G, H, KI) do { \
+    P71_SHA_R_NOW(A##0, B##0, C##0, D##0, E##0, F##0, G##0, H##0, (KI)); \
+    P71_SHA_R_NOW(A##1, B##1, C##1, D##1, E##1, F##1, G##1, H##1, (KI)); \
+} while (0)
+
+    P71_SHA_R2(h, a, b, c, d, e, f, g, wa1, wb1, 0x71374491u);
+    P71_SHA_R2(g, h, a, b, c, d, e, f, wa2, wb2, 0xb5c0fbcfu);
+    P71_SHA_R2(f, g, h, a, b, c, d, e, wa3, wb3, 0xe9b5dba5u);
+    P71_SHA_R2(e, f, g, h, a, b, c, d, wa4, wb4, 0x3956c25bu);
+    P71_SHA_R2(d, e, f, g, h, a, b, c, wa5, wb5, 0x59f111f1u);
+    P71_SHA_R2(c, d, e, f, g, h, a, b, wa6, wb6, 0x923f82a4u);
+    P71_SHA_R2(b, c, d, e, f, g, h, a, wa7, wb7, 0xab1c5ed5u);
+    P71_SHA_R2(a, b, c, d, e, f, g, h, wa8, wb8, 0xd807aa98u);
+    P71_SHA_R2_NOW(h, a, b, c, d, e, f, g, 0x12835b01u);
+    P71_SHA_R2_NOW(g, h, a, b, c, d, e, f, 0x243185beu);
+    P71_SHA_R2_NOW(f, g, h, a, b, c, d, e, 0x550c7dc3u);
+    P71_SHA_R2_NOW(e, f, g, h, a, b, c, d, 0x72be5d74u);
+    P71_SHA_R2_NOW(d, e, f, g, h, a, b, c, 0x80deb1feu);
+    P71_SHA_R2_NOW(c, d, e, f, g, h, a, b, 0x9bdc06a7u);
+    P71_SHA_R2_NOW(b, c, d, e, f, g, h, a, 0xc19bf174u + 0x00000108u);
+
+    wa0 += P71_SHA_S0(wa1); wb0 += P71_SHA_S0(wb1);
+    P71_SHA_R2(a, b, c, d, e, f, g, h, wa0, wb0, 0xe49b69c1u);
+    wa1 += P71_SHA_S0(wa2) + P71_SHA_S1(0x00000108u); wb1 += P71_SHA_S0(wb2) + P71_SHA_S1(0x00000108u);
+    P71_SHA_R2(h, a, b, c, d, e, f, g, wa1, wb1, 0xefbe4786u);
+    wa2 += P71_SHA_S0(wa3) + P71_SHA_S1(wa0); wb2 += P71_SHA_S0(wb3) + P71_SHA_S1(wb0);
+    P71_SHA_R2(g, h, a, b, c, d, e, f, wa2, wb2, 0x0fc19dc6u);
+    wa3 += P71_SHA_S0(wa4) + P71_SHA_S1(wa1); wb3 += P71_SHA_S0(wb4) + P71_SHA_S1(wb1);
+    P71_SHA_R2(f, g, h, a, b, c, d, e, wa3, wb3, 0x240ca1ccu);
+    wa4 += P71_SHA_S0(wa5) + P71_SHA_S1(wa2); wb4 += P71_SHA_S0(wb5) + P71_SHA_S1(wb2);
+    P71_SHA_R2(e, f, g, h, a, b, c, d, wa4, wb4, 0x2de92c6fu);
+    wa5 += P71_SHA_S0(wa6) + P71_SHA_S1(wa3); wb5 += P71_SHA_S0(wb6) + P71_SHA_S1(wb3);
+    P71_SHA_R2(d, e, f, g, h, a, b, c, wa5, wb5, 0x4a7484aau);
+    wa6 += P71_SHA_S0(wa7) + 0x00000108u + P71_SHA_S1(wa4); wb6 += P71_SHA_S0(wb7) + 0x00000108u + P71_SHA_S1(wb4);
+    P71_SHA_R2(c, d, e, f, g, h, a, b, wa6, wb6, 0x5cb0a9dcu);
+    wa7 += P71_SHA_S0(wa8) + wa0 + P71_SHA_S1(wa5); wb7 += P71_SHA_S0(wb8) + wb0 + P71_SHA_S1(wb5);
+    P71_SHA_R2(b, c, d, e, f, g, h, a, wa7, wb7, 0x76f988dau);
+    wa8 += wa1 + P71_SHA_S1(wa6); wb8 += wb1 + P71_SHA_S1(wb6);
+    P71_SHA_R2(a, b, c, d, e, f, g, h, wa8, wb8, 0x983e5152u);
+    uint32_t wa9  = wa2 + P71_SHA_S1(wa7),  wb9  = wb2 + P71_SHA_S1(wb7);
+    P71_SHA_R2(h, a, b, c, d, e, f, g, wa9,  wb9,  0xa831c66du);
+    uint32_t wa10 = wa3 + P71_SHA_S1(wa8),  wb10 = wb3 + P71_SHA_S1(wb8);
+    P71_SHA_R2(g, h, a, b, c, d, e, f, wa10, wb10, 0xb00327c8u);
+    uint32_t wa11 = wa4 + P71_SHA_S1(wa9),  wb11 = wb4 + P71_SHA_S1(wb9);
+    P71_SHA_R2(f, g, h, a, b, c, d, e, wa11, wb11, 0xbf597fc7u);
+    uint32_t wa12 = wa5 + P71_SHA_S1(wa10), wb12 = wb5 + P71_SHA_S1(wb10);
+    P71_SHA_R2(e, f, g, h, a, b, c, d, wa12, wb12, 0xc6e00bf3u);
+    uint32_t wa13 = wa6 + P71_SHA_S1(wa11), wb13 = wb6 + P71_SHA_S1(wb11);
+    P71_SHA_R2(d, e, f, g, h, a, b, c, wa13, wb13, 0xd5a79147u);
+    uint32_t wa14 = P71_SHA_S0(0x00000108u) + wa7 + P71_SHA_S1(wa12);
+    uint32_t wb14 = P71_SHA_S0(0x00000108u) + wb7 + P71_SHA_S1(wb12);
+    P71_SHA_R2(c, d, e, f, g, h, a, b, wa14, wb14, 0x06ca6351u);
+    uint32_t wa15 = 0x00000108u + P71_SHA_S0(wa0) + wa8 + P71_SHA_S1(wa13);
+    uint32_t wb15 = 0x00000108u + P71_SHA_S0(wb0) + wb8 + P71_SHA_S1(wb13);
+    P71_SHA_R2(b, c, d, e, f, g, h, a, wa15, wb15, 0x14292967u);
+
+    wa0  += P71_SHA_S0(wa1)  + wa9  + P71_SHA_S1(wa14); wb0  += P71_SHA_S0(wb1)  + wb9  + P71_SHA_S1(wb14); P71_SHA_R2(a, b, c, d, e, f, g, h, wa0,  wb0,  0x27b70a85u);
+    wa1  += P71_SHA_S0(wa2)  + wa10 + P71_SHA_S1(wa15); wb1  += P71_SHA_S0(wb2)  + wb10 + P71_SHA_S1(wb15); P71_SHA_R2(h, a, b, c, d, e, f, g, wa1,  wb1,  0x2e1b2138u);
+    wa2  += P71_SHA_S0(wa3)  + wa11 + P71_SHA_S1(wa0);  wb2  += P71_SHA_S0(wb3)  + wb11 + P71_SHA_S1(wb0);  P71_SHA_R2(g, h, a, b, c, d, e, f, wa2,  wb2,  0x4d2c6dfcu);
+    wa3  += P71_SHA_S0(wa4)  + wa12 + P71_SHA_S1(wa1);  wb3  += P71_SHA_S0(wb4)  + wb12 + P71_SHA_S1(wb1);  P71_SHA_R2(f, g, h, a, b, c, d, e, wa3,  wb3,  0x53380d13u);
+    wa4  += P71_SHA_S0(wa5)  + wa13 + P71_SHA_S1(wa2);  wb4  += P71_SHA_S0(wb5)  + wb13 + P71_SHA_S1(wb2);  P71_SHA_R2(e, f, g, h, a, b, c, d, wa4,  wb4,  0x650a7354u);
+    wa5  += P71_SHA_S0(wa6)  + wa14 + P71_SHA_S1(wa3);  wb5  += P71_SHA_S0(wb6)  + wb14 + P71_SHA_S1(wb3);  P71_SHA_R2(d, e, f, g, h, a, b, c, wa5,  wb5,  0x766a0abbu);
+    wa6  += P71_SHA_S0(wa7)  + wa15 + P71_SHA_S1(wa4);  wb6  += P71_SHA_S0(wb7)  + wb15 + P71_SHA_S1(wb4);  P71_SHA_R2(c, d, e, f, g, h, a, b, wa6,  wb6,  0x81c2c92eu);
+    wa7  += P71_SHA_S0(wa8)  + wa0  + P71_SHA_S1(wa5);  wb7  += P71_SHA_S0(wb8)  + wb0  + P71_SHA_S1(wb5);  P71_SHA_R2(b, c, d, e, f, g, h, a, wa7,  wb7,  0x92722c85u);
+    wa8  += P71_SHA_S0(wa9)  + wa1  + P71_SHA_S1(wa6);  wb8  += P71_SHA_S0(wb9)  + wb1  + P71_SHA_S1(wb6);  P71_SHA_R2(a, b, c, d, e, f, g, h, wa8,  wb8,  0xa2bfe8a1u);
+    wa9  += P71_SHA_S0(wa10) + wa2  + P71_SHA_S1(wa7);  wb9  += P71_SHA_S0(wb10) + wb2  + P71_SHA_S1(wb7);  P71_SHA_R2(h, a, b, c, d, e, f, g, wa9,  wb9,  0xa81a664bu);
+    wa10 += P71_SHA_S0(wa11) + wa3  + P71_SHA_S1(wa8);  wb10 += P71_SHA_S0(wb11) + wb3  + P71_SHA_S1(wb8);  P71_SHA_R2(g, h, a, b, c, d, e, f, wa10, wb10, 0xc24b8b70u);
+    wa11 += P71_SHA_S0(wa12) + wa4  + P71_SHA_S1(wa9);  wb11 += P71_SHA_S0(wb12) + wb4  + P71_SHA_S1(wb9);  P71_SHA_R2(f, g, h, a, b, c, d, e, wa11, wb11, 0xc76c51a3u);
+    wa12 += P71_SHA_S0(wa13) + wa5  + P71_SHA_S1(wa10); wb12 += P71_SHA_S0(wb13) + wb5  + P71_SHA_S1(wb10); P71_SHA_R2(e, f, g, h, a, b, c, d, wa12, wb12, 0xd192e819u);
+    wa13 += P71_SHA_S0(wa14) + wa6  + P71_SHA_S1(wa11); wb13 += P71_SHA_S0(wb14) + wb6  + P71_SHA_S1(wb11); P71_SHA_R2(d, e, f, g, h, a, b, c, wa13, wb13, 0xd6990624u);
+    wa14 += P71_SHA_S0(wa15) + wa7  + P71_SHA_S1(wa12); wb14 += P71_SHA_S0(wb15) + wb7  + P71_SHA_S1(wb12); P71_SHA_R2(c, d, e, f, g, h, a, b, wa14, wb14, 0xf40e3585u);
+    wa15 += P71_SHA_S0(wa0)  + wa8  + P71_SHA_S1(wa13); wb15 += P71_SHA_S0(wb0)  + wb8  + P71_SHA_S1(wb13); P71_SHA_R2(b, c, d, e, f, g, h, a, wa15, wb15, 0x106aa070u);
+
+    wa0  += P71_SHA_S0(wa1)  + wa9  + P71_SHA_S1(wa14); wb0  += P71_SHA_S0(wb1)  + wb9  + P71_SHA_S1(wb14); P71_SHA_R2(a, b, c, d, e, f, g, h, wa0,  wb0,  0x19a4c116u);
+    wa1  += P71_SHA_S0(wa2)  + wa10 + P71_SHA_S1(wa15); wb1  += P71_SHA_S0(wb2)  + wb10 + P71_SHA_S1(wb15); P71_SHA_R2(h, a, b, c, d, e, f, g, wa1,  wb1,  0x1e376c08u);
+    wa2  += P71_SHA_S0(wa3)  + wa11 + P71_SHA_S1(wa0);  wb2  += P71_SHA_S0(wb3)  + wb11 + P71_SHA_S1(wb0);  P71_SHA_R2(g, h, a, b, c, d, e, f, wa2,  wb2,  0x2748774cu);
+    wa3  += P71_SHA_S0(wa4)  + wa12 + P71_SHA_S1(wa1);  wb3  += P71_SHA_S0(wb4)  + wb12 + P71_SHA_S1(wb1);  P71_SHA_R2(f, g, h, a, b, c, d, e, wa3,  wb3,  0x34b0bcb5u);
+    wa4  += P71_SHA_S0(wa5)  + wa13 + P71_SHA_S1(wa2);  wb4  += P71_SHA_S0(wb5)  + wb13 + P71_SHA_S1(wb2);  P71_SHA_R2(e, f, g, h, a, b, c, d, wa4,  wb4,  0x391c0cb3u);
+    wa5  += P71_SHA_S0(wa6)  + wa14 + P71_SHA_S1(wa3);  wb5  += P71_SHA_S0(wb6)  + wb14 + P71_SHA_S1(wb3);  P71_SHA_R2(d, e, f, g, h, a, b, c, wa5,  wb5,  0x4ed8aa4au);
+    wa6  += P71_SHA_S0(wa7)  + wa15 + P71_SHA_S1(wa4);  wb6  += P71_SHA_S0(wb7)  + wb15 + P71_SHA_S1(wb4);  P71_SHA_R2(c, d, e, f, g, h, a, b, wa6,  wb6,  0x5b9cca4fu);
+    wa7  += P71_SHA_S0(wa8)  + wa0  + P71_SHA_S1(wa5);  wb7  += P71_SHA_S0(wb8)  + wb0  + P71_SHA_S1(wb5);  P71_SHA_R2(b, c, d, e, f, g, h, a, wa7,  wb7,  0x682e6ff3u);
+    wa8  += P71_SHA_S0(wa9)  + wa1  + P71_SHA_S1(wa6);  wb8  += P71_SHA_S0(wb9)  + wb1  + P71_SHA_S1(wb6);  P71_SHA_R2(a, b, c, d, e, f, g, h, wa8,  wb8,  0x748f82eeu);
+    wa9  += P71_SHA_S0(wa10) + wa2  + P71_SHA_S1(wa7);  wb9  += P71_SHA_S0(wb10) + wb2  + P71_SHA_S1(wb7);  P71_SHA_R2(h, a, b, c, d, e, f, g, wa9,  wb9,  0x78a5636fu);
+    wa10 += P71_SHA_S0(wa11) + wa3  + P71_SHA_S1(wa8);  wb10 += P71_SHA_S0(wb11) + wb3  + P71_SHA_S1(wb8);  P71_SHA_R2(g, h, a, b, c, d, e, f, wa10, wb10, 0x84c87814u);
+    wa11 += P71_SHA_S0(wa12) + wa4  + P71_SHA_S1(wa9);  wb11 += P71_SHA_S0(wb12) + wb4  + P71_SHA_S1(wb9);  P71_SHA_R2(f, g, h, a, b, c, d, e, wa11, wb11, 0x8cc70208u);
+    wa12 += P71_SHA_S0(wa13) + wa5  + P71_SHA_S1(wa10); wb12 += P71_SHA_S0(wb13) + wb5  + P71_SHA_S1(wb10); P71_SHA_R2(e, f, g, h, a, b, c, d, wa12, wb12, 0x90befffau);
+    wa13 += P71_SHA_S0(wa14) + wa6  + P71_SHA_S1(wa11); wb13 += P71_SHA_S0(wb14) + wb6  + P71_SHA_S1(wb11); P71_SHA_R2(d, e, f, g, h, a, b, c, wa13, wb13, 0xa4506cebu);
+    wa14 += P71_SHA_S0(wa15) + wa7  + P71_SHA_S1(wa12); wb14 += P71_SHA_S0(wb15) + wb7  + P71_SHA_S1(wb12); P71_SHA_R2(c, d, e, f, g, h, a, b, wa14, wb14, 0xbef9a3f7u);
+    wa15 += P71_SHA_S0(wa0)  + wa8  + P71_SHA_S1(wa13); wb15 += P71_SHA_S0(wb0)  + wb8  + P71_SHA_S1(wb13); P71_SHA_R2(b, c, d, e, f, g, h, a, wa15, wb15, 0xc67178f2u);
+
+#undef P71_SHA_R2
+#undef P71_SHA_R2_NOW
+
+    out0[0] = p71_bswap32(0x6a09e667u + a0); out1[0] = p71_bswap32(0x6a09e667u + a1);
+    out0[1] = p71_bswap32(0xbb67ae85u + b0); out1[1] = p71_bswap32(0xbb67ae85u + b1);
+    out0[2] = p71_bswap32(0x3c6ef372u + c0); out1[2] = p71_bswap32(0x3c6ef372u + c1);
+    out0[3] = p71_bswap32(0xa54ff53au + d0); out1[3] = p71_bswap32(0xa54ff53au + d1);
+    out0[4] = p71_bswap32(0x510e527fu + e0); out1[4] = p71_bswap32(0x510e527fu + e1);
+    out0[5] = p71_bswap32(0x9b05688cu + f0); out1[5] = p71_bswap32(0x9b05688cu + f1);
+    out0[6] = p71_bswap32(0x1f83d9abu + g0); out1[6] = p71_bswap32(0x1f83d9abu + g1);
+    out0[7] = p71_bswap32(0x5be0cd19u + h0); out1[7] = p71_bswap32(0x5be0cd19u + h1);
+}
+#undef P71_SHA_S0
+#undef P71_SHA_S1
+#undef P71_SHA_R
+#undef P71_SHA_R_NOW
+#endif
+
+#if P71_HAS_X86_RUNTIME_SIMD
+static inline void p71_x86_cpu_features(bool *out_shani, bool *out_avx2, bool *out_bmi2) {
+#if defined(__clang__)
+#  if defined(__has_builtin)
+#    if __has_builtin(__builtin_cpu_init)
+    __builtin_cpu_init();
+#    endif
+#  endif
+#else
+    __builtin_cpu_init();
+#endif
+    const bool has_avx2  = __builtin_cpu_supports("avx2") != 0;
+    const bool has_bmi   = __builtin_cpu_supports("bmi") != 0;
+    const bool has_bmi2  = __builtin_cpu_supports("bmi2") != 0;
+    const bool has_adx   = __builtin_cpu_supports("adx") != 0;
+    const bool has_sha   = __builtin_cpu_supports("sha") != 0;
+    const bool has_sse41 = __builtin_cpu_supports("sse4.1") != 0;
+    const bool has_ssse3 = __builtin_cpu_supports("ssse3") != 0;
+    *out_avx2  = has_avx2 && has_bmi && has_bmi2 && has_adx;
+    *out_bmi2  = has_avx2 && has_bmi && has_bmi2 && has_adx;
+    *out_shani = (*out_avx2) && has_sha && has_sse41 && has_ssse3;
+}
+
+static inline __attribute__((target("sha,sse4.1,ssse3"))) void p71_load_pub33_msg_shani(
+    const uint64_t xv[4],
+    uint32_t y_odd,
+    __m128i *m0,
+    __m128i *m1,
+    __m128i *m2
+) {
+    const __m128i lo = _mm_loadu_si128((const __m128i *)(const void *)xv);
+    const __m128i hi = _mm_loadu_si128((const __m128i *)(const void *)(xv + 2));
+    const __m128i shuf_msg = _mm_set_epi8(
+        4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, -128, 15, 14, 13
+    );
+    *m0 = _mm_or_si128(_mm_shuffle_epi8(hi, shuf_msg),
+                       _mm_cvtsi32_si128((int)((0x02u | (y_odd & 1u)) << 24)));
+    *m1 = _mm_or_si128(_mm_shuffle_epi8(lo, shuf_msg),
+                       _mm_cvtsi32_si128((int)(((uint32_t)(xv[2] & 0xFFULL)) << 24)));
+    *m2 = _mm_cvtsi32_si128((int)((((uint32_t)(xv[0] & 0xFFULL)) << 24) | 0x00800000u));
+}
+
+static inline __attribute__((target("sha,sse4.1,ssse3"))) void p71_store_shani_le8(
+    uint32_t out_le[8],
+    __m128i abef,
+    __m128i cdgh
+) {
+    const __m128i rev16 = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m128i d03 = _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh, abef), rev16);
+    const __m128i d47 = _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh, abef), rev16);
+    _mm_storeu_si128((__m128i *)(void *)out_le, d03);
+    _mm_storeu_si128((__m128i *)(void *)(out_le + 4u), d47);
+}
+
+static inline __attribute__((target("sha,sse4.1,ssse3"))) void p71_sha256_pub33_to_le8_shani(
+    uint32_t out_le[8],
+    const uint64_t xv[4],
+    uint32_t y_odd
+) {
+    const __m128i iv_abef = _mm_set_epi32(
+        (int)0x6a09e667u, (int)0xbb67ae85u, (int)0x510e527fu, (int)0x9b05688cu);
+    const __m128i iv_cdgh = _mm_set_epi32(
+        (int)0x3c6ef372u, (int)0xa54ff53au, (int)0x1f83d9abu, (int)0x5be0cd19u);
+    __m128i abef = iv_abef, cdgh = iv_cdgh;
+    __m128i m0, m1, m2;
+    __m128i m3 = _mm_set_epi32(0x00000108, 0, 0, 0);
+    p71_load_pub33_msg_shani(xv, y_odd, &m0, &m1, &m2);
+
+#define P71_SHANI_R4_UPD(MA, MB, MC, MD, K_OFF) do { \
+    const __m128i _wk = _mm_add_epi32((MA), _mm_load_si128((const __m128i *)(const void *)(P71_SHA256_K + (K_OFF)))); \
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, _wk); \
+    const __m128i _t = _mm_sha256msg1_epu32((MA), (MB)); \
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(_wk, 0x0E)); \
+    (MA) = _mm_sha256msg2_epu32(_mm_add_epi32(_t, _mm_alignr_epi8((MD), (MC), 4)), (MD)); \
+} while (0)
+
+#define P71_SHANI_R4(M_CUR, K_OFF) do { \
+    const __m128i _wk = _mm_add_epi32((M_CUR), _mm_load_si128((const __m128i *)(const void *)(P71_SHA256_K + (K_OFF)))); \
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, _wk); \
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(_wk, 0x0E)); \
+} while (0)
+
+    P71_SHANI_R4_UPD(m0, m1, m2, m3,  0); P71_SHANI_R4_UPD(m1, m2, m3, m0,  4);
+    P71_SHANI_R4_UPD(m2, m3, m0, m1,  8); P71_SHANI_R4_UPD(m3, m0, m1, m2, 12);
+    P71_SHANI_R4_UPD(m0, m1, m2, m3, 16); P71_SHANI_R4_UPD(m1, m2, m3, m0, 20);
+    P71_SHANI_R4_UPD(m2, m3, m0, m1, 24); P71_SHANI_R4_UPD(m3, m0, m1, m2, 28);
+    P71_SHANI_R4_UPD(m0, m1, m2, m3, 32); P71_SHANI_R4_UPD(m1, m2, m3, m0, 36);
+    P71_SHANI_R4_UPD(m2, m3, m0, m1, 40); P71_SHANI_R4_UPD(m3, m0, m1, m2, 44);
+    P71_SHANI_R4(m0, 48); P71_SHANI_R4(m1, 52); P71_SHANI_R4(m2, 56); P71_SHANI_R4(m3, 60);
+
+#undef P71_SHANI_R4
+#undef P71_SHANI_R4_UPD
+
+    p71_store_shani_le8(out_le, _mm_add_epi32(abef, iv_abef), _mm_add_epi32(cdgh, iv_cdgh));
+}
+
+static inline __attribute__((target("sha,sse4.1,ssse3"))) void p71_sha256_x2_pub33_to_le8_shani(
+    uint32_t out0[8],
+    uint32_t out1[8],
+    const uint64_t xv0[4],
+    uint32_t y0,
+    const uint64_t xv1[4],
+    uint32_t y1
+) {
+    const __m128i iv_abef = _mm_set_epi32(
+        (int)0x6a09e667u, (int)0xbb67ae85u, (int)0x510e527fu, (int)0x9b05688cu);
+    const __m128i iv_cdgh = _mm_set_epi32(
+        (int)0x3c6ef372u, (int)0xa54ff53au, (int)0x1f83d9abu, (int)0x5be0cd19u);
+    __m128i abef0 = iv_abef, cdgh0 = iv_cdgh;
+    __m128i abef1 = iv_abef, cdgh1 = iv_cdgh;
+    __m128i a0, a1, a2, a3 = _mm_set_epi32(0x00000108, 0, 0, 0);
+    __m128i b0, b1, b2, b3 = a3;
+    p71_load_pub33_msg_shani(xv0, y0, &a0, &a1, &a2);
+    p71_load_pub33_msg_shani(xv1, y1, &b0, &b1, &b2);
+
+#define P71_SHANI_X2_R4_UPD(AA, AB, AC, AD, BA, BB, BC, BD, K_OFF) do { \
+    const __m128i _kv  = _mm_load_si128((const __m128i *)(const void *)(P71_SHA256_K + (K_OFF))); \
+    const __m128i _wk0 = _mm_add_epi32((AA), _kv); \
+    const __m128i _wk1 = _mm_add_epi32((BA), _kv); \
+    cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, _wk0); \
+    cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, _wk1); \
+    const __m128i _t0  = _mm_sha256msg1_epu32((AA), (AB)); \
+    const __m128i _t1  = _mm_sha256msg1_epu32((BA), (BB)); \
+    abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, _mm_shuffle_epi32(_wk0, 0x0E)); \
+    abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_shuffle_epi32(_wk1, 0x0E)); \
+    (AA)  = _mm_sha256msg2_epu32(_mm_add_epi32(_t0, _mm_alignr_epi8((AD), (AC), 4)), (AD)); \
+    (BA)  = _mm_sha256msg2_epu32(_mm_add_epi32(_t1, _mm_alignr_epi8((BD), (BC), 4)), (BD)); \
+} while (0)
+
+#define P71_SHANI_X2_R4(MA, MB, K_OFF) do { \
+    const __m128i _kv  = _mm_load_si128((const __m128i *)(const void *)(P71_SHA256_K + (K_OFF))); \
+    const __m128i _wk0 = _mm_add_epi32((MA), _kv); \
+    const __m128i _wk1 = _mm_add_epi32((MB), _kv); \
+    cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, _wk0); \
+    cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, _wk1); \
+    abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, _mm_shuffle_epi32(_wk0, 0x0E)); \
+    abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_shuffle_epi32(_wk1, 0x0E)); \
+} while (0)
+
+    P71_SHANI_X2_R4_UPD(a0, a1, a2, a3, b0, b1, b2, b3,  0);
+    P71_SHANI_X2_R4_UPD(a1, a2, a3, a0, b1, b2, b3, b0,  4);
+    P71_SHANI_X2_R4_UPD(a2, a3, a0, a1, b2, b3, b0, b1,  8);
+    P71_SHANI_X2_R4_UPD(a3, a0, a1, a2, b3, b0, b1, b2, 12);
+    P71_SHANI_X2_R4_UPD(a0, a1, a2, a3, b0, b1, b2, b3, 16);
+    P71_SHANI_X2_R4_UPD(a1, a2, a3, a0, b1, b2, b3, b0, 20);
+    P71_SHANI_X2_R4_UPD(a2, a3, a0, a1, b2, b3, b0, b1, 24);
+    P71_SHANI_X2_R4_UPD(a3, a0, a1, a2, b3, b0, b1, b2, 28);
+    P71_SHANI_X2_R4_UPD(a0, a1, a2, a3, b0, b1, b2, b3, 32);
+    P71_SHANI_X2_R4_UPD(a1, a2, a3, a0, b1, b2, b3, b0, 36);
+    P71_SHANI_X2_R4_UPD(a2, a3, a0, a1, b2, b3, b0, b1, 40);
+    P71_SHANI_X2_R4_UPD(a3, a0, a1, a2, b3, b0, b1, b2, 44);
+    P71_SHANI_X2_R4(a0, b0, 48);
+    P71_SHANI_X2_R4(a1, b1, 52);
+    P71_SHANI_X2_R4(a2, b2, 56);
+    P71_SHANI_X2_R4(a3, b3, 60);
+
+#undef P71_SHANI_X2_R4
+#undef P71_SHANI_X2_R4_UPD
+
+    p71_store_shani_le8(out0, _mm_add_epi32(abef0, iv_abef), _mm_add_epi32(cdgh0, iv_cdgh));
+    p71_store_shani_le8(out1, _mm_add_epi32(abef1, iv_abef), _mm_add_epi32(cdgh1, iv_cdgh));
+}
+#endif /* P71_HAS_X86_RUNTIME_SIMD */
 
 /* ============================================================================
  * Specialized 32-Byte RIPEMD-160 (Scalar + 4-Way ARM64 NEON SIMD)
@@ -684,286 +1123,518 @@ void p71_pubkey_to_hash160(uint8_t out20[20], const kng_affine_t *pub) {
     p71_hash160_compressed_pubkey(out20, pub33);
 }
 
-#if P71_HAS_NEON
-/* 4-way NEON SIMD RIPEMD-160 over 4 independent 32-byte SHA-256 digests!
- * Zero-word elimination for X[9..13] and X[15], plus single-instruction UMAXV
- * fast-reject on out[0] == target_w0 (rejects 99.9999999% before computing out[1..4]). */
-#define P71_VROTL32(v, s) vsriq_n_u32(vshlq_n_u32((v), (s)), (v), 32 - (s))
+static inline uint32_t p71_rmd_f0(uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; }
+static inline uint32_t p71_rmd_f1(uint32_t x, uint32_t y, uint32_t z) { return (x & y) | ((~x) & z); }
+static inline uint32_t p71_rmd_f2(uint32_t x, uint32_t y, uint32_t z) { return (x | (~y)) ^ z; }
+static inline uint32_t p71_rmd_f3(uint32_t x, uint32_t y, uint32_t z) { return (x & z) | (y & (~z)); }
+static inline uint32_t p71_rmd_f4(uint32_t x, uint32_t y, uint32_t z) { return x ^ (y | (~z)); }
 
-#define P71_NEON_F0(x, y, z) veorq_u32(veorq_u32((x), (y)), (z))
-#define P71_NEON_F1(x, y, z) vbslq_u32((x), (y), (z))
-#define P71_NEON_F2(x, y, z) veorq_u32(vornq_u32((x), (y)), (z))
-#define P71_NEON_F3(x, y, z) vbslq_u32((z), (x), (y))
-#define P71_NEON_F4(x, y, z) veorq_u32((x), vornq_u32((y), (z)))
+#define P71_RMD_S_XK(F, a, b, c, d, e, x_expr, k_const, s) do { \
+    uint32_t _t = p71_rotl32((a) + F((b), (c), (d)) + (x_expr) + (k_const), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = p71_rotl32((c), 10u); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_S_X(F, a, b, c, d, e, x_expr, s) do { \
+    uint32_t _t = p71_rotl32((a) + F((b), (c), (d)) + (x_expr), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = p71_rotl32((c), 10u); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_S_K(F, a, b, c, d, e, k_const, s) do { \
+    uint32_t _t = p71_rotl32((a) + F((b), (c), (d)) + (k_const), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = p71_rotl32((c), 10u); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_S_0(F, a, b, c, d, e, s) do { \
+    uint32_t _t = p71_rotl32((a) + F((b), (c), (d)), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = p71_rotl32((c), 10u); (c) = (b); (b) = _t; \
+} while (0)
 
-/* Compile-time specialized round: omits zero words (idx 9..13, 15) & adds K+const */
-#define P71_RMD_STEP_L(F, a, b, c, d, e, x_expr, k_vec, s) \
-    do { \
-        uint32x4_t _t = vaddq_u32(vaddq_u32((a), F((b), (c), (d))), (x_expr)); \
-        _t = vaddq_u32(_t, (k_vec)); \
-        _t = vaddq_u32(P71_VROTL32(_t, (s)), (e)); \
-        (a) = (e); (e) = (d); (d) = P71_VROTL32((c), 10); (c) = (b); (b) = _t; \
-    } while (0)
+/* Unrolled zero-specialized 153-step T_2 early-reject scalar RIPEMD-160 match */
+static inline bool p71_ripemd160_match_le8(const uint32_t x8[8], const uint32_t target_w[5]) {
+    const uint32_t x0 = x8[0], x1 = x8[1], x2 = x8[2], x3 = x8[3];
+    const uint32_t x4 = x8[4], x5 = x8[5], x6 = x8[6], x7 = x8[7];
+    uint32_t al = 0x67452301u, bl = 0xefcdab89u, cl = 0x98badcfeu, dl = 0x10325476u, el = 0xc3d2e1f0u;
+    uint32_t ar = al, br = bl, cr = cl, dr = dl, er = el;
 
-#define P71_RMD_STEP_L_Z(F, a, b, c, d, e, k_vec, s) \
-    do { \
-        uint32x4_t _t = vaddq_u32(vaddq_u32((a), F((b), (c), (d))), (k_vec)); \
-        _t = vaddq_u32(P71_VROTL32(_t, (s)), (e)); \
-        (a) = (e); (e) = (d); (d) = P71_VROTL32((c), 10); (c) = (b); (b) = _t; \
-    } while (0)
+#define RL_X(F, idx, s)     P71_RMD_S_X (F, al, bl, cl, dl, el, x##idx, s)
+#define RL_XK(F, idx, K, s) P71_RMD_S_XK(F, al, bl, cl, dl, el, x##idx, K, s)
+#define RL_K(F, K, s)       P71_RMD_S_K (F, al, bl, cl, dl, el, K, s)
+#define RL_0(F, s)          P71_RMD_S_0 (F, al, bl, cl, dl, el, s)
 
-#define P71_RMD_STEP_L_K0(F, a, b, c, d, e, x_expr, s) \
-    do { \
-        uint32x4_t _t = vaddq_u32(vaddq_u32((a), F((b), (c), (d))), (x_expr)); \
-        _t = vaddq_u32(P71_VROTL32(_t, (s)), (e)); \
-        (a) = (e); (e) = (d); (d) = P71_VROTL32((c), 10); (c) = (b); (b) = _t; \
-    } while (0)
+#define RR_X(F, idx, s)     P71_RMD_S_X (F, ar, br, cr, dr, er, x##idx, s)
+#define RR_XK(F, idx, K, s) P71_RMD_S_XK(F, ar, br, cr, dr, er, x##idx, K, s)
+#define RR_K(F, K, s)       P71_RMD_S_K (F, ar, br, cr, dr, er, K, s)
+#define RR_0(F, s)          P71_RMD_S_0 (F, ar, br, cr, dr, er, s)
 
-#define P71_RMD_STEP_L_Z_K0(F, a, b, c, d, e, s) \
-    do { \
-        uint32x4_t _t = vaddq_u32((a), F((b), (c), (d))); \
-        _t = vaddq_u32(P71_VROTL32(_t, (s)), (e)); \
-        (a) = (e); (e) = (d); (d) = P71_VROTL32((c), 10); (c) = (b); (b) = _t; \
-    } while (0)
+    /* Left line j = 0..76 (defer j=77,78,79) */
+    RL_X(p71_rmd_f0, 0,11); RL_X(p71_rmd_f0, 1,14); RL_X(p71_rmd_f0, 2,15); RL_X(p71_rmd_f0, 3,12);
+    RL_X(p71_rmd_f0, 4, 5); RL_X(p71_rmd_f0, 5, 8); RL_X(p71_rmd_f0, 6, 7); RL_X(p71_rmd_f0, 7, 9);
+    RL_K(p71_rmd_f0, 0x80u,11); RL_0(p71_rmd_f0, 13); RL_0(p71_rmd_f0, 14); RL_0(p71_rmd_f0, 15);
+    RL_0(p71_rmd_f0,  6);       RL_0(p71_rmd_f0,  7); RL_K(p71_rmd_f0, 256u, 9); RL_0(p71_rmd_f0,  8);
 
-/* Returns 4-bit lane mask of any full 160-bit match against target_w[0..4]. */
-static inline uint32_t p71_ripemd160_x4_match(
+    RL_XK(p71_rmd_f1, 7, 0x5a827999u, 7); RL_XK(p71_rmd_f1, 4, 0x5a827999u, 6);
+    RL_K (p71_rmd_f1,    0x5a827999u, 8); RL_XK(p71_rmd_f1, 1, 0x5a827999u,13);
+    RL_K (p71_rmd_f1,    0x5a827999u,11); RL_XK(p71_rmd_f1, 6, 0x5a827999u, 9);
+    RL_K (p71_rmd_f1,    0x5a827999u, 7); RL_XK(p71_rmd_f1, 3, 0x5a827999u,15);
+    RL_K (p71_rmd_f1,    0x5a827999u, 7); RL_XK(p71_rmd_f1, 0, 0x5a827999u,12);
+    RL_K (p71_rmd_f1,    0x5a827999u,15); RL_XK(p71_rmd_f1, 5, 0x5a827999u, 9);
+    RL_XK(p71_rmd_f1, 2, 0x5a827999u,11); RL_K (p71_rmd_f1,    0x5a827999u + 256u, 7);
+    RL_K (p71_rmd_f1,    0x5a827999u,13); RL_K (p71_rmd_f1,    0x5a827999u + 0x80u,12);
+
+    RL_XK(p71_rmd_f2, 3, 0x6ed9eba1u,11); RL_K (p71_rmd_f2,    0x6ed9eba1u,13);
+    RL_K (p71_rmd_f2,    0x6ed9eba1u + 256u, 6); RL_XK(p71_rmd_f2, 4, 0x6ed9eba1u, 7);
+    RL_K (p71_rmd_f2,    0x6ed9eba1u,14); RL_K (p71_rmd_f2,    0x6ed9eba1u, 9);
+    RL_K (p71_rmd_f2,    0x6ed9eba1u + 0x80u,13); RL_XK(p71_rmd_f2, 1, 0x6ed9eba1u,15);
+    RL_XK(p71_rmd_f2, 2, 0x6ed9eba1u,14); RL_XK(p71_rmd_f2, 7, 0x6ed9eba1u, 8);
+    RL_XK(p71_rmd_f2, 0, 0x6ed9eba1u,13); RL_XK(p71_rmd_f2, 6, 0x6ed9eba1u, 6);
+    RL_K (p71_rmd_f2,    0x6ed9eba1u, 5); RL_K (p71_rmd_f2,    0x6ed9eba1u,12);
+    RL_XK(p71_rmd_f2, 5, 0x6ed9eba1u, 7); RL_K (p71_rmd_f2,    0x6ed9eba1u, 5);
+
+    RL_XK(p71_rmd_f3, 1, 0x8f1bbcdcu,11); RL_K (p71_rmd_f3,    0x8f1bbcdcu,12);
+    RL_K (p71_rmd_f3,    0x8f1bbcdcu,14); RL_K (p71_rmd_f3,    0x8f1bbcdcu,15);
+    RL_XK(p71_rmd_f3, 0, 0x8f1bbcdcu,14); RL_K (p71_rmd_f3,    0x8f1bbcdcu + 0x80u,15);
+    RL_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RL_XK(p71_rmd_f3, 4, 0x8f1bbcdcu, 8);
+    RL_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RL_XK(p71_rmd_f3, 3, 0x8f1bbcdcu,14);
+    RL_XK(p71_rmd_f3, 7, 0x8f1bbcdcu, 5); RL_K (p71_rmd_f3,    0x8f1bbcdcu, 6);
+    RL_K (p71_rmd_f3,    0x8f1bbcdcu + 256u, 8); RL_XK(p71_rmd_f3, 5, 0x8f1bbcdcu, 6);
+    RL_XK(p71_rmd_f3, 6, 0x8f1bbcdcu, 5); RL_XK(p71_rmd_f3, 2, 0x8f1bbcdcu,12);
+
+    RL_XK(p71_rmd_f4, 4, 0xa953fd4eu, 9); RL_XK(p71_rmd_f4, 0, 0xa953fd4eu,15);
+    RL_XK(p71_rmd_f4, 5, 0xa953fd4eu, 5); RL_K (p71_rmd_f4,    0xa953fd4eu,11);
+    RL_XK(p71_rmd_f4, 7, 0xa953fd4eu, 6); RL_K (p71_rmd_f4,    0xa953fd4eu, 8);
+    RL_XK(p71_rmd_f4, 2, 0xa953fd4eu,13); RL_K (p71_rmd_f4,    0xa953fd4eu,12);
+    RL_K (p71_rmd_f4,    0xa953fd4eu + 256u, 5); RL_XK(p71_rmd_f4, 1, 0xa953fd4eu,12);
+    RL_XK(p71_rmd_f4, 3, 0xa953fd4eu,13); RL_K (p71_rmd_f4,    0xa953fd4eu + 0x80u,14);
+    RL_K (p71_rmd_f4,    0xa953fd4eu,11);
+
+    /* Right line j = 0..75 (defer j=76,77,78,79) */
+    RR_XK(p71_rmd_f4, 5, 0x50a28be6u, 8); RR_K (p71_rmd_f4,    0x50a28be6u + 256u, 9);
+    RR_XK(p71_rmd_f4, 7, 0x50a28be6u, 9); RR_XK(p71_rmd_f4, 0, 0x50a28be6u,11);
+    RR_K (p71_rmd_f4,    0x50a28be6u,13); RR_XK(p71_rmd_f4, 2, 0x50a28be6u,15);
+    RR_K (p71_rmd_f4,    0x50a28be6u,15); RR_XK(p71_rmd_f4, 4, 0x50a28be6u, 5);
+    RR_K (p71_rmd_f4,    0x50a28be6u, 7); RR_XK(p71_rmd_f4, 6, 0x50a28be6u, 7);
+    RR_K (p71_rmd_f4,    0x50a28be6u, 8); RR_K (p71_rmd_f4,    0x50a28be6u + 0x80u,11);
+    RR_XK(p71_rmd_f4, 1, 0x50a28be6u,14); RR_K (p71_rmd_f4,    0x50a28be6u,14);
+    RR_XK(p71_rmd_f4, 3, 0x50a28be6u,12); RR_K (p71_rmd_f4,    0x50a28be6u, 6);
+
+    RR_XK(p71_rmd_f3, 6, 0x5c4dd124u, 9); RR_K (p71_rmd_f3,    0x5c4dd124u,13);
+    RR_XK(p71_rmd_f3, 3, 0x5c4dd124u,15); RR_XK(p71_rmd_f3, 7, 0x5c4dd124u, 7);
+    RR_XK(p71_rmd_f3, 0, 0x5c4dd124u,12); RR_K (p71_rmd_f3,    0x5c4dd124u, 8);
+    RR_XK(p71_rmd_f3, 5, 0x5c4dd124u, 9); RR_K (p71_rmd_f3,    0x5c4dd124u,11);
+    RR_K (p71_rmd_f3,    0x5c4dd124u + 256u, 7); RR_K (p71_rmd_f3,    0x5c4dd124u, 7);
+    RR_K (p71_rmd_f3,    0x5c4dd124u + 0x80u,12); RR_K (p71_rmd_f3,    0x5c4dd124u, 7);
+    RR_XK(p71_rmd_f3, 4, 0x5c4dd124u, 6); RR_K (p71_rmd_f3,    0x5c4dd124u,15);
+    RR_XK(p71_rmd_f3, 1, 0x5c4dd124u,13); RR_XK(p71_rmd_f3, 2, 0x5c4dd124u,11);
+
+    RR_K (p71_rmd_f2,    0x6d703ef3u, 9); RR_XK(p71_rmd_f2, 5, 0x6d703ef3u, 7);
+    RR_XK(p71_rmd_f2, 1, 0x6d703ef3u,15); RR_XK(p71_rmd_f2, 3, 0x6d703ef3u,11);
+    RR_XK(p71_rmd_f2, 7, 0x6d703ef3u, 8); RR_K (p71_rmd_f2,    0x6d703ef3u + 256u, 6);
+    RR_XK(p71_rmd_f2, 6, 0x6d703ef3u, 6); RR_K (p71_rmd_f2,    0x6d703ef3u,14);
+    RR_K (p71_rmd_f2,    0x6d703ef3u,12); RR_K (p71_rmd_f2,    0x6d703ef3u + 0x80u,13);
+    RR_K (p71_rmd_f2,    0x6d703ef3u, 5); RR_XK(p71_rmd_f2, 2, 0x6d703ef3u,14);
+    RR_K (p71_rmd_f2,    0x6d703ef3u,13); RR_XK(p71_rmd_f2, 0, 0x6d703ef3u,13);
+    RR_XK(p71_rmd_f2, 4, 0x6d703ef3u, 7); RR_K (p71_rmd_f2,    0x6d703ef3u, 5);
+
+    RR_K (p71_rmd_f1,    0x7a6d76e9u + 0x80u,15); RR_XK(p71_rmd_f1, 6, 0x7a6d76e9u, 5);
+    RR_XK(p71_rmd_f1, 4, 0x7a6d76e9u, 8); RR_XK(p71_rmd_f1, 1, 0x7a6d76e9u,11);
+    RR_XK(p71_rmd_f1, 3, 0x7a6d76e9u,14); RR_K (p71_rmd_f1,    0x7a6d76e9u,14);
+    RR_K (p71_rmd_f1,    0x7a6d76e9u, 6); RR_XK(p71_rmd_f1, 0, 0x7a6d76e9u,14);
+    RR_XK(p71_rmd_f1, 5, 0x7a6d76e9u, 6); RR_K (p71_rmd_f1,    0x7a6d76e9u, 9);
+    RR_XK(p71_rmd_f1, 2, 0x7a6d76e9u,12); RR_K (p71_rmd_f1,    0x7a6d76e9u, 9);
+    RR_K (p71_rmd_f1,    0x7a6d76e9u,12); RR_XK(p71_rmd_f1, 7, 0x7a6d76e9u, 5);
+    RR_K (p71_rmd_f1,    0x7a6d76e9u,15); RR_K (p71_rmd_f1,    0x7a6d76e9u + 256u, 8);
+
+    RR_0 (p71_rmd_f0,  8); RR_0 (p71_rmd_f0,  5); RR_0 (p71_rmd_f0, 12); RR_X (p71_rmd_f0, 4, 9);
+    RR_X (p71_rmd_f0, 1,12); RR_X (p71_rmd_f0, 5, 5); RR_K (p71_rmd_f0, 0x80u,14); RR_X (p71_rmd_f0, 7, 6);
+    RR_X (p71_rmd_f0, 6, 8); RR_X (p71_rmd_f0, 2,13); RR_0 (p71_rmd_f0,  6); RR_K (p71_rmd_f0, 256u, 5);
+
+    /* 153-step T_2 fast-reject: el_{80} = rotl32(bl, 10), ar_{80} = rotl32(br, 10) */
+    if (__builtin_expect((0x10325476u + p71_rotl32(bl, 10u) + p71_rotl32(br, 10u)) != target_w[2], 1)) {
+        return false;
+    }
+
+    /* Deferred 3 Left steps (77, 78, 79) + 4 Right steps (76, 77, 78, 79) */
+    RL_XK(p71_rmd_f4, 6, 0xa953fd4eu, 8);
+    RL_K (p71_rmd_f4,    0xa953fd4eu, 5);
+    RL_K (p71_rmd_f4,    0xa953fd4eu, 6);
+
+    RR_X (p71_rmd_f0, 0,15);
+    RR_X (p71_rmd_f0, 3,13);
+    RR_0 (p71_rmd_f0, 11);
+    RR_0 (p71_rmd_f0, 11);
+
+#undef RL_X
+#undef RL_XK
+#undef RL_K
+#undef RL_0
+#undef RR_X
+#undef RR_XK
+#undef RR_K
+#undef RR_0
+
+    return ((0xefcdab89u + cl + dr) == target_w[0]) &&
+           ((0x98badcfeu + dl + er) == target_w[1]) &&
+           ((0xc3d2e1f0u + al + br) == target_w[3]) &&
+           ((0x67452301u + bl + cr) == target_w[4]);
+}
+
+#if !P71_HAS_SIMD4
+/* 2-way interleaved 153-step T_2 early-reject RIPEMD-160 (4 parallel 5-reg chains: L0, R0, L1, R1) */
+static inline uint32_t p71_ripemd160_x2_match_le8(
     const uint32_t s0[8],
     const uint32_t s1[8],
-    const uint32_t s2[8],
-    const uint32_t s3[8],
     const uint32_t target_w[5]
 ) {
-    /* Transpose 4x8 -> 8 x uint32x4_t */
-    uint32x4_t x0 = { s0[0], s1[0], s2[0], s3[0] };
-    uint32x4_t x1 = { s0[1], s1[1], s2[1], s3[1] };
-    uint32x4_t x2 = { s0[2], s1[2], s2[2], s3[2] };
-    uint32x4_t x3 = { s0[3], s1[3], s2[3], s3[3] };
-    uint32x4_t x4 = { s0[4], s1[4], s2[4], s3[4] };
-    uint32x4_t x5 = { s0[5], s1[5], s2[5], s3[5] };
-    uint32x4_t x6 = { s0[6], s1[6], s2[6], s3[6] };
-    uint32x4_t x7 = { s0[7], s1[7], s2[7], s3[7] };
+    uint32_t al0 = 0x67452301u, bl0 = 0xefcdab89u, cl0 = 0x98badcfeu, dl0 = 0x10325476u, el0 = 0xc3d2e1f0u;
+    uint32_t ar0 = al0, br0 = bl0, cr0 = cl0, dr0 = dl0, er0 = el0;
+    uint32_t al1 = al0, bl1 = bl0, cl1 = cl0, dl1 = dl0, el1 = el0;
+    uint32_t ar1 = al0, br1 = bl0, cr1 = cl0, dr1 = dl0, er1 = el0;
 
-    uint32x4_t al = vdupq_n_u32(0x67452301u);
-    uint32x4_t bl = vdupq_n_u32(0xefcdab89u);
-    uint32x4_t cl = vdupq_n_u32(0x98badcfeu);
-    uint32x4_t dl = vdupq_n_u32(0x10325476u);
-    uint32x4_t el = vdupq_n_u32(0xc3d2e1f0u);
+#define RL0_X(F, idx, sh)     P71_RMD_S_X (F, al0, bl0, cl0, dl0, el0, s0[idx], sh)
+#define RL0_XK(F, idx, K, sh) P71_RMD_S_XK(F, al0, bl0, cl0, dl0, el0, s0[idx], K, sh)
+#define RL0_K(F, K, sh)       P71_RMD_S_K (F, al0, bl0, cl0, dl0, el0, K, sh)
+#define RL0_0(F, sh)          P71_RMD_S_0 (F, al0, bl0, cl0, dl0, el0, sh)
+#define RR0_X(F, idx, sh)     P71_RMD_S_X (F, ar0, br0, cr0, dr0, er0, s0[idx], sh)
+#define RR0_XK(F, idx, K, sh) P71_RMD_S_XK(F, ar0, br0, cr0, dr0, er0, s0[idx], K, sh)
+#define RR0_K(F, K, sh)       P71_RMD_S_K (F, ar0, br0, cr0, dr0, er0, K, sh)
+#define RR0_0(F, sh)          P71_RMD_S_0 (F, ar0, br0, cr0, dr0, er0, sh)
 
-    uint32x4_t ar = al, br = bl, cr = cl, dr = dl, er = el;
+#define RL1_X(F, idx, sh)     P71_RMD_S_X (F, al1, bl1, cl1, dl1, el1, s1[idx], sh)
+#define RL1_XK(F, idx, K, sh) P71_RMD_S_XK(F, al1, bl1, cl1, dl1, el1, s1[idx], K, sh)
+#define RL1_K(F, K, sh)       P71_RMD_S_K (F, al1, bl1, cl1, dl1, el1, K, sh)
+#define RL1_0(F, sh)          P71_RMD_S_0 (F, al1, bl1, cl1, dl1, el1, sh)
+#define RR1_X(F, idx, sh)     P71_RMD_S_X (F, ar1, br1, cr1, dr1, er1, s1[idx], sh)
+#define RR1_XK(F, idx, K, sh) P71_RMD_S_XK(F, ar1, br1, cr1, dr1, er1, s1[idx], K, sh)
+#define RR1_K(F, K, sh)       P71_RMD_S_K (F, ar1, br1, cr1, dr1, er1, K, sh)
+#define RR1_0(F, sh)          P71_RMD_S_0 (F, ar1, br1, cr1, dr1, er1, sh)
 
-    /* ---- Left line (80 rounds, constants folded for X[8]=0x80, X[14]=256, X[9..13,15]=0) ---- */
-    /* Round 0 (KL = 0x00000000) */
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x0, 11);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x1, 14);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x2, 15);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x3, 12);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x4,  5);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x5,  8);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x6,  7);
-    P71_RMD_STEP_L_K0(P71_NEON_F0, al, bl, cl, dl, el, x7,  9);
-    P71_RMD_STEP_L_Z (P71_NEON_F0, al, bl, cl, dl, el, vdupq_n_u32(0x00000080u), 11); /* X[8] */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el, 13); /* X[9]=0 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el, 14); /* X[10]=0 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el, 15); /* X[11]=0 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el,  6); /* X[12]=0 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el,  7); /* X[13]=0 */
-    P71_RMD_STEP_L_Z (P71_NEON_F0, al, bl, cl, dl, el, vdupq_n_u32(256u), 9); /* X[14] */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, al, bl, cl, dl, el,  8); /* X[15]=0 */
+    /* Round 0: j = 0..15 */
+    RL0_X (p71_rmd_f0, 0,11); RR0_XK(p71_rmd_f4, 5, 0x50a28be6u, 8); RL1_X (p71_rmd_f0, 0,11); RR1_XK(p71_rmd_f4, 5, 0x50a28be6u, 8);
+    RL0_X (p71_rmd_f0, 1,14); RR0_K (p71_rmd_f4,    0x50a28be6u + 256u, 9); RL1_X (p71_rmd_f0, 1,14); RR1_K (p71_rmd_f4,    0x50a28be6u + 256u, 9);
+    RL0_X (p71_rmd_f0, 2,15); RR0_XK(p71_rmd_f4, 7, 0x50a28be6u, 9); RL1_X (p71_rmd_f0, 2,15); RR1_XK(p71_rmd_f4, 7, 0x50a28be6u, 9);
+    RL0_X (p71_rmd_f0, 3,12); RR0_XK(p71_rmd_f4, 0, 0x50a28be6u,11); RL1_X (p71_rmd_f0, 3,12); RR1_XK(p71_rmd_f4, 0, 0x50a28be6u,11);
+    RL0_X (p71_rmd_f0, 4, 5); RR0_K (p71_rmd_f4,    0x50a28be6u,13); RL1_X (p71_rmd_f0, 4, 5); RR1_K (p71_rmd_f4,    0x50a28be6u,13);
+    RL0_X (p71_rmd_f0, 5, 8); RR0_XK(p71_rmd_f4, 2, 0x50a28be6u,15); RL1_X (p71_rmd_f0, 5, 8); RR1_XK(p71_rmd_f4, 2, 0x50a28be6u,15);
+    RL0_X (p71_rmd_f0, 6, 7); RR0_K (p71_rmd_f4,    0x50a28be6u,15); RL1_X (p71_rmd_f0, 6, 7); RR1_K (p71_rmd_f4,    0x50a28be6u,15);
+    RL0_X (p71_rmd_f0, 7, 9); RR0_XK(p71_rmd_f4, 4, 0x50a28be6u, 5); RL1_X (p71_rmd_f0, 7, 9); RR1_XK(p71_rmd_f4, 4, 0x50a28be6u, 5);
+    RL0_K (p71_rmd_f0, 0x80u,11); RR0_K (p71_rmd_f4, 0x50a28be6u, 7); RL1_K (p71_rmd_f0, 0x80u,11); RR1_K (p71_rmd_f4, 0x50a28be6u, 7);
+    RL0_0 (p71_rmd_f0, 13);   RR0_XK(p71_rmd_f4, 6, 0x50a28be6u, 7); RL1_0 (p71_rmd_f0, 13);   RR1_XK(p71_rmd_f4, 6, 0x50a28be6u, 7);
+    RL0_0 (p71_rmd_f0, 14);   RR0_K (p71_rmd_f4,    0x50a28be6u, 8); RL1_0 (p71_rmd_f0, 14);   RR1_K (p71_rmd_f4,    0x50a28be6u, 8);
+    RL0_0 (p71_rmd_f0, 15);   RR0_K (p71_rmd_f4,    0x50a28be6u + 0x80u,11); RL1_0 (p71_rmd_f0, 15); RR1_K (p71_rmd_f4, 0x50a28be6u + 0x80u,11);
+    RL0_0 (p71_rmd_f0,  6);   RR0_XK(p71_rmd_f4, 1, 0x50a28be6u,14); RL1_0 (p71_rmd_f0,  6);   RR1_XK(p71_rmd_f4, 1, 0x50a28be6u,14);
+    RL0_0 (p71_rmd_f0,  7);   RR0_K (p71_rmd_f4,    0x50a28be6u,14); RL1_0 (p71_rmd_f0,  7);   RR1_K (p71_rmd_f4,    0x50a28be6u,14);
+    RL0_K (p71_rmd_f0, 256u, 9); RR0_XK(p71_rmd_f4, 3, 0x50a28be6u,12); RL1_K (p71_rmd_f0, 256u, 9); RR1_XK(p71_rmd_f4, 3, 0x50a28be6u,12);
+    RL0_0 (p71_rmd_f0,  8);   RR0_K (p71_rmd_f4,    0x50a28be6u, 6); RL1_0 (p71_rmd_f0,  8);   RR1_K (p71_rmd_f4,    0x50a28be6u, 6);
 
-    /* Round 1 (KL = 0x5a827999) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x5a827999u);
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x7, k,  7);
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x4, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k,  8); /* 13 */
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x1, k, 13);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k, 11); /* 10 */
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x6, k,  9);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k,  7); /* 15 */
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x3, k, 15);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k,  7); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x0, k, 12);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k, 15); /* 9 */
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x5, k,  9);
-        P71_RMD_STEP_L  (P71_NEON_F1, al, bl, cl, dl, el, x2, k, 11);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, vdupq_n_u32(0x5a827999u + 256u), 7); /* 14 */
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, k, 13); /* 11 */
-        P71_RMD_STEP_L_Z(P71_NEON_F1, al, bl, cl, dl, el, vdupq_n_u32(0x5a827999u + 0x80u), 12); /* 8 */
-    }
-    /* Round 2 (KL = 0x6ed9eba1) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x6ed9eba1u);
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x3, k, 11);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k, 13); /* 10 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, vdupq_n_u32(0x6ed9eba1u + 256u), 6); /* 14 */
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x4, k,  7);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k, 14); /* 9 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k,  9); /* 15 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, vdupq_n_u32(0x6ed9eba1u + 0x80u), 13); /* 8 */
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x1, k, 15);
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x2, k, 14);
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x7, k,  8);
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x0, k, 13);
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x6, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k,  5); /* 13 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k, 12); /* 11 */
-        P71_RMD_STEP_L  (P71_NEON_F2, al, bl, cl, dl, el, x5, k,  7);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, al, bl, cl, dl, el, k,  5); /* 12 */
-    }
-    /* Round 3 (KL = 0x8f1bbcdc) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x8f1bbcdcu);
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x1, k, 11);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k, 12); /* 9 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k, 14); /* 11 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k, 15); /* 10 */
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x0, k, 14);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, vdupq_n_u32(0x8f1bbcdcu + 0x80u), 15); /* 8 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k,  9); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x4, k,  8);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k,  9); /* 13 */
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x3, k, 14);
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x7, k,  5);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, k,  6); /* 15 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, al, bl, cl, dl, el, vdupq_n_u32(0x8f1bbcdcu + 256u), 8); /* 14 */
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x5, k,  6);
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x6, k,  5);
-        P71_RMD_STEP_L  (P71_NEON_F3, al, bl, cl, dl, el, x2, k, 12);
-    }
-    /* Round 4 (KL = 0xa953fd4e) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0xa953fd4eu);
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x4, k,  9);
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x0, k, 15);
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x5, k,  5);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k, 11); /* 9 */
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x7, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k,  8); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x2, k, 13);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k, 12); /* 10 */
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, vdupq_n_u32(0xa953fd4eu + 256u), 5); /* 14 */
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x1, k, 12);
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x3, k, 13);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, vdupq_n_u32(0xa953fd4eu + 0x80u), 14); /* 8 */
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k, 11); /* 11 */
-        P71_RMD_STEP_L  (P71_NEON_F4, al, bl, cl, dl, el, x6, k,  8);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k,  5); /* 15 */
-        P71_RMD_STEP_L_Z(P71_NEON_F4, al, bl, cl, dl, el, k,  6); /* 13 */
-    }
+    /* Round 1: j = 16..31 */
+    RL0_XK(p71_rmd_f1, 7, 0x5a827999u, 7); RR0_XK(p71_rmd_f3, 6, 0x5c4dd124u, 9); RL1_XK(p71_rmd_f1, 7, 0x5a827999u, 7); RR1_XK(p71_rmd_f3, 6, 0x5c4dd124u, 9);
+    RL0_XK(p71_rmd_f1, 4, 0x5a827999u, 6); RR0_K (p71_rmd_f3,    0x5c4dd124u,13); RL1_XK(p71_rmd_f1, 4, 0x5a827999u, 6); RR1_K (p71_rmd_f3,    0x5c4dd124u,13);
+    RL0_K (p71_rmd_f1,    0x5a827999u, 8); RR0_XK(p71_rmd_f3, 3, 0x5c4dd124u,15); RL1_K (p71_rmd_f1,    0x5a827999u, 8); RR1_XK(p71_rmd_f3, 3, 0x5c4dd124u,15);
+    RL0_XK(p71_rmd_f1, 1, 0x5a827999u,13); RR0_XK(p71_rmd_f3, 7, 0x5c4dd124u, 7); RL1_XK(p71_rmd_f1, 1, 0x5a827999u,13); RR1_XK(p71_rmd_f3, 7, 0x5c4dd124u, 7);
+    RL0_K (p71_rmd_f1,    0x5a827999u,11); RR0_XK(p71_rmd_f3, 0, 0x5c4dd124u,12); RL1_K (p71_rmd_f1,    0x5a827999u,11); RR1_XK(p71_rmd_f3, 0, 0x5c4dd124u,12);
+    RL0_XK(p71_rmd_f1, 6, 0x5a827999u, 9); RR0_K (p71_rmd_f3,    0x5c4dd124u, 8); RL1_XK(p71_rmd_f1, 6, 0x5a827999u, 9); RR1_K (p71_rmd_f3,    0x5c4dd124u, 8);
+    RL0_K (p71_rmd_f1,    0x5a827999u, 7); RR0_XK(p71_rmd_f3, 5, 0x5c4dd124u, 9); RL1_K (p71_rmd_f1,    0x5a827999u, 7); RR1_XK(p71_rmd_f3, 5, 0x5c4dd124u, 9);
+    RL0_XK(p71_rmd_f1, 3, 0x5a827999u,15); RR0_K (p71_rmd_f3,    0x5c4dd124u,11); RL1_XK(p71_rmd_f1, 3, 0x5a827999u,15); RR1_K (p71_rmd_f3,    0x5c4dd124u,11);
+    RL0_K (p71_rmd_f1,    0x5a827999u, 7); RR0_K (p71_rmd_f3,    0x5c4dd124u + 256u, 7); RL1_K (p71_rmd_f1, 0x5a827999u, 7); RR1_K (p71_rmd_f3, 0x5c4dd124u + 256u, 7);
+    RL0_XK(p71_rmd_f1, 0, 0x5a827999u,12); RR0_K (p71_rmd_f3,    0x5c4dd124u, 7); RL1_XK(p71_rmd_f1, 0, 0x5a827999u,12); RR1_K (p71_rmd_f3,    0x5c4dd124u, 7);
+    RL0_K (p71_rmd_f1,    0x5a827999u,15); RR0_K (p71_rmd_f3,    0x5c4dd124u + 0x80u,12); RL1_K (p71_rmd_f1, 0x5a827999u,15); RR1_K (p71_rmd_f3, 0x5c4dd124u + 0x80u,12);
+    RL0_XK(p71_rmd_f1, 5, 0x5a827999u, 9); RR0_K (p71_rmd_f3,    0x5c4dd124u, 7); RL1_XK(p71_rmd_f1, 5, 0x5a827999u, 9); RR1_K (p71_rmd_f3,    0x5c4dd124u, 7);
+    RL0_XK(p71_rmd_f1, 2, 0x5a827999u,11); RR0_XK(p71_rmd_f3, 4, 0x5c4dd124u, 6); RL1_XK(p71_rmd_f1, 2, 0x5a827999u,11); RR1_XK(p71_rmd_f3, 4, 0x5c4dd124u, 6);
+    RL0_K (p71_rmd_f1,    0x5a827999u + 256u, 7); RR0_K (p71_rmd_f3, 0x5c4dd124u,15); RL1_K (p71_rmd_f1, 0x5a827999u + 256u, 7); RR1_K (p71_rmd_f3, 0x5c4dd124u,15);
+    RL0_K (p71_rmd_f1,    0x5a827999u,13); RR0_XK(p71_rmd_f3, 1, 0x5c4dd124u,13); RL1_K (p71_rmd_f1,    0x5a827999u,13); RR1_XK(p71_rmd_f3, 1, 0x5c4dd124u,13);
+    RL0_K (p71_rmd_f1,    0x5a827999u + 0x80u,12); RR0_XK(p71_rmd_f3, 2, 0x5c4dd124u,11); RL1_K (p71_rmd_f1, 0x5a827999u + 0x80u,12); RR1_XK(p71_rmd_f3, 2, 0x5c4dd124u,11);
 
-    /* ---- Right line (80 rounds) ---- */
-    /* Round 0 (KR = 0x50a28be6) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x50a28be6u);
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x5, k,  8);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, vdupq_n_u32(0x50a28be6u + 256u), 9); /* 14 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x7, k,  9);
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x0, k, 11);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k, 13); /* 9 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x2, k, 15);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k, 15); /* 11 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x4, k,  5);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k,  7); /* 13 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x6, k,  7);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k,  8); /* 15 */
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, vdupq_n_u32(0x50a28be6u + 0x80u), 11); /* 8 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x1, k, 14);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k, 14); /* 10 */
-        P71_RMD_STEP_L  (P71_NEON_F4, ar, br, cr, dr, er, x3, k, 12);
-        P71_RMD_STEP_L_Z(P71_NEON_F4, ar, br, cr, dr, er, k,  6); /* 12 */
-    }
-    /* Round 1 (KR = 0x5c4dd124) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x5c4dd124u);
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x6, k,  9);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k, 13); /* 11 */
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x3, k, 15);
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x7, k,  7);
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x0, k, 12);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k,  8); /* 13 */
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x5, k,  9);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k, 11); /* 10 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, vdupq_n_u32(0x5c4dd124u + 256u), 7); /* 14 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k,  7); /* 15 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, vdupq_n_u32(0x5c4dd124u + 0x80u), 12); /* 8 */
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k,  7); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x4, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F3, ar, br, cr, dr, er, k, 15); /* 9 */
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x1, k, 13);
-        P71_RMD_STEP_L  (P71_NEON_F3, ar, br, cr, dr, er, x2, k, 11);
-    }
-    /* Round 2 (KR = 0x6d703ef3) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x6d703ef3u);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k,  9); /* 15 */
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x5, k,  7);
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x1, k, 15);
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x3, k, 11);
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x7, k,  8);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, vdupq_n_u32(0x6d703ef3u + 256u), 6); /* 14 */
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x6, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k, 14); /* 9 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k, 12); /* 11 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, vdupq_n_u32(0x6d703ef3u + 0x80u), 13); /* 8 */
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k,  5); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x2, k, 14);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k, 13); /* 10 */
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x0, k, 13);
-        P71_RMD_STEP_L  (P71_NEON_F2, ar, br, cr, dr, er, x4, k,  7);
-        P71_RMD_STEP_L_Z(P71_NEON_F2, ar, br, cr, dr, er, k,  5); /* 13 */
-    }
-    /* Round 3 (KR = 0x7a6d76e9) */
-    {
-        const uint32x4_t k = vdupq_n_u32(0x7a6d76e9u);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, vdupq_n_u32(0x7a6d76e9u + 0x80u), 15); /* 8 */
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x6, k,  5);
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x4, k,  8);
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x1, k, 11);
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x3, k, 14);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k, 14); /* 11 */
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k,  6); /* 15 */
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x0, k, 14);
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x5, k,  6);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k,  9); /* 12 */
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x2, k, 12);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k,  9); /* 13 */
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k, 12); /* 9 */
-        P71_RMD_STEP_L  (P71_NEON_F1, ar, br, cr, dr, er, x7, k,  5);
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, k, 15); /* 10 */
-        P71_RMD_STEP_L_Z(P71_NEON_F1, ar, br, cr, dr, er, vdupq_n_u32(0x7a6d76e9u + 256u), 8); /* 14 */
-    }
-    /* Round 4 (KR = 0x00000000) */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er,  8); /* 12 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er,  5); /* 15 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er, 12); /* 10 */
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x4,  9);
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x1, 12);
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x5,  5);
-    P71_RMD_STEP_L_Z   (P71_NEON_F0, ar, br, cr, dr, er, vdupq_n_u32(0x00000080u), 14); /* 8 */
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x7,  6);
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x6,  8);
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x2, 13);
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er,  6); /* 13 */
-    P71_RMD_STEP_L_Z   (P71_NEON_F0, ar, br, cr, dr, er, vdupq_n_u32(256u), 5); /* 14 */
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x0, 15);
-    P71_RMD_STEP_L_K0  (P71_NEON_F0, ar, br, cr, dr, er, x3, 13);
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er, 11); /* 9 */
-    P71_RMD_STEP_L_Z_K0(P71_NEON_F0, ar, br, cr, dr, er, 11); /* 11 */
+    /* Round 2: j = 32..47 */
+    RL0_XK(p71_rmd_f2, 3, 0x6ed9eba1u,11); RR0_K (p71_rmd_f2,    0x6d703ef3u, 9); RL1_XK(p71_rmd_f2, 3, 0x6ed9eba1u,11); RR1_K (p71_rmd_f2,    0x6d703ef3u, 9);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u,13); RR0_XK(p71_rmd_f2, 5, 0x6d703ef3u, 7); RL1_K (p71_rmd_f2,    0x6ed9eba1u,13); RR1_XK(p71_rmd_f2, 5, 0x6d703ef3u, 7);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u + 256u, 6); RR0_XK(p71_rmd_f2, 1, 0x6d703ef3u,15); RL1_K (p71_rmd_f2, 0x6ed9eba1u + 256u, 6); RR1_XK(p71_rmd_f2, 1, 0x6d703ef3u,15);
+    RL0_XK(p71_rmd_f2, 4, 0x6ed9eba1u, 7); RR0_XK(p71_rmd_f2, 3, 0x6d703ef3u,11); RL1_XK(p71_rmd_f2, 4, 0x6ed9eba1u, 7); RR1_XK(p71_rmd_f2, 3, 0x6d703ef3u,11);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u,14); RR0_XK(p71_rmd_f2, 7, 0x6d703ef3u, 8); RL1_K (p71_rmd_f2,    0x6ed9eba1u,14); RR1_XK(p71_rmd_f2, 7, 0x6d703ef3u, 8);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u, 9); RR0_K (p71_rmd_f2,    0x6d703ef3u + 256u, 6); RL1_K (p71_rmd_f2, 0x6ed9eba1u, 9); RR1_K (p71_rmd_f2, 0x6d703ef3u + 256u, 6);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u + 0x80u,13); RR0_XK(p71_rmd_f2, 6, 0x6d703ef3u, 6); RL1_K (p71_rmd_f2, 0x6ed9eba1u + 0x80u,13); RR1_XK(p71_rmd_f2, 6, 0x6d703ef3u, 6);
+    RL0_XK(p71_rmd_f2, 1, 0x6ed9eba1u,15); RR0_K (p71_rmd_f2,    0x6d703ef3u,14); RL1_XK(p71_rmd_f2, 1, 0x6ed9eba1u,15); RR1_K (p71_rmd_f2,    0x6d703ef3u,14);
+    RL0_XK(p71_rmd_f2, 2, 0x6ed9eba1u,14); RR0_K (p71_rmd_f2,    0x6d703ef3u,12); RL1_XK(p71_rmd_f2, 2, 0x6ed9eba1u,14); RR1_K (p71_rmd_f2,    0x6d703ef3u,12);
+    RL0_XK(p71_rmd_f2, 7, 0x6ed9eba1u, 8); RR0_K (p71_rmd_f2,    0x6d703ef3u + 0x80u,13); RL1_XK(p71_rmd_f2, 7, 0x6ed9eba1u, 8); RR1_K (p71_rmd_f2, 0x6d703ef3u + 0x80u,13);
+    RL0_XK(p71_rmd_f2, 0, 0x6ed9eba1u,13); RR0_K (p71_rmd_f2,    0x6d703ef3u, 5); RL1_XK(p71_rmd_f2, 0, 0x6ed9eba1u,13); RR1_K (p71_rmd_f2,    0x6d703ef3u, 5);
+    RL0_XK(p71_rmd_f2, 6, 0x6ed9eba1u, 6); RR0_XK(p71_rmd_f2, 2, 0x6d703ef3u,14); RL1_XK(p71_rmd_f2, 6, 0x6ed9eba1u, 6); RR1_XK(p71_rmd_f2, 2, 0x6d703ef3u,14);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u, 5); RR0_K (p71_rmd_f2,    0x6d703ef3u,13); RL1_K (p71_rmd_f2,    0x6ed9eba1u, 5); RR1_K (p71_rmd_f2,    0x6d703ef3u,13);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u,12); RR0_XK(p71_rmd_f2, 0, 0x6d703ef3u,13); RL1_K (p71_rmd_f2,    0x6ed9eba1u,12); RR1_XK(p71_rmd_f2, 0, 0x6d703ef3u,13);
+    RL0_XK(p71_rmd_f2, 5, 0x6ed9eba1u, 7); RR0_XK(p71_rmd_f2, 4, 0x6d703ef3u, 7); RL1_XK(p71_rmd_f2, 5, 0x6ed9eba1u, 7); RR1_XK(p71_rmd_f2, 4, 0x6d703ef3u, 7);
+    RL0_K (p71_rmd_f2,    0x6ed9eba1u, 5); RR0_K (p71_rmd_f2,    0x6d703ef3u, 5); RL1_K (p71_rmd_f2,    0x6ed9eba1u, 5); RR1_K (p71_rmd_f2,    0x6d703ef3u, 5);
 
-    /* Fast-reject on out[0] = 0xefcdab89 + cl + dr */
-    uint32x4_t o0 = vaddq_u32(vaddq_u32(vdupq_n_u32(0xefcdab89u), cl), dr);
-    uint32x4_t m0 = vceqq_u32(o0, vdupq_n_u32(target_w[0]));
-    if (__builtin_expect(vmaxvq_u32(m0) == 0u, 1)) {
-        return 0u;
+    /* Round 3: j = 48..63 */
+    RL0_XK(p71_rmd_f3, 1, 0x8f1bbcdcu,11); RR0_K (p71_rmd_f1,    0x7a6d76e9u + 0x80u,15); RL1_XK(p71_rmd_f3, 1, 0x8f1bbcdcu,11); RR1_K (p71_rmd_f1, 0x7a6d76e9u + 0x80u,15);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu,12); RR0_XK(p71_rmd_f1, 6, 0x7a6d76e9u, 5); RL1_K (p71_rmd_f3,    0x8f1bbcdcu,12); RR1_XK(p71_rmd_f1, 6, 0x7a6d76e9u, 5);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu,14); RR0_XK(p71_rmd_f1, 4, 0x7a6d76e9u, 8); RL1_K (p71_rmd_f3,    0x8f1bbcdcu,14); RR1_XK(p71_rmd_f1, 4, 0x7a6d76e9u, 8);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu,15); RR0_XK(p71_rmd_f1, 1, 0x7a6d76e9u,11); RL1_K (p71_rmd_f3,    0x8f1bbcdcu,15); RR1_XK(p71_rmd_f1, 1, 0x7a6d76e9u,11);
+    RL0_XK(p71_rmd_f3, 0, 0x8f1bbcdcu,14); RR0_XK(p71_rmd_f1, 3, 0x7a6d76e9u,14); RL1_XK(p71_rmd_f3, 0, 0x8f1bbcdcu,14); RR1_XK(p71_rmd_f1, 3, 0x7a6d76e9u,14);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu + 0x80u,15); RR0_K (p71_rmd_f1, 0x7a6d76e9u,14); RL1_K (p71_rmd_f3, 0x8f1bbcdcu + 0x80u,15); RR1_K (p71_rmd_f1, 0x7a6d76e9u,14);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RR0_K (p71_rmd_f1,    0x7a6d76e9u, 6); RL1_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RR1_K (p71_rmd_f1,    0x7a6d76e9u, 6);
+    RL0_XK(p71_rmd_f3, 4, 0x8f1bbcdcu, 8); RR0_XK(p71_rmd_f1, 0, 0x7a6d76e9u,14); RL1_XK(p71_rmd_f3, 4, 0x8f1bbcdcu, 8); RR1_XK(p71_rmd_f1, 0, 0x7a6d76e9u,14);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RR0_XK(p71_rmd_f1, 5, 0x7a6d76e9u, 6); RL1_K (p71_rmd_f3,    0x8f1bbcdcu, 9); RR1_XK(p71_rmd_f1, 5, 0x7a6d76e9u, 6);
+    RL0_XK(p71_rmd_f3, 3, 0x8f1bbcdcu,14); RR0_K (p71_rmd_f1,    0x7a6d76e9u, 9); RL1_XK(p71_rmd_f3, 3, 0x8f1bbcdcu,14); RR1_K (p71_rmd_f1,    0x7a6d76e9u, 9);
+    RL0_XK(p71_rmd_f3, 7, 0x8f1bbcdcu, 5); RR0_XK(p71_rmd_f1, 2, 0x7a6d76e9u,12); RL1_XK(p71_rmd_f3, 7, 0x8f1bbcdcu, 5); RR1_XK(p71_rmd_f1, 2, 0x7a6d76e9u,12);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu, 6); RR0_K (p71_rmd_f1,    0x7a6d76e9u, 9); RL1_K (p71_rmd_f3,    0x8f1bbcdcu, 6); RR1_K (p71_rmd_f1,    0x7a6d76e9u, 9);
+    RL0_K (p71_rmd_f3,    0x8f1bbcdcu + 256u, 8); RR0_K (p71_rmd_f1, 0x7a6d76e9u,12); RL1_K (p71_rmd_f3, 0x8f1bbcdcu + 256u, 8); RR1_K (p71_rmd_f1, 0x7a6d76e9u,12);
+    RL0_XK(p71_rmd_f3, 5, 0x8f1bbcdcu, 6); RR0_XK(p71_rmd_f1, 7, 0x7a6d76e9u, 5); RL1_XK(p71_rmd_f3, 5, 0x8f1bbcdcu, 6); RR1_XK(p71_rmd_f1, 7, 0x7a6d76e9u, 5);
+    RL0_XK(p71_rmd_f3, 6, 0x8f1bbcdcu, 5); RR0_K (p71_rmd_f1,    0x7a6d76e9u,15); RL1_XK(p71_rmd_f3, 6, 0x8f1bbcdcu, 5); RR1_K (p71_rmd_f1,    0x7a6d76e9u,15);
+    RL0_XK(p71_rmd_f3, 2, 0x8f1bbcdcu,12); RR0_K (p71_rmd_f1,    0x7a6d76e9u + 256u, 8); RL1_XK(p71_rmd_f3, 2, 0x8f1bbcdcu,12); RR1_K (p71_rmd_f1, 0x7a6d76e9u + 256u, 8);
+
+    /* Round 4: j = 64..75 interleaved + Left j = 76 */
+    RL0_XK(p71_rmd_f4, 4, 0xa953fd4eu, 9); RR0_0 (p71_rmd_f0,  8); RL1_XK(p71_rmd_f4, 4, 0xa953fd4eu, 9); RR1_0 (p71_rmd_f0,  8);
+    RL0_XK(p71_rmd_f4, 0, 0xa953fd4eu,15); RR0_0 (p71_rmd_f0,  5); RL1_XK(p71_rmd_f4, 0, 0xa953fd4eu,15); RR1_0 (p71_rmd_f0,  5);
+    RL0_XK(p71_rmd_f4, 5, 0xa953fd4eu, 5); RR0_0 (p71_rmd_f0, 12); RL1_XK(p71_rmd_f4, 5, 0xa953fd4eu, 5); RR1_0 (p71_rmd_f0, 12);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu,11); RR0_X (p71_rmd_f0, 4, 9); RL1_K (p71_rmd_f4,    0xa953fd4eu,11); RR1_X (p71_rmd_f0, 4, 9);
+    RL0_XK(p71_rmd_f4, 7, 0xa953fd4eu, 6); RR0_X (p71_rmd_f0, 1,12); RL1_XK(p71_rmd_f4, 7, 0xa953fd4eu, 6); RR1_X (p71_rmd_f0, 1,12);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu, 8); RR0_X (p71_rmd_f0, 5, 5); RL1_K (p71_rmd_f4,    0xa953fd4eu, 8); RR1_X (p71_rmd_f0, 5, 5);
+    RL0_XK(p71_rmd_f4, 2, 0xa953fd4eu,13); RR0_K (p71_rmd_f0, 0x80u,14); RL1_XK(p71_rmd_f4, 2, 0xa953fd4eu,13); RR1_K (p71_rmd_f0, 0x80u,14);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu,12); RR0_X (p71_rmd_f0, 7, 6); RL1_K (p71_rmd_f4,    0xa953fd4eu,12); RR1_X (p71_rmd_f0, 7, 6);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu + 256u, 5); RR0_X (p71_rmd_f0, 6, 8); RL1_K (p71_rmd_f4, 0xa953fd4eu + 256u, 5); RR1_X (p71_rmd_f0, 6, 8);
+    RL0_XK(p71_rmd_f4, 1, 0xa953fd4eu,12); RR0_X (p71_rmd_f0, 2,13); RL1_XK(p71_rmd_f4, 1, 0xa953fd4eu,12); RR1_X (p71_rmd_f0, 2,13);
+    RL0_XK(p71_rmd_f4, 3, 0xa953fd4eu,13); RR0_0 (p71_rmd_f0,  6); RL1_XK(p71_rmd_f4, 3, 0xa953fd4eu,13); RR1_0 (p71_rmd_f0,  6);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu + 0x80u,14); RR0_K (p71_rmd_f0, 256u, 5); RL1_K (p71_rmd_f4, 0xa953fd4eu + 0x80u,14); RR1_K (p71_rmd_f0, 256u, 5);
+    RL0_K (p71_rmd_f4,    0xa953fd4eu,11); RL1_K (p71_rmd_f4,    0xa953fd4eu,11);
+
+    const uint32_t tw2 = target_w[2];
+    const uint32_t m0 = ((0x10325476u + p71_rotl32(bl0, 10u) + p71_rotl32(br0, 10u)) == tw2) ? 1u : 0u;
+    const uint32_t m1 = ((0x10325476u + p71_rotl32(bl1, 10u) + p71_rotl32(br1, 10u)) == tw2) ? 2u : 0u;
+    if (__builtin_expect((m0 | m1) == 0u, 1)) return 0u;
+
+    uint32_t mask = 0u;
+    if (m0) {
+        RL0_XK(p71_rmd_f4, 6, 0xa953fd4eu, 8);
+        RL0_K (p71_rmd_f4,    0xa953fd4eu, 5);
+        RL0_K (p71_rmd_f4,    0xa953fd4eu, 6);
+        RR0_X (p71_rmd_f0, 0,15);
+        RR0_X (p71_rmd_f0, 3,13);
+        RR0_0 (p71_rmd_f0, 11);
+        RR0_0 (p71_rmd_f0, 11);
+        if (((0xefcdab89u + cl0 + dr0) == target_w[0]) &&
+            ((0x98badcfeu + dl0 + er0) == target_w[1]) &&
+            ((0xc3d2e1f0u + al0 + br0) == target_w[3]) &&
+            ((0x67452301u + bl0 + cr0) == target_w[4])) {
+            mask |= 1u;
+        }
+    }
+    if (m1) {
+        RL1_XK(p71_rmd_f4, 6, 0xa953fd4eu, 8);
+        RL1_K (p71_rmd_f4,    0xa953fd4eu, 5);
+        RL1_K (p71_rmd_f4,    0xa953fd4eu, 6);
+        RR1_X (p71_rmd_f0, 0,15);
+        RR1_X (p71_rmd_f0, 3,13);
+        RR1_0 (p71_rmd_f0, 11);
+        RR1_0 (p71_rmd_f0, 11);
+        if (((0xefcdab89u + cl1 + dr1) == target_w[0]) &&
+            ((0x98badcfeu + dl1 + er1) == target_w[1]) &&
+            ((0xc3d2e1f0u + al1 + br1) == target_w[3]) &&
+            ((0x67452301u + bl1 + cr1) == target_w[4])) {
+            mask |= 2u;
+        }
     }
 
-    uint32x4_t o1 = vaddq_u32(vaddq_u32(vdupq_n_u32(0x98badcfeu), dl), er);
-    uint32x4_t o2 = vaddq_u32(vaddq_u32(vdupq_n_u32(0x10325476u), el), ar);
-    uint32x4_t o3 = vaddq_u32(vaddq_u32(vdupq_n_u32(0xc3d2e1f0u), al), br);
-    uint32x4_t o4 = vaddq_u32(vaddq_u32(vdupq_n_u32(0x67452301u), bl), cr);
-    uint32x4_t m = vandq_u32(m0, vceqq_u32(o1, vdupq_n_u32(target_w[1])));
-    m = vandq_u32(m, vceqq_u32(o2, vdupq_n_u32(target_w[2])));
+#undef RL0_X
+#undef RL0_XK
+#undef RL0_K
+#undef RL0_0
+#undef RR0_X
+#undef RR0_XK
+#undef RR0_K
+#undef RR0_0
+#undef RL1_X
+#undef RL1_XK
+#undef RL1_K
+#undef RL1_0
+#undef RR1_X
+#undef RR1_XK
+#undef RR1_K
+#undef RR1_0
+    return mask;
+}
+#endif /* !P71_HAS_SIMD4 */
+#undef P71_RMD_S_XK
+#undef P71_RMD_S_X
+#undef P71_RMD_S_K
+#undef P71_RMD_S_0
+
+#if P71_HAS_SIMD4
+/* 4-way SIMD RIPEMD-160 (ARM64 NEON & x86_64 SSE2): pairwise Left/Right interleaved
+ * zero-word elimination + 153-step T_2 early-reject! */
+#if P71_HAS_NEON
+typedef uint32x4_t p71_v4u32_t;
+#  define P71_VDUP(x)           vdupq_n_u32((x))
+#  define P71_VADD(a, b)        vaddq_u32((a), (b))
+#  define P71_VROTL32(v, s)     vsriq_n_u32(vshlq_n_u32((v), (s)), (v), 32 - (s))
+#  define P71_NEON_F0(x, y, z)  veorq_u32(veorq_u32((x), (y)), (z))
+#  define P71_NEON_F1(x, y, z)  vbslq_u32((x), (y), (z))
+#  define P71_NEON_F2(x, y, z)  veorq_u32(vornq_u32((x), (y)), (z))
+#  define P71_NEON_F3(x, y, z)  vbslq_u32((z), (x), (y))
+#  define P71_NEON_F4(x, y, z)  veorq_u32((x), vornq_u32((y), (z)))
+#else
+typedef __m128i p71_v4u32_t;
+#  define P71_VDUP(x)           _mm_set1_epi32((int)(x))
+#  define P71_VADD(a, b)        _mm_add_epi32((a), (b))
+#  define P71_VROTL32(v, s)     _mm_or_si128(_mm_slli_epi32((v), (s)), _mm_srli_epi32((v), 32 - (s)))
+#  define P71_NEON_F0(x, y, z)  _mm_xor_si128(_mm_xor_si128((x), (y)), (z))
+#  define P71_NEON_F1(x, y, z)  _mm_or_si128(_mm_and_si128((x), (y)), _mm_andnot_si128((x), (z)))
+#  define P71_NEON_F2(x, y, z)  _mm_xor_si128(_mm_or_si128((x), _mm_xor_si128((y), _mm_set1_epi32(-1))), (z))
+#  define P71_NEON_F3(x, y, z)  _mm_or_si128(_mm_and_si128((x), (z)), _mm_andnot_si128((z), (y)))
+#  define P71_NEON_F4(x, y, z)  _mm_xor_si128((x), _mm_or_si128((y), _mm_xor_si128((z), _mm_set1_epi32(-1))))
+#endif
+
+#define P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, F, a, b, c, d, e, x_vec, k_vec, s) do { \
+    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (x_vec)); \
+    _t = VADD(_t, (k_vec)); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NX(VTYPE, VADD, VROTL32, F, a, b, c, d, e, x_vec, s) do { \
+    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (x_vec)); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NK(VTYPE, VADD, VROTL32, F, a, b, c, d, e, k_vec, s) do { \
+    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (k_vec)); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_N0(VTYPE, VADD, VROTL32, F, a, b, c, d, e, s) do { \
+    VTYPE _t = VADD((a), F((b), (c), (d))); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+
+#define P71_RMD_PREFIX_76(VTYPE, VDUP, VADD, VROTL32, VF0, VF1, VF2, VF3, VF4) \
+    VTYPE al = VDUP(0x67452301u), bl = VDUP(0xefcdab89u); \
+    VTYPE cl = VDUP(0x98badcfeu), dl = VDUP(0x10325476u), el = VDUP(0xc3d2e1f0u); \
+    VTYPE ar = al, br = bl, cr = cl, dr = dl, er = el; \
+    do { \
+        const VTYPE k80 = VDUP(0x80u), k256 = VDUP(256u); \
+        const VTYPE kr0 = VDUP(0x50a28be6u), kr0_80 = VDUP(0x50a28be6u + 0x80u), kr0_256 = VDUP(0x50a28be6u + 256u); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x0, 11);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x5, kr0, 8); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x1, 14);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0_256, 9); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x2, 15);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x7, kr0, 9); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x3, 12);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x0, kr0, 11); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x4,  5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 13); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x5,  8);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x2, kr0, 15); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x6,  7);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 15); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x7,  9);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x4, kr0, 5); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k80, 11);     P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 7); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 13);          P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x6, kr0, 7); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 14);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 8); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 15);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0_80, 11); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  6);          P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x1, kr0, 14); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  7);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k256, 9);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x3, kr0, 12); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  8);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 6); \
+    } while (0); \
+    do { \
+        const VTYPE kl1 = VDUP(0x5a827999u), kl1_80 = VDUP(0x5a827999u + 0x80u), kl1_256 = VDUP(0x5a827999u + 256u); \
+        const VTYPE kr1 = VDUP(0x5c4dd124u), kr1_80 = VDUP(0x5c4dd124u + 0x80u), kr1_256 = VDUP(0x5c4dd124u + 256u); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x7, kl1, 7);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x6, kr1, 9); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x4, kl1, 6);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 13); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 8);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x3, kr1, 15); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x1, kl1, 13); P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x7, kr1, 7); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 11);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x0, kr1, 12); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x6, kl1, 9);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 8); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 7);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x5, kr1, 9); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x3, kl1, 15); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 11); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 7);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1_256, 7); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x0, kl1, 12); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 7); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 15);     P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1_80, 12); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x5, kl1, 9);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 7); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, x2, kl1, 11); P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x4, kr1, 6); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1_256, 7);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, kr1, 15); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1, 13);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x1, kr1, 13); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1_80, 12);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x2, kr1, 11); \
+    } while (0); \
+    do { \
+        const VTYPE kl2 = VDUP(0x6ed9eba1u), kl2_80 = VDUP(0x6ed9eba1u + 0x80u), kl2_256 = VDUP(0x6ed9eba1u + 256u); \
+        const VTYPE kr2 = VDUP(0x6d703ef3u), kr2_80 = VDUP(0x6d703ef3u + 0x80u), kr2_256 = VDUP(0x6d703ef3u + 256u); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x3, kl2, 11); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 9); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 13);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x5, kr2, 7); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2_256, 6);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x1, kr2, 15); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x4, kl2, 7);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x3, kr2, 11); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 14);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x7, kr2, 8); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 9);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2_256, 6); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2_80, 13);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x6, kr2, 6); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x1, kl2, 15); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 14); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x2, kl2, 14); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 12); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x7, kl2, 8);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2_80, 13); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x0, kl2, 13); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 5); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x6, kl2, 6);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x2, kr2, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 13); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 12);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x0, kr2, 13); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x5, kl2, 7);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x4, kr2, 7); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 5); \
+    } while (0); \
+    do { \
+        const VTYPE kl3 = VDUP(0x8f1bbcdcu), kl3_80 = VDUP(0x8f1bbcdcu + 0x80u), kl3_256 = VDUP(0x8f1bbcdcu + 256u); \
+        const VTYPE kr3 = VDUP(0x7a6d76e9u), kr3_80 = VDUP(0x7a6d76e9u + 0x80u), kr3_256 = VDUP(0x7a6d76e9u + 256u); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x1, kl3, 11); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3_80, 15); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 12);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x6, kr3, 5); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 14);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x4, kr3, 8); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 15);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x1, kr3, 11); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x0, kl3, 14); P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x3, kr3, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3_80, 15);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 9);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 6); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x4, kl3, 8);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x0, kr3, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 9);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x5, kr3, 6); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x3, kl3, 14); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 9); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x7, kl3, 5);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x2, kr3, 12); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3, 6);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 9); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, kl3_256, 8);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 12); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x5, kl3, 6);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, x7, kr3, 5); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x6, kl3, 5);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 15); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x2, kl3, 12); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3_256, 8); \
+    } while (0); \
+    const VTYPE kl4 = VDUP(0xa953fd4eu); \
+    do { \
+        const VTYPE k80 = VDUP(0x80u), k256 = VDUP(256u); \
+        const VTYPE kl4_80 = VDUP(0xa953fd4eu + 0x80u), kl4_256 = VDUP(0xa953fd4eu + 256u); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x4, kl4, 9);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 8); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x0, kl4, 15); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 5); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x5, kl4, 5);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 12); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 11);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x4, 9); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x7, kl4, 6);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x1, 12); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 8);      P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x5, 5); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x2, kl4, 13); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, k80, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 12);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x7, 6); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4_256, 5);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x6, 8); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x1, kl4, 12); P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x2, 13); \
+        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x3, kl4, 13); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 6); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4_80, 14);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, k256, 5); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 11); \
+    } while (0); \
+    VTYPE o2 = VADD(VADD(VDUP(0x10325476u), VROTL32(bl, 10)), VROTL32(br, 10))
+
+#define P71_RMD_SUFFIX_7(VTYPE, VDUP, VADD, VROTL32, VF0, VF4) \
+    P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x6, kl4, 8); \
+    P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 5); \
+    P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 6); \
+    P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x0, 15); \
+    P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x3, 13); \
+    P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 11); \
+    P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 11); \
+    VTYPE o0 = VADD(VADD(VDUP(0xefcdab89u), cl), dr); \
+    VTYPE o1 = VADD(VADD(VDUP(0x98badcfeu), dl), er); \
+    VTYPE o3 = VADD(VADD(VDUP(0xc3d2e1f0u), al), br); \
+    VTYPE o4 = VADD(VADD(VDUP(0x67452301u), bl), cr)
+
+static inline uint32_t p71_ripemd160_x4_vecs_simd4(
+    p71_v4u32_t x0, p71_v4u32_t x1, p71_v4u32_t x2, p71_v4u32_t x3,
+    p71_v4u32_t x4, p71_v4u32_t x5, p71_v4u32_t x6, p71_v4u32_t x7,
+    const uint32_t target_w[5]
+) {
+    P71_RMD_PREFIX_76(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VROTL32,
+                      P71_NEON_F0, P71_NEON_F1, P71_NEON_F2, P71_NEON_F3, P71_NEON_F4);
+#if P71_HAS_NEON
+    uint32x4_t m2 = vceqq_u32(o2, vdupq_n_u32(target_w[2]));
+    if (__builtin_expect(vmaxvq_u32(m2) == 0u, 1)) return 0u;
+#else
+    __m128i m2 = _mm_cmpeq_epi32(o2, _mm_set1_epi32((int)target_w[2]));
+    if (__builtin_expect(_mm_movemask_epi8(m2) == 0, 1)) return 0u;
+#endif
+    P71_RMD_SUFFIX_7(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VROTL32, P71_NEON_F0, P71_NEON_F4);
+#if P71_HAS_NEON
+    uint32x4_t m = vandq_u32(m2, vceqq_u32(o0, vdupq_n_u32(target_w[0])));
+    m = vandq_u32(m, vceqq_u32(o1, vdupq_n_u32(target_w[1])));
     m = vandq_u32(m, vceqq_u32(o3, vdupq_n_u32(target_w[3])));
     m = vandq_u32(m, vceqq_u32(o4, vdupq_n_u32(target_w[4])));
     uint32_t lanes[4];
@@ -973,28 +1644,267 @@ static inline uint32_t p71_ripemd160_x4_match(
         if (lanes[i] != 0u) mask |= (1u << i);
     }
     return mask;
+#else
+    __m128i m = _mm_and_si128(m2, _mm_cmpeq_epi32(o0, _mm_set1_epi32((int)target_w[0])));
+    m = _mm_and_si128(m, _mm_cmpeq_epi32(o1, _mm_set1_epi32((int)target_w[1])));
+    m = _mm_and_si128(m, _mm_cmpeq_epi32(o3, _mm_set1_epi32((int)target_w[3])));
+    m = _mm_and_si128(m, _mm_cmpeq_epi32(o4, _mm_set1_epi32((int)target_w[4])));
+    int bmask = _mm_movemask_epi8(m);
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (((bmask >> (4u * i)) & 0xF) == 0xF) mask |= (1u << i);
+    }
+    return mask;
+#endif
 }
+
+#if P71_HAS_X86_RUNTIME_SIMD
+#define P71_AVX2_DUP(x)       _mm256_set1_epi32((int)(x))
+#define P71_AVX2_ADD(a, b)    _mm256_add_epi32((a), (b))
+#define P71_AVX2_ROTL32(v, s) _mm256_or_si256(_mm256_slli_epi32((v), (s)), _mm256_srli_epi32((v), 32 - (s)))
+#define P71_AVX2_F0(x, y, z)  _mm256_xor_si256(_mm256_xor_si256((x), (y)), (z))
+#define P71_AVX2_F1(x, y, z)  _mm256_or_si256(_mm256_and_si256((x), (y)), _mm256_andnot_si256((x), (z)))
+#define P71_AVX2_F2(x, y, z)  _mm256_xor_si256(_mm256_or_si256((x), _mm256_xor_si256((y), _mm256_set1_epi32(-1))), (z))
+#define P71_AVX2_F3(x, y, z)  _mm256_or_si256(_mm256_and_si256((x), (z)), _mm256_andnot_si256((z), (y)))
+#define P71_AVX2_F4(x, y, z)  _mm256_xor_si256((x), _mm256_or_si256((y), _mm256_xor_si256((z), _mm256_set1_epi32(-1))))
+
+static inline __attribute__((target("avx2,bmi,bmi2"))) uint32_t p71_ripemd160_x8_match_avx2(
+    const uint32_t s0[8], const uint32_t s1[8], const uint32_t s2[8], const uint32_t s3[8],
+    const uint32_t s4[8], const uint32_t s5[8], const uint32_t s6[8], const uint32_t s7[8],
+    const uint32_t target_w[5]
+) {
+    const __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)s0);
+    const __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)s1);
+    const __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)s2);
+    const __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)s3);
+    const __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)s4);
+    const __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)s5);
+    const __m256i r6 = _mm256_loadu_si256((const __m256i *)(const void *)s6);
+    const __m256i r7 = _mm256_loadu_si256((const __m256i *)(const void *)s7);
+
+    const __m256i t0 = _mm256_unpacklo_epi32(r0, r1), t1 = _mm256_unpackhi_epi32(r0, r1);
+    const __m256i t2 = _mm256_unpacklo_epi32(r2, r3), t3 = _mm256_unpackhi_epi32(r2, r3);
+    const __m256i t4 = _mm256_unpacklo_epi32(r4, r5), t5 = _mm256_unpackhi_epi32(r4, r5);
+    const __m256i t6 = _mm256_unpacklo_epi32(r6, r7), t7 = _mm256_unpackhi_epi32(r6, r7);
+
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
+    const __m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
+
+    const __m256i x0 = _mm256_permute2x128_si256(u0, u4, 0x20);
+    const __m256i x1 = _mm256_permute2x128_si256(u1, u5, 0x20);
+    const __m256i x2 = _mm256_permute2x128_si256(u2, u6, 0x20);
+    const __m256i x3 = _mm256_permute2x128_si256(u3, u7, 0x20);
+    const __m256i x4 = _mm256_permute2x128_si256(u0, u4, 0x31);
+    const __m256i x5 = _mm256_permute2x128_si256(u1, u5, 0x31);
+    const __m256i x6 = _mm256_permute2x128_si256(u2, u6, 0x31);
+    const __m256i x7 = _mm256_permute2x128_si256(u3, u7, 0x31);
+
+    P71_RMD_PREFIX_76(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_ROTL32,
+                      P71_AVX2_F0, P71_AVX2_F1, P71_AVX2_F2, P71_AVX2_F3, P71_AVX2_F4);
+    const __m256i m2 = _mm256_cmpeq_epi32(o2, _mm256_set1_epi32((int)target_w[2]));
+    if (__builtin_expect(_mm256_movemask_epi8(m2) == 0, 1)) return 0u;
+    P71_RMD_SUFFIX_7(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_ROTL32, P71_AVX2_F0, P71_AVX2_F4);
+
+    __m256i m = _mm256_and_si256(m2, _mm256_cmpeq_epi32(o0, _mm256_set1_epi32((int)target_w[0])));
+    m = _mm256_and_si256(m, _mm256_cmpeq_epi32(o1, _mm256_set1_epi32((int)target_w[1])));
+    m = _mm256_and_si256(m, _mm256_cmpeq_epi32(o3, _mm256_set1_epi32((int)target_w[3])));
+    m = _mm256_and_si256(m, _mm256_cmpeq_epi32(o4, _mm256_set1_epi32((int)target_w[4])));
+    const int bmask = _mm256_movemask_epi8(m);
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (((bmask >> (4u * i)) & 0xF) == 0xF) mask |= (1u << i);
+    }
+    return mask;
+}
+#undef P71_AVX2_DUP
+#undef P71_AVX2_ADD
+#undef P71_AVX2_ROTL32
+#undef P71_AVX2_F0
+#undef P71_AVX2_F1
+#undef P71_AVX2_F2
+#undef P71_AVX2_F3
+#undef P71_AVX2_F4
+#endif
+
+#undef P71_RMD_PREFIX_76
+#undef P71_RMD_SUFFIX_7
+#undef P71_RMD_STEP_NXK
+#undef P71_RMD_STEP_NX
+#undef P71_RMD_STEP_NK
+#undef P71_RMD_STEP_N0
+
+#if !(P71_HAS_ARM_SHA2 && P71_HAS_NEON)
+/* Returns 4-bit lane mask of any full 160-bit match against target_w[0..4]. */
+static inline uint32_t p71_ripemd160_x4_match(
+    const uint32_t s0[8],
+    const uint32_t s1[8],
+    const uint32_t s2[8],
+    const uint32_t s3[8],
+    const uint32_t target_w[5]
+) {
+    p71_v4u32_t x0, x1, x2, x3, x4, x5, x6, x7;
+#if P71_HAS_NEON
+    {
+        uint32x4_t r0 = vld1q_u32(s0), r1 = vld1q_u32(s1), r2 = vld1q_u32(s2), r3 = vld1q_u32(s3);
+        uint32x4_t t0 = vtrn1q_u32(r0, r1), t1 = vtrn2q_u32(r0, r1);
+        uint32x4_t t2 = vtrn1q_u32(r2, r3), t3 = vtrn2q_u32(r2, r3);
+        x0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        x1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        x2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        x3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    }
+    {
+        uint32x4_t r4 = vld1q_u32(s0 + 4), r5 = vld1q_u32(s1 + 4), r6 = vld1q_u32(s2 + 4), r7 = vld1q_u32(s3 + 4);
+        uint32x4_t t0 = vtrn1q_u32(r4, r5), t1 = vtrn2q_u32(r4, r5);
+        uint32x4_t t2 = vtrn1q_u32(r6, r7), t3 = vtrn2q_u32(r6, r7);
+        x4 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        x5 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        x6 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        x7 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    }
+#else
+    {
+        __m128i r0 = _mm_loadu_si128((const __m128i *)(const void *)s0);
+        __m128i r1 = _mm_loadu_si128((const __m128i *)(const void *)s1);
+        __m128i r2 = _mm_loadu_si128((const __m128i *)(const void *)s2);
+        __m128i r3 = _mm_loadu_si128((const __m128i *)(const void *)s3);
+        __m128i t0 = _mm_unpacklo_epi32(r0, r1), t1 = _mm_unpackhi_epi32(r0, r1);
+        __m128i t2 = _mm_unpacklo_epi32(r2, r3), t3 = _mm_unpackhi_epi32(r2, r3);
+        x0 = _mm_unpacklo_epi64(t0, t2);
+        x1 = _mm_unpackhi_epi64(t0, t2);
+        x2 = _mm_unpacklo_epi64(t1, t3);
+        x3 = _mm_unpackhi_epi64(t1, t3);
+    }
+    {
+        __m128i r4 = _mm_loadu_si128((const __m128i *)(const void *)(s0 + 4));
+        __m128i r5 = _mm_loadu_si128((const __m128i *)(const void *)(s1 + 4));
+        __m128i r6 = _mm_loadu_si128((const __m128i *)(const void *)(s2 + 4));
+        __m128i r7 = _mm_loadu_si128((const __m128i *)(const void *)(s3 + 4));
+        __m128i t0 = _mm_unpacklo_epi32(r4, r5), t1 = _mm_unpackhi_epi32(r4, r5);
+        __m128i t2 = _mm_unpacklo_epi32(r6, r7), t3 = _mm_unpackhi_epi32(r6, r7);
+        x4 = _mm_unpacklo_epi64(t0, t2);
+        x5 = _mm_unpackhi_epi64(t0, t2);
+        x6 = _mm_unpacklo_epi64(t1, t3);
+        x7 = _mm_unpackhi_epi64(t1, t3);
+    }
+#endif
+    return p71_ripemd160_x4_vecs_simd4(x0, x1, x2, x3, x4, x5, x6, x7, target_w);
+}
+#endif
+
+#if P71_HAS_ARM_SHA2 && P71_HAS_NEON
+/* 4x interleaved ARMv8.2-A HW SHA-256 + in-register 4x4 transpose -> 4-way NEON RIPEMD-160 */
+static inline uint32_t p71_sha256_x4_to_rmd160_neon(
+    const p71_fe64_t xs[4],
+    const uint32_t y_odds[4],
+    const uint32_t target_w[5]
+) {
+    const uint32x4_t iv0 = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au };
+    const uint32x4_t iv1 = { 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+    uint32x4_t s0_0 = iv0, s1_0 = iv1;
+    uint32x4_t s0_1 = iv0, s1_1 = iv1;
+    uint32x4_t s0_2 = iv0, s1_2 = iv1;
+    uint32x4_t s0_3 = iv0, s1_3 = iv1;
+
+    uint32x4_t m0_0, m1_0, m2_0, m3_0;
+    uint32x4_t m0_1, m1_1, m2_1, m3_1;
+    uint32x4_t m0_2, m1_2, m2_2, m3_2;
+    uint32x4_t m0_3, m1_3, m2_3, m3_3;
+    p71_load_pub33_msg_neon(xs[0].v, y_odds[0], &m0_0, &m1_0, &m2_0, &m3_0);
+    p71_load_pub33_msg_neon(xs[1].v, y_odds[1], &m0_1, &m1_1, &m2_1, &m3_1);
+    p71_load_pub33_msg_neon(xs[2].v, y_odds[2], &m0_2, &m1_2, &m2_2, &m3_2);
+    p71_load_pub33_msg_neon(xs[3].v, y_odds[3], &m0_3, &m1_3, &m2_3, &m3_3);
+
+#define P71_SHA2_X4_R4(M0, M1, M2, M3, K_OFF) do { \
+    const uint32x4_t _kv = vld1q_u32(P71_SHA256_K + (K_OFF)); \
+    const uint32x4_t _t0 = vaddq_u32((M0), _kv); \
+    const uint32x4_t _t1 = vaddq_u32((M1), _kv); \
+    const uint32x4_t _t2 = vaddq_u32((M2), _kv); \
+    const uint32x4_t _t3 = vaddq_u32((M3), _kv); \
+    uint32x4_t _sp; \
+    _sp = s0_0; s0_0 = vsha256hq_u32(s0_0, s1_0, _t0); s1_0 = vsha256h2q_u32(s1_0, _sp, _t0); \
+    _sp = s0_1; s0_1 = vsha256hq_u32(s0_1, s1_1, _t1); s1_1 = vsha256h2q_u32(s1_1, _sp, _t1); \
+    _sp = s0_2; s0_2 = vsha256hq_u32(s0_2, s1_2, _t2); s1_2 = vsha256h2q_u32(s1_2, _sp, _t2); \
+    _sp = s0_3; s0_3 = vsha256hq_u32(s0_3, s1_3, _t3); s1_3 = vsha256h2q_u32(s1_3, _sp, _t3); \
+} while (0)
+#define P71_SHA2_X4_R4_UPD(MA0, MB0, MC0, MD0, MA1, MB1, MC1, MD1, MA2, MB2, MC2, MD2, MA3, MB3, MC3, MD3, K_OFF) do { \
+    P71_SHA2_X4_R4(MA0, MA1, MA2, MA3, K_OFF); \
+    const uint32x4_t _su0 = vsha256su0q_u32((MA0), (MB0)); \
+    const uint32x4_t _su1 = vsha256su0q_u32((MA1), (MB1)); \
+    const uint32x4_t _su2 = vsha256su0q_u32((MA2), (MB2)); \
+    const uint32x4_t _su3 = vsha256su0q_u32((MA3), (MB3)); \
+    (MA0) = vsha256su1q_u32(_su0, (MC0), (MD0)); \
+    (MA1) = vsha256su1q_u32(_su1, (MC1), (MD1)); \
+    (MA2) = vsha256su1q_u32(_su2, (MC2), (MD2)); \
+    (MA3) = vsha256su1q_u32(_su3, (MC3), (MD3)); \
+} while (0)
+
+    P71_SHA2_X4_R4_UPD(m0_0, m1_0, m2_0, m3_0, m0_1, m1_1, m2_1, m3_1, m0_2, m1_2, m2_2, m3_2, m0_3, m1_3, m2_3, m3_3,  0);
+    P71_SHA2_X4_R4_UPD(m1_0, m2_0, m3_0, m0_0, m1_1, m2_1, m3_1, m0_1, m1_2, m2_2, m3_2, m0_2, m1_3, m2_3, m3_3, m0_3,  4);
+    P71_SHA2_X4_R4_UPD(m2_0, m3_0, m0_0, m1_0, m2_1, m3_1, m0_1, m1_1, m2_2, m3_2, m0_2, m1_2, m2_3, m3_3, m0_3, m1_3,  8);
+    P71_SHA2_X4_R4_UPD(m3_0, m0_0, m1_0, m2_0, m3_1, m0_1, m1_1, m2_1, m3_2, m0_2, m1_2, m2_2, m3_3, m0_3, m1_3, m2_3, 12);
+    P71_SHA2_X4_R4_UPD(m0_0, m1_0, m2_0, m3_0, m0_1, m1_1, m2_1, m3_1, m0_2, m1_2, m2_2, m3_2, m0_3, m1_3, m2_3, m3_3, 16);
+    P71_SHA2_X4_R4_UPD(m1_0, m2_0, m3_0, m0_0, m1_1, m2_1, m3_1, m0_1, m1_2, m2_2, m3_2, m0_2, m1_3, m2_3, m3_3, m0_3, 20);
+    P71_SHA2_X4_R4_UPD(m2_0, m3_0, m0_0, m1_0, m2_1, m3_1, m0_1, m1_1, m2_2, m3_2, m0_2, m1_2, m2_3, m3_3, m0_3, m1_3, 24);
+    P71_SHA2_X4_R4_UPD(m3_0, m0_0, m1_0, m2_0, m3_1, m0_1, m1_1, m2_1, m3_2, m0_2, m1_2, m2_2, m3_3, m0_3, m1_3, m2_3, 28);
+    P71_SHA2_X4_R4_UPD(m0_0, m1_0, m2_0, m3_0, m0_1, m1_1, m2_1, m3_1, m0_2, m1_2, m2_2, m3_2, m0_3, m1_3, m2_3, m3_3, 32);
+    P71_SHA2_X4_R4_UPD(m1_0, m2_0, m3_0, m0_0, m1_1, m2_1, m3_1, m0_1, m1_2, m2_2, m3_2, m0_2, m1_3, m2_3, m3_3, m0_3, 36);
+    P71_SHA2_X4_R4_UPD(m2_0, m3_0, m0_0, m1_0, m2_1, m3_1, m0_1, m1_1, m2_2, m3_2, m0_2, m1_2, m2_3, m3_3, m0_3, m1_3, 40);
+    P71_SHA2_X4_R4_UPD(m3_0, m0_0, m1_0, m2_0, m3_1, m0_1, m1_1, m2_1, m3_2, m0_2, m1_2, m2_2, m3_3, m0_3, m1_3, m2_3, 44);
+    P71_SHA2_X4_R4(m0_0, m0_1, m0_2, m0_3, 48);
+    P71_SHA2_X4_R4(m1_0, m1_1, m1_2, m1_3, 52);
+    P71_SHA2_X4_R4(m2_0, m2_1, m2_2, m2_3, 56);
+    P71_SHA2_X4_R4(m3_0, m3_1, m3_2, m3_3, 60);
+#undef P71_SHA2_X4_R4
+#undef P71_SHA2_X4_R4_UPD
+
+    s0_0 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s0_0, iv0))));
+    s0_1 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s0_1, iv0))));
+    s0_2 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s0_2, iv0))));
+    s0_3 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s0_3, iv0))));
+    s1_0 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s1_0, iv1))));
+    s1_1 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s1_1, iv1))));
+    s1_2 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s1_2, iv1))));
+    s1_3 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(s1_3, iv1))));
+
+    uint32x4_t x0, x1, x2, x3, x4, x5, x6, x7;
+    {
+        uint32x4_t a0 = vtrn1q_u32(s0_0, s0_1), a1 = vtrn2q_u32(s0_0, s0_1);
+        uint32x4_t a2 = vtrn1q_u32(s0_2, s0_3), a3 = vtrn2q_u32(s0_2, s0_3);
+        x0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+        x1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+        x2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2)));
+        x3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)));
+    }
+    {
+        uint32x4_t b0 = vtrn1q_u32(s1_0, s1_1), b1 = vtrn2q_u32(s1_0, s1_1);
+        uint32x4_t b2 = vtrn1q_u32(s1_2, s1_3), b3 = vtrn2q_u32(s1_2, s1_3);
+        x4 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b2)));
+        x5 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b3)));
+        x6 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b2)));
+        x7 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b3)));
+    }
+    return p71_ripemd160_x4_vecs_simd4(x0, x1, x2, x3, x4, x5, x6, x7, target_w);
+}
+#endif
+
+#undef P71_VDUP
+#undef P71_VADD
 #undef P71_VROTL32
 #undef P71_NEON_F0
 #undef P71_NEON_F1
 #undef P71_NEON_F2
 #undef P71_NEON_F3
 #undef P71_NEON_F4
-#undef P71_RMD_STEP_L
-#undef P71_RMD_STEP_L_Z
-#undef P71_RMD_STEP_L_K0
-#undef P71_RMD_STEP_L_Z_K0
-#endif /* P71_HAS_NEON */
+#endif /* P71_HAS_SIMD4 */
 
 /* ============================================================================
  * Autoresearch-Tuned 4x64 secp256k1 Field Arithmetic (ARM64 Asm + SafeGCD62)
  * ============================================================================ */
 
 #define P71_SECP_C64 0x1000003D1ULL
-
-typedef struct { uint64_t v[4]; } p71_fe64_t;
-typedef struct { p71_fe64_t x, y; uint8_t inf; } p71_aff64_t;
-typedef struct { p71_fe64_t x, y, z; uint8_t inf; } p71_jac64_t;
 
 static inline p71_fe64_t fe64_zero(void) { p71_fe64_t r = {{0ULL,0ULL,0ULL,0ULL}}; return r; }
 static inline p71_fe64_t fe64_one(void)  { p71_fe64_t r = {{1ULL,0ULL,0ULL,0ULL}}; return r; }
@@ -1027,11 +1937,11 @@ static inline p71_aff64_t aff64_from_kng(const kng_affine_t *p) {
 }
 
 #if defined(__SIZEOF_INT128__)
-typedef unsigned __int128 p71_u128_t;
-typedef __int128          p71_s128_t;
+__extension__ typedef unsigned __int128 p71_u128_t;
+__extension__ typedef __int128          p71_s128_t;
 
 static inline p71_fe64_t fe64_norm(p71_fe64_t r) {
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     p71_fe64_t out;
     uint64_t s0, s1, s2, s3;
     const uint64_t c64 = P71_SECP_C64;
@@ -1064,7 +1974,7 @@ static inline p71_fe64_t fe64_norm(p71_fe64_t r) {
 }
 
 static inline p71_fe64_t fe64_add(p71_fe64_t a, p71_fe64_t b) {
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     p71_fe64_t out;
     uint64_t t0, t1, t2, t3, c1;
     const uint64_t c64 = P71_SECP_C64;
@@ -1110,7 +2020,7 @@ static inline p71_fe64_t fe64_add(p71_fe64_t a, p71_fe64_t b) {
 }
 
 static inline p71_fe64_t fe64_sub(p71_fe64_t a, p71_fe64_t b) {
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     p71_fe64_t out;
     uint64_t t0, t1, t2, t3, adj;
     const uint64_t c64 = P71_SECP_C64;
@@ -1155,7 +2065,7 @@ static inline p71_fe64_t fe64_neg(p71_fe64_t a) {
     return fe64_sub(fe64_zero(), a);
 }
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
 #define P71_ARM64_REDUCE512_NR_ASM \
     "mul   %[lo], %[t4], %[c64]\n\t" \
     "mul   %[hi], %[t5], %[c64]\n\t" \
@@ -1385,8 +2295,31 @@ static inline p71_fe64_t fe64_sqr(p71_fe64_t a) {
     );
     return out;
 }
+
+static inline p71_fe64_t fe64_sqr_nr(p71_fe64_t a) {
+    p71_fe64_t out;
+    uint64_t t4, t5, t6, t7, lo, hi, r4;
+    const uint64_t c64 = P71_SECP_C64;
+    __asm__ (
+        P71_ARM64_SQR512_BODY
+        P71_ARM64_REDUCE512_NR_ASM
+        : [t0] "=&r" (out.v[0]), [t1] "=&r" (out.v[1]),
+          [t2] "=&r" (out.v[2]), [t3] "=&r" (out.v[3]),
+          [t4] "=&r" (t4), [t5] "=&r" (t5), [t6] "=&r" (t6), [t7] "=&r" (t7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [r4] "=&r" (r4)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    return out;
+}
+
+#undef P71_ARM64_REDUCE512_NR_ASM
+#undef P71_ARM64_REDUCE512_ASM
+#undef P71_ARM64_MUL512_BODY
+#undef P71_ARM64_SQR512_BODY
 #else
-static inline p71_fe64_t fe64_reduce512(const uint64_t t[8]) {
+static inline p71_fe64_t fe64_reduce512_nr(const uint64_t t[8]) {
     p71_u128_t acc;
     acc  = (p71_u128_t)t[4] * P71_SECP_C64 + t[0]; uint64_t r0 = (uint64_t)acc; acc >>= 64;
     acc += (p71_u128_t)t[5] * P71_SECP_C64 + t[1]; uint64_t r1 = (uint64_t)acc; acc >>= 64;
@@ -1406,10 +2339,10 @@ static inline p71_fe64_t fe64_reduce512(const uint64_t t[8]) {
     out.v[1] = (uint64_t)w; w = (w >> 64) + r2;
     out.v[2] = (uint64_t)w; w = (w >> 64) + r3;
     out.v[3] = (uint64_t)w;
-    return fe64_norm(out);
+    return out;
 }
 
-static inline p71_fe64_t fe64_mul(p71_fe64_t a, p71_fe64_t b) {
+static inline p71_fe64_t fe64_mul_nr(p71_fe64_t a, p71_fe64_t b) {
     uint64_t t[8];
     p71_u128_t c;
     c = (p71_u128_t)a.v[0] * b.v[0];          t[0] = (uint64_t)c; c >>= 64;
@@ -1431,14 +2364,14 @@ static inline p71_fe64_t fe64_mul(p71_fe64_t a, p71_fe64_t b) {
     c += (p71_u128_t)a.v[3] * b.v[1] + t[4];  t[4] = (uint64_t)c; c >>= 64;
     c += (p71_u128_t)a.v[3] * b.v[2] + t[5];  t[5] = (uint64_t)c; c >>= 64;
     c += (p71_u128_t)a.v[3] * b.v[3] + t[6];  t[6] = (uint64_t)c; t[7] = (uint64_t)(c >> 64);
-    return fe64_reduce512(t);
+    return fe64_reduce512_nr(t);
 }
 
-static inline p71_fe64_t fe64_mul_nr(p71_fe64_t a, p71_fe64_t b) {
-    return fe64_mul(a, b);
+static inline p71_fe64_t fe64_mul(p71_fe64_t a, p71_fe64_t b) {
+    return fe64_norm(fe64_mul_nr(a, b));
 }
 
-static inline p71_fe64_t fe64_sqr(p71_fe64_t a) {
+static inline p71_fe64_t fe64_sqr_nr(p71_fe64_t a) {
     uint64_t t[8];
     const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
     p71_u128_t p, c;
@@ -1466,9 +2399,151 @@ static inline p71_fe64_t fe64_sqr(p71_fe64_t a) {
     p = (p71_u128_t)a3 * a3;
     s = (p71_u128_t)t[6] + (uint64_t)p + c; t[6] = (uint64_t)s; c = s >> 64;
     t[7] = t[7] + (uint64_t)(p >> 64) + (uint64_t)c;
-    return fe64_reduce512(t);
+    return fe64_reduce512_nr(t);
+}
+
+static inline p71_fe64_t fe64_sqr(p71_fe64_t a) {
+    return fe64_norm(fe64_sqr_nr(a));
 }
 #endif
+
+static inline bool fe64_is_zero_nr(p71_fe64_t a) {
+    return ((a.v[0] | a.v[1] | a.v[2] | a.v[3]) == 0ULL) ||
+           (a.v[0] == 0xFFFFFFFEFFFFFC2FULL && (a.v[1] & a.v[2] & a.v[3]) == UINT64_MAX);
+}
+
+/* Exact certified upper-limb quotient parity oracle for (a * b - py) mod p & 1.
+ * Requires canonical b, py in [0, p - 1]; a may be unnormalized in [0, 2^256 - 1]. */
+static inline uint32_t fe64_mul_sub_parity(p71_fe64_t a, p71_fe64_t b, p71_fe64_t py) {
+#if !defined(P71_FORCE_PORTABLE_TEST) && defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    uint64_t t3_hat, t4, w3_lo, q1, t5, t6, t7, lo, hi;
+    const uint64_t c64 = P71_SECP_C64;
+    __asm__ (
+        "umulh %[t3], %[a0], %[b2]\n\t"
+        "mul   %[lo], %[a0], %[b3]\n\t"
+        "umulh %[t4], %[a0], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adc   %[t4], %[t4], xzr\n\t"
+
+        "umulh %[lo], %[a1], %[b1]\n\t"
+        "mul   %[hi], %[a1], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a1], %[b3]\n\t"
+        "adc   %[t5], %[lo], xzr\n\t"
+        "mul   %[lo], %[a1], %[b2]\n\t"
+        "umulh %[hi], %[a1], %[b2]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adc   %[t5], %[t5], xzr\n\t"
+
+        "umulh %[lo], %[a2], %[b0]\n\t"
+        "mul   %[hi], %[a2], %[b2]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[b3]\n\t"
+        "umulh %[hi], %[a2], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[hi], xzr\n\t"
+        "mul   %[lo], %[a2], %[b1]\n\t"
+        "umulh %[hi], %[a2], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a2], %[b2]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[t6], xzr\n\t"
+
+        "mul   %[lo], %[a3], %[b0]\n\t"
+        "mul   %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "mul   %[lo], %[a3], %[b2]\n\t"
+        "mul   %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adcs  %[t6], %[t6], %[hi]\n\t"
+        "adc   %[t7], xzr, xzr\n\t"
+        "umulh %[lo], %[a3], %[b0]\n\t"
+        "umulh %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "umulh %[lo], %[a3], %[b2]\n\t"
+        "umulh %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t6], %[t6], %[lo]\n\t"
+        "adc   %[t7], %[t7], %[hi]\n\t"
+
+        "umulh %[lo], %[t6], %[c64]\n\t"
+        "mul   %[hi], %[t7], %[c64]\n\t"
+        "umulh %[q1], %[t7], %[c64]\n\t"
+        "adds  %[w3], %[t3], %[lo]\n\t"
+        "adc   %[q1], %[q1], xzr\n\t"
+        "adds  %[w3], %[w3], %[hi]\n\t"
+        "adc   %[q1], %[q1], xzr\n\t"
+        : [t3] "=&r" (t3_hat), [t4] "=&r" (t4), [w3] "=&r" (w3_lo), [q1] "=&r" (q1),
+          [t5] "=&r" (t5), [t6] "=&r" (t6), [t7] "=&r" (t7), [lo] "=&r" (lo), [hi] "=&r" (hi)
+        : [a0] "r" (a.v[0]), [a1] "r" (a.v[1]), [a2] "r" (a.v[2]), [a3] "r" (a.v[3]),
+          [b0] "r" (b.v[0]), [b1] "r" (b.v[1]), [b2] "r" (b.v[2]), [b3] "r" (b.v[3]),
+          [c64] "r" (c64)
+        : "cc"
+    );
+    if (__builtin_expect(t3_hat <= UINT64_MAX - 8ULL &&
+                         w3_lo  <= UINT64_MAX - 16ULL &&
+                         (w3_lo + 12ULL < py.v[3] || w3_lo > py.v[3]), 1)) {
+        uint64_t r_odd = (a.v[0] & b.v[0]) ^ t4 ^ q1;
+        uint64_t lt_py = (w3_lo < py.v[3]) ? 1ULL : 0ULL;
+        return (uint32_t)((r_odd ^ py.v[0] ^ lt_py) & 1ULL);
+    }
+    p71_fe64_t full = fe64_sub(fe64_mul(a, b), py);
+    return (uint32_t)(full.v[0] & 1ULL);
+#else
+    const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
+    const uint64_t b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3];
+
+    p71_u128_t c2 = ((p71_u128_t)a0 * b2 >> 64)
+                  + ((p71_u128_t)a1 * b1 >> 64)
+                  + ((p71_u128_t)a2 * b0 >> 64);
+
+    p71_u128_t p30 = (p71_u128_t)a0 * b3;
+    p71_u128_t p31 = (p71_u128_t)a1 * b2;
+    p71_u128_t p32 = (p71_u128_t)a2 * b1;
+    p71_u128_t p33 = (p71_u128_t)a3 * b0;
+    p71_u128_t c3_lo = c2 + (uint64_t)p30 + (uint64_t)p31 + (uint64_t)p32 + (uint64_t)p33;
+    uint64_t t3_hat = (uint64_t)c3_lo;
+    p71_u128_t c4 = (c3_lo >> 64) + (p30 >> 64) + (p31 >> 64) + (p32 >> 64) + (p33 >> 64);
+
+    p71_u128_t p40 = (p71_u128_t)a1 * b3;
+    p71_u128_t p41 = (p71_u128_t)a2 * b2;
+    p71_u128_t p42 = (p71_u128_t)a3 * b1;
+    p71_u128_t c4_lo = c4 + (uint64_t)p40 + (uint64_t)p41 + (uint64_t)p42;
+    uint64_t t4 = (uint64_t)c4_lo;
+    p71_u128_t c5 = (c4_lo >> 64) + (p40 >> 64) + (p41 >> 64) + (p42 >> 64);
+
+    p71_u128_t p50 = (p71_u128_t)a2 * b3;
+    p71_u128_t p51 = (p71_u128_t)a3 * b2;
+    p71_u128_t c5_lo = c5 + (uint64_t)p50 + (uint64_t)p51;
+    p71_u128_t c6 = (c5_lo >> 64) + (p50 >> 64) + (p51 >> 64);
+
+    p71_u128_t p60 = (p71_u128_t)a3 * b3;
+    p71_u128_t c6_lo = c6 + (uint64_t)p60;
+    uint64_t t6 = (uint64_t)c6_lo;
+    uint64_t t7 = (uint64_t)((c6_lo >> 64) + (p60 >> 64));
+
+    p71_u128_t w3_full = (p71_u128_t)t3_hat
+                       + (p71_u128_t)P71_SECP_C64 * t7
+                       + (uint64_t)(((p71_u128_t)P71_SECP_C64 * t6) >> 64);
+    uint64_t w3_lo = (uint64_t)w3_full;
+    uint64_t q1    = (uint64_t)(w3_full >> 64);
+
+    if (__builtin_expect(t3_hat <= UINT64_MAX - 8ULL &&
+                         w3_lo  <= UINT64_MAX - 16ULL &&
+                         (w3_lo + 12ULL < py.v[3] || w3_lo > py.v[3]), 1)) {
+        uint64_t r_odd = (a0 & b0) ^ t4 ^ q1;
+        uint64_t lt_py = (w3_lo < py.v[3]) ? 1ULL : 0ULL;
+        return (uint32_t)((r_odd ^ py.v[0] ^ lt_py) & 1ULL);
+    }
+    p71_fe64_t full = fe64_sub(fe64_mul(a, b), py);
+    return (uint32_t)(full.v[0] & 1ULL);
+#endif
+}
 
 /* SafeGCD62 modular inverse mod secp256k1 p */
 #define P71_M62_MASK 0x3FFFFFFFFFFFFFFFULL
@@ -1600,7 +2675,7 @@ static inline p71_fe62_t p71_step_de_62(int64_t u, int64_t v, const p71_fe62_t *
     return out;
 }
 
-static p71_fe64_t fe64_inv(p71_fe64_t a) {
+static inline p71_fe64_t fe64_inv_inline(p71_fe64_t a) {
     a = fe64_norm(a);
     if (fe64_is_zero(a)) return fe64_zero();
     p71_fe62_t f = {{ P71_SECP_P62[0], P71_SECP_P62[1], P71_SECP_P62[2], P71_SECP_P62[3], P71_SECP_P62[4] }};
@@ -1636,6 +2711,16 @@ static p71_fe64_t fe64_inv(p71_fe64_t a) {
     }
     return fe62_to_fe64(d);
 }
+
+static p71_fe64_t fe64_inv(p71_fe64_t a) {
+    return fe64_inv_inline(a);
+}
+
+#if P71_HAS_X86_RUNTIME_SIMD
+static __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_inv_bmi2(p71_fe64_t a) {
+    return fe64_inv_inline(a);
+}
+#endif
 #else
 static inline p71_fe64_t fe64_norm(p71_fe64_t r) { return r; }
 static inline p71_fe64_t fe64_add(p71_fe64_t a, p71_fe64_t b) {
@@ -1653,95 +2738,106 @@ static inline p71_fe64_t fe64_mul(p71_fe64_t a, p71_fe64_t b) {
 }
 static inline p71_fe64_t fe64_mul_nr(p71_fe64_t a, p71_fe64_t b) { return fe64_mul(a, b); }
 static inline p71_fe64_t fe64_sqr(p71_fe64_t a) { return fe64_mul(a, a); }
+static inline p71_fe64_t fe64_sqr_nr(p71_fe64_t a) { return fe64_sqr(a); }
+static inline bool fe64_is_zero_nr(p71_fe64_t a) { return fe64_is_zero(a); }
+static inline uint32_t fe64_mul_sub_parity(p71_fe64_t a, p71_fe64_t b, p71_fe64_t py) {
+    return (uint32_t)(fe64_sub(fe64_mul(a, b), py).v[0] & 1ULL);
+}
 static p71_fe64_t fe64_inv(p71_fe64_t a) {
     kng_fe256_t ka, kr; fe64_to_fe256(&ka, a); kng_fe_inv(&kr, &ka); return fe64_from_fe256(&kr);
 }
 #endif
 
 /* 4-way ILP Montgomery batch inversion (supports out == pref aliasing) */
-static inline void fe64_batch_inv_inplace(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zeros) {
-    if (n == 0u) return;
-    if (!has_zeros) {
-        if (n < 8u) {
-            p71_fe64_t acc = in[0];
-            out[0] = fe64_one();
-            for (size_t i = 1u; i < n; ++i) {
-                out[i] = acc;
-                acc = fe64_mul_nr(acc, in[i]);
-            }
-            p71_fe64_t inv_acc = fe64_inv(acc);
-            for (size_t i = n - 1u; i > 0u; --i) {
-                out[i] = fe64_mul_nr(inv_acc, out[i]);
-                inv_acc = fe64_mul_nr(inv_acc, in[i]);
-            }
-            out[0] = inv_acc;
-            return;
-        }
-        const size_t m = n & ~(size_t)3u;
-        p71_fe64_t acc0 = in[0], acc1 = in[1], acc2 = in[2], acc3 = in[3];
-        out[0] = fe64_one(); out[1] = fe64_one(); out[2] = fe64_one(); out[3] = fe64_one();
-        for (size_t i = 4u; i < m; i += 4u) {
-            out[i]      = acc0; acc0 = fe64_mul_nr(acc0, in[i]);
-            out[i + 1u] = acc1; acc1 = fe64_mul_nr(acc1, in[i + 1u]);
-            out[i + 2u] = acc2; acc2 = fe64_mul_nr(acc2, in[i + 2u]);
-            out[i + 3u] = acc3; acc3 = fe64_mul_nr(acc3, in[i + 3u]);
-        }
-        for (size_t i = m; i < n; ++i) {
-            out[i] = acc0;
-            acc0 = fe64_mul_nr(acc0, in[i]);
-        }
-        p71_fe64_t p01 = fe64_mul_nr(acc0, acc1);
-        p71_fe64_t p23 = fe64_mul_nr(acc2, acc3);
-        p71_fe64_t tot = fe64_mul_nr(p01, p23);
-        p71_fe64_t inv_tot = fe64_inv(tot);
-        p71_fe64_t inv_01 = fe64_mul_nr(inv_tot, p23);
-        p71_fe64_t inv_23 = fe64_mul_nr(inv_tot, p01);
-        p71_fe64_t inv0 = fe64_mul_nr(inv_01, acc1);
-        p71_fe64_t inv1 = fe64_mul_nr(inv_01, acc0);
-        p71_fe64_t inv2 = fe64_mul_nr(inv_23, acc3);
-        p71_fe64_t inv3 = fe64_mul_nr(inv_23, acc2);
-        for (size_t i = n; i > m; --i) {
-            size_t idx = i - 1u;
-            out[idx] = fe64_mul_nr(inv0, out[idx]);
-            inv0 = fe64_mul_nr(inv0, in[idx]);
-        }
-        for (size_t i = m; i > 4u; i -= 4u) {
-            size_t k = i - 4u;
-            out[k]      = fe64_mul_nr(inv0, out[k]);      inv0 = fe64_mul_nr(inv0, in[k]);
-            out[k + 1u] = fe64_mul_nr(inv1, out[k + 1u]); inv1 = fe64_mul_nr(inv1, in[k + 1u]);
-            out[k + 2u] = fe64_mul_nr(inv2, out[k + 2u]); inv2 = fe64_mul_nr(inv2, in[k + 2u]);
-            out[k + 3u] = fe64_mul_nr(inv3, out[k + 3u]); inv3 = fe64_mul_nr(inv3, in[k + 3u]);
-        }
-        out[0] = inv0; out[1] = inv1; out[2] = inv2; out[3] = inv3;
-        return;
-    }
-
-    p71_fe64_t acc = fe64_one();
-    size_t first_nz = (size_t)-1;
-    for (size_t i = 0u; i < n; ++i) {
-        out[i] = acc;
-        if (!fe64_is_zero(in[i])) {
-            if (first_nz == (size_t)-1) { acc = in[i]; first_nz = i; }
-            else { acc = fe64_mul_nr(acc, in[i]); }
-        }
-    }
-    if (first_nz == (size_t)-1) {
-        for (size_t i = 0u; i < n; ++i) out[i] = fe64_zero();
-        return;
-    }
-    p71_fe64_t inv_acc = fe64_inv(acc);
-    for (size_t k = n; k > 0u; --k) {
-        size_t i = k - 1u;
-        if (fe64_is_zero(in[i])) {
-            out[i] = fe64_zero();
-        } else if (i == first_nz) {
-            out[i] = inv_acc;
-        } else {
-            out[i] = fe64_mul_nr(inv_acc, out[i]);
-            inv_acc = fe64_mul_nr(inv_acc, in[i]);
-        }
-    }
+#define P71_DEFINE_BATCH_INV(FN_NAME, ATTRS, INV_FN) \
+ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zeros) { \
+    if (n == 0u) return; \
+    if (!has_zeros) { \
+        if (n < 8u) { \
+            p71_fe64_t acc = in[0]; \
+            out[0] = fe64_one(); \
+            for (size_t i = 1u; i < n; ++i) { \
+                out[i] = acc; \
+                acc = fe64_mul_nr(acc, in[i]); \
+            } \
+            p71_fe64_t inv_acc = INV_FN(acc); \
+            for (size_t i = n - 1u; i > 0u; --i) { \
+                out[i] = fe64_mul_nr(inv_acc, out[i]); \
+                inv_acc = fe64_mul_nr(inv_acc, in[i]); \
+            } \
+            out[0] = inv_acc; \
+            return; \
+        } \
+        const size_t m = n & ~(size_t)3u; \
+        p71_fe64_t acc0 = in[0], acc1 = in[1], acc2 = in[2], acc3 = in[3]; \
+        out[0] = fe64_one(); out[1] = fe64_one(); out[2] = fe64_one(); out[3] = fe64_one(); \
+        for (size_t i = 4u; i < m; i += 4u) { \
+            out[i]      = acc0; acc0 = fe64_mul_nr(acc0, in[i]); \
+            out[i + 1u] = acc1; acc1 = fe64_mul_nr(acc1, in[i + 1u]); \
+            out[i + 2u] = acc2; acc2 = fe64_mul_nr(acc2, in[i + 2u]); \
+            out[i + 3u] = acc3; acc3 = fe64_mul_nr(acc3, in[i + 3u]); \
+        } \
+        for (size_t i = m; i < n; ++i) { \
+            out[i] = acc0; \
+            acc0 = fe64_mul_nr(acc0, in[i]); \
+        } \
+        p71_fe64_t p01 = fe64_mul_nr(acc0, acc1); \
+        p71_fe64_t p23 = fe64_mul_nr(acc2, acc3); \
+        p71_fe64_t tot = fe64_mul_nr(p01, p23); \
+        p71_fe64_t inv_tot = INV_FN(tot); \
+        p71_fe64_t inv_01 = fe64_mul_nr(inv_tot, p23); \
+        p71_fe64_t inv_23 = fe64_mul_nr(inv_tot, p01); \
+        p71_fe64_t inv0 = fe64_mul_nr(inv_01, acc1); \
+        p71_fe64_t inv1 = fe64_mul_nr(inv_01, acc0); \
+        p71_fe64_t inv2 = fe64_mul_nr(inv_23, acc3); \
+        p71_fe64_t inv3 = fe64_mul_nr(inv_23, acc2); \
+        for (size_t i = n; i > m; --i) { \
+            size_t idx = i - 1u; \
+            out[idx] = fe64_mul_nr(inv0, out[idx]); \
+            inv0 = fe64_mul_nr(inv0, in[idx]); \
+        } \
+        for (size_t i = m; i > 4u; i -= 4u) { \
+            size_t k = i - 4u; \
+            out[k]      = fe64_mul_nr(inv0, out[k]);      inv0 = fe64_mul_nr(inv0, in[k]); \
+            out[k + 1u] = fe64_mul_nr(inv1, out[k + 1u]); inv1 = fe64_mul_nr(inv1, in[k + 1u]); \
+            out[k + 2u] = fe64_mul_nr(inv2, out[k + 2u]); inv2 = fe64_mul_nr(inv2, in[k + 2u]); \
+            out[k + 3u] = fe64_mul_nr(inv3, out[k + 3u]); inv3 = fe64_mul_nr(inv3, in[k + 3u]); \
+        } \
+        out[0] = inv0; out[1] = inv1; out[2] = inv2; out[3] = inv3; \
+        return; \
+    } \
+    p71_fe64_t acc = fe64_one(); \
+    size_t first_nz = (size_t)-1; \
+    for (size_t i = 0u; i < n; ++i) { \
+        out[i] = acc; \
+        if (!fe64_is_zero_nr(in[i])) { \
+            if (first_nz == (size_t)-1) { acc = in[i]; first_nz = i; } \
+            else { acc = fe64_mul_nr(acc, in[i]); } \
+        } \
+    } \
+    if (first_nz == (size_t)-1) { \
+        for (size_t i = 0u; i < n; ++i) out[i] = fe64_zero(); \
+        return; \
+    } \
+    p71_fe64_t inv_acc = INV_FN(acc); \
+    for (size_t k = n; k > 0u; --k) { \
+        size_t i = k - 1u; \
+        if (fe64_is_zero_nr(in[i])) { \
+            out[i] = fe64_zero(); \
+        } else if (i == first_nz) { \
+            out[i] = inv_acc; \
+        } else { \
+            out[i] = fe64_mul_nr(inv_acc, out[i]); \
+            inv_acc = fe64_mul_nr(inv_acc, in[i]); \
+        } \
+    } \
 }
+
+P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace, static inline, fe64_inv)
+#if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
+P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace_bmi2, static inline __attribute__((target("avx2,bmi,bmi2,adx"))), fe64_inv_bmi2)
+#endif
+#undef P71_DEFINE_BATCH_INV
 
 static inline p71_aff64_t aff64_add(p71_aff64_t p, p71_aff64_t q) {
     if (p.inf) return q;
@@ -1808,10 +2904,35 @@ static inline p71_jac64_t jac64_madd(p71_jac64_t p, p71_aff64_t q) {
     return out;
 }
 
-static p71_aff64_t aff64_scalar_mul_u256(const kng_fe256_t *k, const kng_affine_t *G) {
-    kng_affine_t pt;
-    kng_scalar_mul_u256(&pt, k, G);
-    return aff64_from_kng(&pt);
+static inline int p71_ctz32(uint32_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(x);
+#else
+    int n = 0;
+    while ((x & 1u) == 0u) { x >>= 1; ++n; }
+    return n;
+#endif
+}
+
+static p71_aff64_t aff64_scalar_mul_u256(const kng_fe256_t *k, const p71_aff64_t *G_pow2) {
+    p71_jac64_t acc = { fe64_zero(), fe64_zero(), fe64_one(), 1u };
+    for (int w = 0; w < 8; ++w) {
+        uint32_t word = k->d[w];
+        while (word) {
+            int b = p71_ctz32(word);
+            acc = jac64_madd(acc, G_pow2[w * 32 + b]);
+            word &= word - 1u;
+        }
+    }
+    if (acc.inf) {
+        p71_aff64_t inf = { fe64_zero(), fe64_zero(), 1u };
+        return inf;
+    }
+    p71_fe64_t zi  = fe64_inv(acc.z);
+    p71_fe64_t zi2 = fe64_sqr(zi);
+    p71_fe64_t zi3 = fe64_mul(zi2, zi);
+    p71_aff64_t out = { fe64_mul(acc.x, zi2), fe64_mul(acc.y, zi3), 0u };
+    return out;
 }
 
 /* ============================================================================
@@ -1880,28 +3001,47 @@ bool p71_resolve_range(
         return false;
     }
 
-    /* Optional edge trimming (--skip-start-pct / --skip-end-pct / --trim-edges) */
-    if (cfg->skip_start_pct != 0.0 || cfg->skip_end_pct != 0.0) {
-        if (!(cfg->skip_start_pct >= 0.0 && cfg->skip_start_pct < 100.0) ||
-            !(cfg->skip_end_pct   >= 0.0 && cfg->skip_end_pct   < 100.0) ||
-            !(cfg->skip_start_pct + cfg->skip_end_pct < 100.0)) {
+    /* Optional edge trimming (--skip-start-pct / --skip-end-pct / --trim-edges / --middle-out max radius) */
+    double eff_skip_lo = cfg->skip_start_pct;
+    double eff_skip_hi = cfg->skip_end_pct;
+    if (cfg->middle_out_mode) {
+        double min_r = (cfg->min_radius_pct > 0.0) ? cfg->min_radius_pct : 10.0;
+        double max_r = (cfg->max_radius_pct > 0.0) ? cfg->max_radius_pct : 45.0;
+        if (!(min_r > 0.0 && min_r <= 50.0) || !(max_r > 0.0 && max_r <= 50.0) || min_r > max_r) {
+            if (err && err_cap) {
+                snprintf(err, err_cap,
+                         "invalid --middle-out radii: min=%.4f%% max=%.4f%% (must satisfy 0 < min <= max <= 50)",
+                         min_r, max_r);
+            }
+            return false;
+        }
+        if (eff_skip_lo == 0.0 && eff_skip_hi == 0.0 && max_r < 50.0) {
+            eff_skip_lo = 50.0 - max_r;
+            eff_skip_hi = 50.0 - max_r;
+        }
+    }
+
+    if (eff_skip_lo != 0.0 || eff_skip_hi != 0.0) {
+        if (!(eff_skip_lo >= 0.0 && eff_skip_lo < 100.0) ||
+            !(eff_skip_hi >= 0.0 && eff_skip_hi < 100.0) ||
+            !(eff_skip_lo + eff_skip_hi < 100.0)) {
             if (err && err_cap) {
                 snprintf(err, err_cap,
                          "invalid edge trim: skip_start_pct=%.4f%% + skip_end_pct=%.4f%% must be in [0, 100)",
-                         cfg->skip_start_pct, cfg->skip_end_pct);
+                         eff_skip_lo, eff_skip_hi);
             }
             return false;
         }
         kng_fe256_t span;
         u256_sub(&span, out_end, out_start);
-        if (cfg->skip_start_pct > 0.0) {
-            uint32_t ppb = (uint32_t)(cfg->skip_start_pct * 10000000.0 + 0.5);
+        if (eff_skip_lo > 0.0) {
+            uint32_t ppb = (uint32_t)(eff_skip_lo * 10000000.0 + 0.5);
             kng_fe256_t trim_lo;
             u256_scale_ppb(&trim_lo, &span, ppb);
             u256_add(out_start, out_start, &trim_lo);
         }
-        if (cfg->skip_end_pct > 0.0) {
-            uint32_t ppb = (uint32_t)(cfg->skip_end_pct * 10000000.0 + 0.5);
+        if (eff_skip_hi > 0.0) {
+            uint32_t ppb = (uint32_t)(eff_skip_hi * 10000000.0 + 0.5);
             kng_fe256_t trim_hi;
             u256_scale_ppb(&trim_hi, &span, ppb);
             u256_sub(out_end, out_end, &trim_hi);
@@ -1910,6 +3050,66 @@ bool p71_resolve_range(
             if (err && err_cap) snprintf(err, err_cap, "edge trim collapsed range to empty");
             return false;
         }
+    }
+    return true;
+}
+
+bool p71_middle_out_window(
+    const p71_config_t *cfg,
+    const kng_fe256_t *outer_start,
+    const kng_fe256_t *outer_end,
+    double elapsed_sec,
+    kng_fe256_t *out_lo,
+    kng_fe256_t *out_hi,
+    double *out_radius_pct
+) {
+    if (!cfg || !outer_start || !outer_end || !out_lo || !out_hi) return false;
+    if (!cfg->middle_out_mode || kng_fe_cmp(outer_start, outer_end) >= 0) {
+        *out_lo = *outer_start;
+        *out_hi = *outer_end;
+        if (out_radius_pct) *out_radius_pct = 50.0;
+        return true;
+    }
+
+    double min_r = (cfg->min_radius_pct > 0.0) ? cfg->min_radius_pct : 10.0;
+    double max_r = (cfg->max_radius_pct > 0.0) ? cfg->max_radius_pct : 45.0;
+    double outer_trim = (cfg->skip_start_pct > cfg->skip_end_pct) ? cfg->skip_start_pct : cfg->skip_end_pct;
+    double eff_max_r = max_r;
+    if (outer_trim > 0.0 && (50.0 - outer_trim) < eff_max_r) {
+        eff_max_r = 50.0 - outer_trim;
+    }
+    if (eff_max_r <= 0.0) eff_max_r = 50.0;
+    if (min_r > eff_max_r) min_r = eff_max_r;
+
+    double expand_sec = (cfg->expand_hours > 0.0) ? (cfg->expand_hours * 3600.0) : (168.0 * 3600.0);
+    double prog = (elapsed_sec > 0.0) ? (elapsed_sec / expand_sec) : 0.0;
+    if (prog < 0.0) prog = 0.0;
+    if (prog > 1.0) prog = 1.0;
+
+    double cur_r = min_r + prog * (eff_max_r - min_r);
+    if (out_radius_pct) *out_radius_pct = cur_r;
+
+    double frac = cur_r / eff_max_r;
+    if (frac >= 0.999999999) {
+        *out_lo = *outer_start;
+        *out_hi = *outer_end;
+        return true;
+    }
+
+    kng_fe256_t span, half_span, mid, cur_half;
+    u256_sub(&span, outer_end, outer_start);
+    u256_shr(&half_span, &span, 1u);
+    u256_add(&mid, outer_start, &half_span);
+
+    uint32_t ppb = (uint32_t)(frac * 1000000000.0 + 0.5);
+    if (ppb > 1000000000u) ppb = 1000000000u;
+    u256_scale_ppb(&cur_half, &half_span, ppb);
+
+    if (!u256_sub(out_lo, &mid, &cur_half) || kng_fe_cmp(out_lo, outer_start) < 0) {
+        *out_lo = *outer_start;
+    }
+    if (!u256_add(out_hi, &mid, &cur_half) || kng_fe_cmp(out_hi, outer_end) > 0) {
+        *out_hi = *outer_end;
     }
     return true;
 }
@@ -1948,19 +3148,41 @@ static void p71_checkpoint_save(const char *path, const char *h160_hex, const kn
 }
 
 /* ============================================================================
- * Symmetric P +- G_j Fan-Out Engine (3.5M + 1S = 4.30 M-eq/key, 0 DRAM misses)
+ * Symmetric P +- G_j Midpoint-Squared Fan-Out Engine (M = 1024 -> 2049 keys/batch)
  * ============================================================================ */
 
-#define P71_FANOUT_M        256u              /* 256 pairs => 512 keys + 1 center = 513 keys/batch */
+#ifndef P71_FANOUT_M
+#define P71_FANOUT_M        1024u             /* 1024 pairs => 2048 keys + 1 center = 2049 keys/batch */
+#endif
+_Static_assert((P71_FANOUT_M >= 2u) && ((P71_FANOUT_M & 1u) == 0u), "P71_FANOUT_M must be even >= 2");
 #define P71_BATCH_KEYS      (2u * P71_FANOUT_M + 1u)
-#define P71_CHUNK_BATCHES   256u              /* 256 * 513 = 131,328 keys/work-steal chunk */
+#define P71_CHUNK_BATCHES   64u               /* 64 * 2049 = 131,136 keys/work-steal chunk */
 #define P71_CHUNK_KEYS      ((uint64_t)P71_CHUNK_BATCHES * (uint64_t)P71_BATCH_KEYS)
 
 typedef struct {
+    p71_fe64_t x, y, neg_y;
+} p71_gentry_t;
+
+typedef struct {
+    p71_fe64_t mid_x, half_diff_sq;
+} p71_pair_pre_t;
+
+typedef struct p71_ctx_s p71_ctx_t;
+
+typedef uint64_t (*p71_scan_subrange_fn_t)(
+    p71_ctx_t *ctx,
+    const kng_fe256_t *chunk_start,
+    uint64_t n_keys,
+    p71_fe64_t pair_dx[P71_FANOUT_M / 2u + 1u],
+    p71_fe64_t pair_inv[P71_FANOUT_M / 2u + 1u]
+);
+
+struct p71_ctx_s {
     kng_affine_t     G;
-    p71_aff64_t      G_tbl[P71_FANOUT_M];     /* G_tbl[j] = (j + 1) * G */
-    p71_fe64_t       neg_Gy[P71_FANOUT_M];    /* -G_tbl[j].y */
-    p71_aff64_t      step_513;                /* 513 * G */
+    p71_gentry_t     G_tbl[P71_FANOUT_M];     /* G_tbl[j] = (j + 1) * G */
+    p71_pair_pre_t   pair_pre[P71_FANOUT_M / 2u];
+    p71_aff64_t      step_batch;              /* (2 * P71_FANOUT_M + 1) * G */
+    p71_aff64_t      G_pow2[256];             /* [2^b]G affine table for zero-doubling anchor init */
     p71_aff64_t      G_one;
     uint8_t          target_h160[20];
     uint32_t         target_w[5];             /* Little-endian 5 x u32 of target_h160 */
@@ -1977,6 +3199,8 @@ typedef struct {
     uint32_t         random_chunk_bits;
     uint64_t         base_seed;
     uint32_t         n_threads;
+    const p71_config_t *cfg_ref;
+    p71_scan_subrange_fn_t scan_fn;
 
     p71_atomic_int_t found;
     p71_atomic_u64_t next_chunk;
@@ -1987,7 +3211,7 @@ typedef struct {
 #if !defined(_WIN32)
     pthread_mutex_t  result_mu;
 #endif
-} p71_ctx_t;
+};
 
 static void p71_record_match(p71_ctx_t *ctx, const kng_fe256_t *cand) {
     /* Full reference scalar-mul + SHA-256 + RIPEMD-160 verification before recording */
@@ -2011,24 +3235,94 @@ static void p71_record_match(p71_ctx_t *ctx, const kng_fe256_t *cand) {
 #endif
 }
 
+static inline void p71_record_delta_match(
+    p71_ctx_t *ctx,
+    const kng_fe256_t *center_key,
+    int64_t delta
+) {
+    kng_fe256_t cand;
+    if (delta >= 0) {
+        u256_add_u64(&cand, center_key, (uint64_t)delta);
+    } else {
+        uint64_t neg = (uint64_t)(-delta);
+        kng_fe256_t d;
+        kng_fe_zero(&d);
+        d.d[0] = (uint32_t)neg;
+        d.d[1] = (uint32_t)(neg >> 32);
+        u256_sub(&cand, center_key, &d);
+    }
+    p71_record_match(ctx, &cand);
+}
+
 static inline bool p71_check_single_pt(
     p71_ctx_t *ctx,
     p71_aff64_t pt,
     const kng_fe256_t *key
 ) {
     if (pt.inf) return false;
+    p71_fe64_t xn = fe64_norm(pt.x);
+    p71_fe64_t yn = fe64_norm(pt.y);
     uint32_t sha_le[8];
-    p71_sha256_pub33_to_le8(sha_le, pt.x.v, (uint32_t)(pt.y.v[0] & 1ULL));
-    uint32_t out5[5];
-    p71_ripemd160_32_le8(out5, sha_le);
-    if (__builtin_expect(out5[0] == ctx->target_w[0], 0)) {
-        if (out5[1] == ctx->target_w[1] && out5[2] == ctx->target_w[2] &&
-            out5[3] == ctx->target_w[3] && out5[4] == ctx->target_w[4]) {
-            p71_record_match(ctx, key);
-            return ctx->solved;
-        }
+    p71_sha256_pub33_to_le8(sha_le, xn.v, (uint32_t)(yn.v[0] & 1ULL));
+    if (__builtin_expect(p71_ripemd160_match_le8(sha_le, ctx->target_w), 0)) {
+        p71_record_match(ctx, key);
+        return ctx->solved;
     }
     return false;
+}
+
+static inline void p71_record_mask_matches(
+    p71_ctx_t *ctx,
+    uint32_t mask,
+    uint32_t n_lanes,
+    const kng_fe256_t *center_key,
+    const int64_t *deltas
+) {
+    if (__builtin_expect(mask != 0u, 0)) {
+        for (uint32_t lane = 0u; lane < n_lanes; ++lane) {
+            if ((mask & (1u << lane)) == 0u) continue;
+            p71_record_delta_match(ctx, center_key, deltas[lane]);
+        }
+    }
+}
+
+static inline void p71_unwind_pair_4pts(
+    const p71_ctx_t *ctx,
+    p71_aff64_t P,
+    const p71_fe64_t *pair_inv,
+    size_t c,
+    p71_fe64_t xs[4],
+    uint32_t y_odds[4],
+    int64_t deltas[4]
+) {
+    const size_t j = 2u * c;
+    const p71_gentry_t G0 = ctx->G_tbl[j];
+    const p71_gentry_t G1 = ctx->G_tbl[j + 1u];
+    const p71_fe64_t piv = pair_inv[c];
+    const p71_fe64_t iv0 = fe64_mul_nr(piv, fe64_sub(G1.x, P.x));
+    const p71_fe64_t iv1 = fe64_mul_nr(piv, fe64_sub(G0.x, P.x));
+
+    const p71_fe64_t lp0 = fe64_mul_nr(fe64_sub(G0.y, P.y), iv0);
+    const p71_fe64_t lm0 = fe64_mul_nr(fe64_sub(G0.neg_y, P.y), iv0);
+    const p71_fe64_t lp1 = fe64_mul_nr(fe64_sub(G1.y, P.y), iv1);
+    const p71_fe64_t lm1 = fe64_mul_nr(fe64_sub(G1.neg_y, P.y), iv1);
+
+    const p71_fe64_t s0  = fe64_add(P.x, G0.x);
+    const p71_fe64_t s1  = fe64_add(P.x, G1.x);
+
+    const p71_fe64_t xp0 = fe64_sub(fe64_sqr(lp0), s0);
+    const p71_fe64_t xm0 = fe64_sub(fe64_sqr(lm0), s0);
+    const p71_fe64_t xp1 = fe64_sub(fe64_sqr(lp1), s1);
+    const p71_fe64_t xm1 = fe64_sub(fe64_sqr(lm1), s1);
+
+    xs[0] = xp0; xs[1] = xm0; xs[2] = xp1; xs[3] = xm1;
+    y_odds[0] = fe64_mul_sub_parity(lp0, fe64_sub(P.x, xp0), P.y);
+    y_odds[1] = fe64_mul_sub_parity(lm0, fe64_sub(P.x, xm0), P.y);
+    y_odds[2] = fe64_mul_sub_parity(lp1, fe64_sub(P.x, xp1), P.y);
+    y_odds[3] = fe64_mul_sub_parity(lm1, fe64_sub(P.x, xm1), P.y);
+    const int64_t d0 = (int64_t)(j + 1u);
+    const int64_t d1 = (int64_t)(j + 2u);
+    deltas[0] = d0; deltas[1] = -d0; deltas[2] = d1; deltas[3] = -d1;
 }
 
 static inline void p71_check_4pts(
@@ -2038,190 +3332,240 @@ static inline void p71_check_4pts(
     const kng_fe256_t *center_key,
     const int64_t deltas[4]
 ) {
+#if P71_HAS_ARM_SHA2 && P71_HAS_NEON
+    uint32_t mask = p71_sha256_x4_to_rmd160_neon(xs, y_odds, ctx->target_w);
+    p71_record_mask_matches(ctx, mask, 4u, center_key, deltas);
+#elif P71_HAS_SIMD4
     uint32_t s0[8], s1[8], s2[8], s3[8];
+#  if P71_HAS_ARM_SHA2
     p71_sha256_pub33_to_le8(s0, xs[0].v, y_odds[0]);
     p71_sha256_pub33_to_le8(s1, xs[1].v, y_odds[1]);
     p71_sha256_pub33_to_le8(s2, xs[2].v, y_odds[2]);
     p71_sha256_pub33_to_le8(s3, xs[3].v, y_odds[3]);
-
-#if P71_HAS_NEON
+#  else
+    p71_sha256_x2_pub33_to_le8(s0, s1, xs[0].v, y_odds[0], xs[1].v, y_odds[1]);
+    p71_sha256_x2_pub33_to_le8(s2, s3, xs[2].v, y_odds[2], xs[3].v, y_odds[3]);
+#  endif
     uint32_t mask = p71_ripemd160_x4_match(s0, s1, s2, s3, ctx->target_w);
-    if (__builtin_expect(mask != 0u, 0)) {
-        for (uint32_t lane = 0u; lane < 4u; ++lane) {
-            if ((mask & (1u << lane)) == 0u) continue;
-            kng_fe256_t cand;
-            if (deltas[lane] >= 0) {
-                u256_add_u64(&cand, center_key, (uint64_t)deltas[lane]);
-            } else {
-                kng_fe256_t d;
-                kng_fe_zero(&d);
-                d.d[0] = (uint32_t)(-deltas[lane]);
-                u256_sub(&cand, center_key, &d);
-            }
-            p71_record_match(ctx, &cand);
-        }
-    }
+    p71_record_mask_matches(ctx, mask, 4u, center_key, deltas);
 #else
-    const uint32_t *ss[4] = { s0, s1, s2, s3 };
-    for (uint32_t lane = 0u; lane < 4u; ++lane) {
-        uint32_t out5[5];
-        p71_ripemd160_32_le8(out5, ss[lane]);
-        if (__builtin_expect(out5[0] == ctx->target_w[0], 0)) {
-            if (out5[1] == ctx->target_w[1] && out5[2] == ctx->target_w[2] &&
-                out5[3] == ctx->target_w[3] && out5[4] == ctx->target_w[4]) {
-                kng_fe256_t cand;
-                if (deltas[lane] >= 0) {
-                    u256_add_u64(&cand, center_key, (uint64_t)deltas[lane]);
-                } else {
-                    kng_fe256_t d;
-                    kng_fe_zero(&d);
-                    d.d[0] = (uint32_t)(-deltas[lane]);
-                    u256_sub(&cand, center_key, &d);
-                }
-                p71_record_match(ctx, &cand);
-            }
-        }
-    }
+    uint32_t s0[8], s1[8], s2[8], s3[8];
+    p71_sha256_x2_pub33_to_le8(s0, s1, xs[0].v, y_odds[0], xs[1].v, y_odds[1]);
+    p71_sha256_x2_pub33_to_le8(s2, s3, xs[2].v, y_odds[2], xs[3].v, y_odds[3]);
+    uint32_t m01 = p71_ripemd160_x2_match_le8(s0, s1, ctx->target_w);
+    p71_record_mask_matches(ctx, m01, 2u, center_key, deltas);
+    uint32_t m23 = p71_ripemd160_x2_match_le8(s2, s3, ctx->target_w);
+    p71_record_mask_matches(ctx, m23, 2u, center_key, deltas + 2u);
 #endif
 }
 
-/* Scan exact [chunk_start, chunk_start + n_keys - 1] via 513-key symmetric fan-out batches */
-static uint64_t p71_scan_subrange(
+#if P71_HAS_X86_RUNTIME_SIMD
+static inline __attribute__((target("sha,sse4.1,ssse3"))) bool p71_check_single_pt_shani(
     p71_ctx_t *ctx,
-    const kng_fe256_t *chunk_start,
-    uint64_t n_keys,
-    p71_fe64_t dx_buf[P71_FANOUT_M + 1u],
-    p71_fe64_t inv_buf[P71_FANOUT_M + 1u]
+    p71_aff64_t pt,
+    const kng_fe256_t *key
 ) {
-    if (n_keys == 0ULL) return 0ULL;
-    uint64_t checked = 0ULL;
-    kng_fe256_t cur_start = *chunk_start;
-
-    uint64_t n_batches = n_keys / (uint64_t)P71_BATCH_KEYS;
-    if (n_batches > 0ULL) {
-        kng_fe256_t center_key;
-        u256_add_u64(&center_key, &cur_start, (uint64_t)P71_FANOUT_M);
-        p71_aff64_t P = aff64_scalar_mul_u256(&center_key, &ctx->G);
-
-        for (uint64_t b = 0ULL; b < n_batches; ++b) {
-            if (P71_ATOMIC_LOAD(&ctx->found) || p71_stop_requested()) {
-                return checked;
-            }
-            if (ctx->deadline_ms > 0.0 && (b & 15ULL) == 15ULL && p71_now_ms() >= ctx->deadline_ms) {
-                p71_request_stop();
-                return checked;
-            }
-
-            /* 1. Check center key P */
-            p71_check_single_pt(ctx, P, &center_key);
-
-            /* 2. Build 257 delta-x values: G_tbl[0..255].x - P.x AND step_513.x - P.x */
-            size_t nz_zeros = 0u;
-            if (P.inf) {
-                for (size_t j = 0u; j <= P71_FANOUT_M; ++j) dx_buf[j] = fe64_zero();
-                nz_zeros = P71_FANOUT_M + 1u;
-            } else {
-                for (size_t j = 0u; j < P71_FANOUT_M; ++j) {
-                    if (fe64_eq(ctx->G_tbl[j].x, P.x)) {
-                        dx_buf[j] = fe64_zero();
-                        nz_zeros++;
-                    } else {
-                        dx_buf[j] = fe64_sub(ctx->G_tbl[j].x, P.x);
-                    }
-                }
-                if (fe64_eq(ctx->step_513.x, P.x)) {
-                    dx_buf[P71_FANOUT_M] = fe64_zero();
-                    nz_zeros++;
-                } else {
-                    dx_buf[P71_FANOUT_M] = fe64_sub(ctx->step_513.x, P.x);
-                }
-            }
-
-            /* 3. Single 4-way ILP Montgomery batch inversion (257 elements -> 512 keys + next P!) */
-            fe64_batch_inv_inplace(inv_buf, dx_buf, (size_t)P71_FANOUT_M + 1u, nz_zeros != 0u);
-
-            /* 4. Expand pairs (j, j+1) -> 4 keys -> 4x HW SHA-256 -> 4-way NEON RIPEMD-160 */
-            if (__builtin_expect(nz_zeros == 0u, 1)) {
-                for (size_t j = 0u; j < P71_FANOUT_M; j += 2u) {
-                    const p71_aff64_t G0 = ctx->G_tbl[j];
-                    const p71_aff64_t G1 = ctx->G_tbl[j + 1u];
-                    const p71_fe64_t iv0 = inv_buf[j];
-                    const p71_fe64_t iv1 = inv_buf[j + 1u];
-
-                    const p71_fe64_t lp0 = fe64_mul_nr(fe64_sub(G0.y, P.y), iv0);
-                    const p71_fe64_t lm0 = fe64_mul_nr(fe64_sub(ctx->neg_Gy[j], P.y), iv0);
-                    const p71_fe64_t lp1 = fe64_mul_nr(fe64_sub(G1.y, P.y), iv1);
-                    const p71_fe64_t lm1 = fe64_mul_nr(fe64_sub(ctx->neg_Gy[j + 1u], P.y), iv1);
-
-                    const p71_fe64_t s0  = fe64_add(P.x, G0.x);
-                    const p71_fe64_t s1  = fe64_add(P.x, G1.x);
-
-                    const p71_fe64_t xp0 = fe64_sub(fe64_sqr(lp0), s0);
-                    const p71_fe64_t xm0 = fe64_sub(fe64_sqr(lm0), s0);
-                    const p71_fe64_t xp1 = fe64_sub(fe64_sqr(lp1), s1);
-                    const p71_fe64_t xm1 = fe64_sub(fe64_sqr(lm1), s1);
-
-                    const p71_fe64_t yp0 = fe64_sub(fe64_mul(lp0, fe64_sub(P.x, xp0)), P.y);
-                    const p71_fe64_t ym0 = fe64_sub(fe64_mul(lm0, fe64_sub(P.x, xm0)), P.y);
-                    const p71_fe64_t yp1 = fe64_sub(fe64_mul(lp1, fe64_sub(P.x, xp1)), P.y);
-                    const p71_fe64_t ym1 = fe64_sub(fe64_mul(lm1, fe64_sub(P.x, xm1)), P.y);
-
-                    const p71_fe64_t xs[4] = { xp0, xm0, xp1, xm1 };
-                    const uint32_t y_odds[4] = {
-                        (uint32_t)(yp0.v[0] & 1ULL),
-                        (uint32_t)(ym0.v[0] & 1ULL),
-                        (uint32_t)(yp1.v[0] & 1ULL),
-                        (uint32_t)(ym1.v[0] & 1ULL)
-                    };
-                    const int64_t d0 = (int64_t)(j + 1u);
-                    const int64_t d1 = (int64_t)(j + 2u);
-                    const int64_t deltas[4] = { d0, -d0, d1, -d1 };
-                    p71_check_4pts(ctx, xs, y_odds, &center_key, deltas);
-                }
-
-                /* Advance anchor P <- P + 513*G reusing inv_buf[P71_FANOUT_M] (0 extra inv!) */
-                const p71_fe64_t lam_s = fe64_mul_nr(fe64_sub(ctx->step_513.y, P.y), inv_buf[P71_FANOUT_M]);
-                const p71_fe64_t nx    = fe64_sub(fe64_sub(fe64_sqr(lam_s), P.x), ctx->step_513.x);
-                const p71_fe64_t ny    = fe64_sub(fe64_mul(lam_s, fe64_sub(P.x, nx)), P.y);
-                P.x = nx; P.y = ny; P.inf = 0u;
-            } else {
-                for (size_t j = 0u; j < P71_FANOUT_M; ++j) {
-                    p71_aff64_t G0 = ctx->G_tbl[j];
-                    p71_aff64_t neg_G0 = { G0.x, ctx->neg_Gy[j], G0.inf };
-                    p71_aff64_t cp = aff64_add(P, G0);
-                    p71_aff64_t cm = aff64_add(P, neg_G0);
-                    kng_fe256_t kp, km, dj;
-                    u256_add_u64(&kp, &center_key, (uint64_t)(j + 1u));
-                    kng_fe_zero(&dj); dj.d[0] = (uint32_t)(j + 1u);
-                    u256_sub(&km, &center_key, &dj);
-                    p71_check_single_pt(ctx, cp, &kp);
-                    p71_check_single_pt(ctx, cm, &km);
-                }
-                P = aff64_add(P, ctx->step_513);
-            }
-
-            checked += (uint64_t)P71_BATCH_KEYS;
-            u256_add_u64(&center_key, &center_key, (uint64_t)P71_BATCH_KEYS);
-        }
-        u256_add_u64(&cur_start, &cur_start, n_batches * (uint64_t)P71_BATCH_KEYS);
+    if (pt.inf) return false;
+    p71_fe64_t xn = fe64_norm(pt.x);
+    p71_fe64_t yn = fe64_norm(pt.y);
+    uint32_t sha_le[8];
+    p71_sha256_pub33_to_le8_shani(sha_le, xn.v, (uint32_t)(yn.v[0] & 1ULL));
+    if (__builtin_expect(p71_ripemd160_match_le8(sha_le, ctx->target_w), 0)) {
+        p71_record_match(ctx, key);
+        return ctx->solved;
     }
-
-    /* Exact tail scan for any remaining < 513 keys */
-    uint64_t rem = n_keys - checked;
-    if (rem > 0ULL && !P71_ATOMIC_LOAD(&ctx->found) && !p71_stop_requested()) {
-        p71_aff64_t cur_pt = aff64_scalar_mul_u256(&cur_start, &ctx->G);
-        for (uint64_t i = 0ULL; i < rem; ++i) {
-            if (P71_ATOMIC_LOAD(&ctx->found) || p71_stop_requested()) break;
-            p71_check_single_pt(ctx, cur_pt, &cur_start);
-            checked++;
-            if (i + 1ULL < rem) {
-                cur_pt = aff64_add(cur_pt, ctx->G_one);
-                u256_add_u64(&cur_start, &cur_start, 1ULL);
-            }
-        }
-    }
-    return checked;
+    return false;
 }
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx,sha,sse4.1,ssse3"))) void p71_check_8pts_shani_avx2(
+    p71_ctx_t *ctx,
+    const p71_fe64_t xs[8],
+    const uint32_t y_odds[8],
+    const kng_fe256_t *center_key,
+    const int64_t deltas[8]
+) {
+    uint32_t s0[8], s1[8], s2[8], s3[8], s4[8], s5[8], s6[8], s7[8];
+    p71_sha256_x2_pub33_to_le8_shani(s0, s1, xs[0].v, y_odds[0], xs[1].v, y_odds[1]);
+    p71_sha256_x2_pub33_to_le8_shani(s2, s3, xs[2].v, y_odds[2], xs[3].v, y_odds[3]);
+    p71_sha256_x2_pub33_to_le8_shani(s4, s5, xs[4].v, y_odds[4], xs[5].v, y_odds[5]);
+    p71_sha256_x2_pub33_to_le8_shani(s6, s7, xs[6].v, y_odds[6], xs[7].v, y_odds[7]);
+    const uint32_t mask = p71_ripemd160_x8_match_avx2(s0, s1, s2, s3, s4, s5, s6, s7, ctx->target_w);
+    p71_record_mask_matches(ctx, mask, 8u, center_key, deltas);
+}
+
+static inline __attribute__((target("sha,sse4.1,ssse3"))) void p71_check_4pts_shani(
+    p71_ctx_t *ctx,
+    const p71_fe64_t xs[4],
+    const uint32_t y_odds[4],
+    const kng_fe256_t *center_key,
+    const int64_t deltas[4]
+) {
+    uint32_t s0[8], s1[8], s2[8], s3[8];
+    p71_sha256_x2_pub33_to_le8_shani(s0, s1, xs[0].v, y_odds[0], xs[1].v, y_odds[1]);
+    p71_sha256_x2_pub33_to_le8_shani(s2, s3, xs[2].v, y_odds[2], xs[3].v, y_odds[3]);
+    const uint32_t mask = p71_ripemd160_x4_match(s0, s1, s2, s3, ctx->target_w);
+    p71_record_mask_matches(ctx, mask, 4u, center_key, deltas);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) void p71_check_8pts_avx2(
+    p71_ctx_t *ctx,
+    const p71_fe64_t xs[8],
+    const uint32_t y_odds[8],
+    const kng_fe256_t *center_key,
+    const int64_t deltas[8]
+) {
+    uint32_t s0[8], s1[8], s2[8], s3[8], s4[8], s5[8], s6[8], s7[8];
+    p71_sha256_x2_pub33_to_le8(s0, s1, xs[0].v, y_odds[0], xs[1].v, y_odds[1]);
+    p71_sha256_x2_pub33_to_le8(s2, s3, xs[2].v, y_odds[2], xs[3].v, y_odds[3]);
+    p71_sha256_x2_pub33_to_le8(s4, s5, xs[4].v, y_odds[4], xs[5].v, y_odds[5]);
+    p71_sha256_x2_pub33_to_le8(s6, s7, xs[6].v, y_odds[6], xs[7].v, y_odds[7]);
+    const uint32_t mask = p71_ripemd160_x8_match_avx2(s0, s1, s2, s3, s4, s5, s6, s7, ctx->target_w);
+    p71_record_mask_matches(ctx, mask, 8u, center_key, deltas);
+}
+
+#define P71_EVAL_PAIRS_8(CHECK8_FN, CHECK4_FN) do { \
+    for (size_t c = 0u; c + 1u < P71_FANOUT_M / 2u; c += 2u) { \
+        p71_fe64_t xs[8]; \
+        uint32_t y_odds[8]; \
+        int64_t deltas[8]; \
+        p71_unwind_pair_4pts(ctx, P, pair_inv, c, xs, y_odds, deltas); \
+        p71_unwind_pair_4pts(ctx, P, pair_inv, c + 1u, xs + 4u, y_odds + 4u, deltas + 4u); \
+        CHECK8_FN(ctx, xs, y_odds, &center_key, deltas); \
+    } \
+    if ((P71_FANOUT_M / 2u) & 1u) { \
+        p71_fe64_t xs[4]; \
+        uint32_t y_odds[4]; \
+        int64_t deltas[4]; \
+        p71_unwind_pair_4pts(ctx, P, pair_inv, P71_FANOUT_M / 2u - 1u, xs, y_odds, deltas); \
+        CHECK4_FN(ctx, xs, y_odds, &center_key, deltas); \
+    } \
+} while (0)
+#endif /* P71_HAS_X86_RUNTIME_SIMD */
+
+#define P71_EVAL_PAIRS_4() do { \
+    for (size_t c = 0u; c < P71_FANOUT_M / 2u; ++c) { \
+        p71_fe64_t xs[4]; \
+        uint32_t y_odds[4]; \
+        int64_t deltas[4]; \
+        p71_unwind_pair_4pts(ctx, P, pair_inv, c, xs, y_odds, deltas); \
+        p71_check_4pts(ctx, xs, y_odds, &center_key, deltas); \
+    } \
+} while (0)
+
+/* Scan exact [chunk_start, chunk_start + n_keys - 1] via 2049-key symmetric fan-out batches */
+#define P71_DEFINE_SCAN_SUBRANGE(FN_NAME, ATTRS, BATCH_INV_FN, SINGLE_PT_FN, EVAL_PAIRS_EXPR) \
+ATTRS uint64_t FN_NAME( \
+    p71_ctx_t *ctx, \
+    const kng_fe256_t *chunk_start, \
+    uint64_t n_keys, \
+    p71_fe64_t pair_dx[P71_FANOUT_M / 2u + 1u], \
+    p71_fe64_t pair_inv[P71_FANOUT_M / 2u + 1u] \
+) { \
+    if (n_keys == 0ULL) return 0ULL; \
+    uint64_t checked = 0ULL; \
+    kng_fe256_t cur_start = *chunk_start; \
+    uint64_t n_batches = n_keys / (uint64_t)P71_BATCH_KEYS; \
+    if (n_batches > 0ULL) { \
+        kng_fe256_t center_key; \
+        u256_add_u64(&center_key, &cur_start, (uint64_t)P71_FANOUT_M); \
+        p71_aff64_t P = aff64_scalar_mul_u256(&center_key, ctx->G_pow2); \
+        for (uint64_t b = 0ULL; b < n_batches; ++b) { \
+            if (P71_ATOMIC_LOAD(&ctx->found) || p71_stop_requested()) { \
+                return checked; \
+            } \
+            if (ctx->deadline_ms > 0.0 && (b & 7ULL) == 7ULL && p71_now_ms() >= ctx->deadline_ms) { \
+                p71_request_stop(); \
+                return checked; \
+            } \
+            SINGLE_PT_FN(ctx, P, &center_key); \
+            size_t nz_zeros = 0u; \
+            if (P.inf) { \
+                for (size_t c = 0u; c <= P71_FANOUT_M / 2u; ++c) pair_dx[c] = fe64_zero(); \
+                nz_zeros = P71_FANOUT_M / 2u + 1u; \
+            } else { \
+                for (size_t c = 0u; c < P71_FANOUT_M / 2u; ++c) { \
+                    const p71_fe64_t diff = fe64_sub(P.x, ctx->pair_pre[c].mid_x); \
+                    const p71_fe64_t pdx  = fe64_sub(fe64_sqr_nr(diff), ctx->pair_pre[c].half_diff_sq); \
+                    if (__builtin_expect(fe64_is_zero_nr(pdx), 0)) { \
+                        pair_dx[c] = fe64_zero(); \
+                        nz_zeros++; \
+                    } else { \
+                        pair_dx[c] = pdx; \
+                    } \
+                } \
+                if (__builtin_expect(fe64_eq(ctx->step_batch.x, P.x), 0)) { \
+                    pair_dx[P71_FANOUT_M / 2u] = fe64_zero(); \
+                    nz_zeros++; \
+                } else { \
+                    pair_dx[P71_FANOUT_M / 2u] = fe64_sub(ctx->step_batch.x, P.x); \
+                } \
+            } \
+            BATCH_INV_FN(pair_inv, pair_dx, (size_t)P71_FANOUT_M / 2u + 1u, nz_zeros != 0u); \
+            if (__builtin_expect(nz_zeros == 0u, 1)) { \
+                EVAL_PAIRS_EXPR; \
+                const p71_fe64_t lam_s = fe64_mul_nr(fe64_sub(ctx->step_batch.y, P.y), pair_inv[P71_FANOUT_M / 2u]); \
+                const p71_fe64_t nx    = fe64_sub(fe64_sub(fe64_sqr(lam_s), P.x), ctx->step_batch.x); \
+                const p71_fe64_t ny    = fe64_sub(fe64_mul(lam_s, fe64_sub(P.x, nx)), P.y); \
+                P.x = nx; P.y = ny; P.inf = 0u; \
+            } else { \
+                for (size_t j = 0u; j < P71_FANOUT_M; ++j) { \
+                    const p71_gentry_t ge = ctx->G_tbl[j]; \
+                    p71_aff64_t G0     = { ge.x, ge.y, 0u }; \
+                    p71_aff64_t neg_G0 = { ge.x, ge.neg_y, 0u }; \
+                    p71_aff64_t cp = aff64_add(P, G0); \
+                    p71_aff64_t cm = aff64_add(P, neg_G0); \
+                    kng_fe256_t kp, km, dj; \
+                    u256_add_u64(&kp, &center_key, (uint64_t)(j + 1u)); \
+                    kng_fe_zero(&dj); dj.d[0] = (uint32_t)(j + 1u); \
+                    u256_sub(&km, &center_key, &dj); \
+                    SINGLE_PT_FN(ctx, cp, &kp); \
+                    SINGLE_PT_FN(ctx, cm, &km); \
+                } \
+                P = aff64_add(P, ctx->step_batch); \
+            } \
+            checked += (uint64_t)P71_BATCH_KEYS; \
+            u256_add_u64(&center_key, &center_key, (uint64_t)P71_BATCH_KEYS); \
+        } \
+        u256_add_u64(&cur_start, &cur_start, n_batches * (uint64_t)P71_BATCH_KEYS); \
+    } \
+    uint64_t rem = n_keys - checked; \
+    if (rem > 0ULL && !P71_ATOMIC_LOAD(&ctx->found) && !p71_stop_requested()) { \
+        p71_aff64_t cur_pt = aff64_scalar_mul_u256(&cur_start, ctx->G_pow2); \
+        for (uint64_t i = 0ULL; i < rem; ++i) { \
+            if (P71_ATOMIC_LOAD(&ctx->found) || p71_stop_requested()) break; \
+            SINGLE_PT_FN(ctx, cur_pt, &cur_start); \
+            checked++; \
+            if (i + 1ULL < rem) { \
+                cur_pt = aff64_add(cur_pt, ctx->G_one); \
+                u256_add_u64(&cur_start, &cur_start, 1ULL); \
+            } \
+        } \
+    } \
+    return checked; \
+}
+
+P71_DEFINE_SCAN_SUBRANGE(p71_scan_subrange, static, fe64_batch_inv_inplace, p71_check_single_pt, P71_EVAL_PAIRS_4())
+#if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
+P71_DEFINE_SCAN_SUBRANGE(
+    p71_scan_subrange_x86_avx2,
+    static __attribute__((target("avx2,bmi,bmi2,adx"))),
+    fe64_batch_inv_inplace_bmi2,
+    p71_check_single_pt,
+    P71_EVAL_PAIRS_8(p71_check_8pts_avx2, p71_check_4pts)
+)
+P71_DEFINE_SCAN_SUBRANGE(
+    p71_scan_subrange_x86_shani_avx2,
+    static __attribute__((target("avx2,bmi,bmi2,adx,sha,sse4.1,ssse3"))),
+    fe64_batch_inv_inplace_bmi2,
+    p71_check_single_pt_shani,
+    P71_EVAL_PAIRS_8(p71_check_8pts_shani_avx2, p71_check_4pts_shani)
+)
+#endif
+#undef P71_DEFINE_SCAN_SUBRANGE
+#undef P71_EVAL_PAIRS_4
+#if P71_HAS_X86_RUNTIME_SIMD
+#  undef P71_EVAL_PAIRS_8
+#endif
 
 typedef struct {
     p71_ctx_t *ctx;
@@ -2231,8 +3575,8 @@ typedef struct {
 static void *p71_cpu_worker(void *arg_ptr) {
     p71_worker_arg_t *arg = (p71_worker_arg_t *)arg_ptr;
     p71_ctx_t *ctx = arg->ctx;
-    p71_fe64_t dx_buf[P71_FANOUT_M + 1u];
-    p71_fe64_t inv_buf[P71_FANOUT_M + 1u];
+    p71_fe64_t pair_dx[P71_FANOUT_M / 2u + 1u];
+    p71_fe64_t pair_inv[P71_FANOUT_M / 2u + 1u];
 
     uint64_t rng_state = ctx->base_seed ^ ((uint64_t)(arg->tid + 1u) * 0x9e3779b97f4a7c15ULL);
     (void)p71_splitmix64(&rng_state);
@@ -2252,22 +3596,30 @@ static void *p71_cpu_worker(void *arg_ptr) {
                 uint64_t left = ctx->max_keys - done;
                 if (chunk_keys > left) chunk_keys = left;
             }
-            /* Sample random aligned subrange inside [start_key, end_key] */
+            /* Sample random aligned subrange inside [win_lo, win_hi] (or full [start_key, end_key]) */
+            kng_fe256_t win_lo = ctx->start_key, win_hi = ctx->end_key, win_span = ctx->total_span;
+            if (ctx->cfg_ref && ctx->cfg_ref->middle_out_mode) {
+                double el_sec = (p71_now_ms() - ctx->t_start_ms) / 1000.0;
+                p71_middle_out_window(ctx->cfg_ref, &ctx->start_key, &ctx->end_key, el_sec, &win_lo, &win_hi, NULL);
+                kng_fe256_t wdiff;
+                u256_sub(&wdiff, &win_hi, &win_lo);
+                u256_add_u64(&win_span, &wdiff, 1ULL);
+            }
             kng_fe256_t n_slots;
-            u256_shr(&n_slots, &ctx->total_span, ctx->random_chunk_bits);
-            kng_fe256_t chunk_start = ctx->start_key;
+            u256_shr(&n_slots, &win_span, ctx->random_chunk_bits);
+            kng_fe256_t chunk_start = win_lo;
             if (!kng_fe_is_zero(&n_slots)) {
                 kng_fe256_t slot, off;
                 u256_mod_random(&slot, &n_slots, &rng_state);
                 u256_shl(&off, &slot, ctx->random_chunk_bits);
-                u256_add(&chunk_start, &ctx->start_key, &off);
+                u256_add(&chunk_start, &win_lo, &off);
             } else {
                 uint64_t span64 = 0ULL;
-                if (u256_fits_u64(&ctx->total_span, &span64) && span64 < chunk_keys) {
+                if (u256_fits_u64(&win_span, &span64) && span64 < chunk_keys) {
                     chunk_keys = span64;
                 }
             }
-            uint64_t done_c = p71_scan_subrange(ctx, &chunk_start, chunk_keys, dx_buf, inv_buf);
+            uint64_t done_c = ctx->scan_fn(ctx, &chunk_start, chunk_keys, pair_dx, pair_inv);
             P71_ATOMIC_ADD_U64(&ctx->keys_checked, done_c);
         } else {
             uint64_t cidx = (uint64_t)P71_ATOMIC_ADD_U64(&ctx->next_chunk, 1ULL);
@@ -2307,7 +3659,7 @@ static void *p71_cpu_worker(void *arg_ptr) {
                 }
             }
 
-            uint64_t done_c = p71_scan_subrange(ctx, &chunk_start, n_keys, dx_buf, inv_buf);
+            uint64_t done_c = ctx->scan_fn(ctx, &chunk_start, n_keys, pair_dx, pair_inv);
             P71_ATOMIC_ADD_U64(&ctx->keys_checked, done_c);
         }
     }
@@ -2318,12 +3670,34 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
     if (!cfg || !out) return false;
     memset(out, 0, sizeof(*out));
 
+    p71_scan_subrange_fn_t scan_fn = p71_scan_subrange;
 #if defined(__aarch64__) && P71_HAS_ARM_SHA2 && P71_HAS_NEON
     snprintf(out->backend_name, sizeof(out->backend_name),
              "CPU (ARM64 asm + HW-SHA256 + NEON-4x RIPEMD160)");
 #elif defined(__aarch64__) && P71_HAS_NEON
     snprintf(out->backend_name, sizeof(out->backend_name),
              "CPU (ARM64 asm + NEON-4x RIPEMD160)");
+#elif P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
+    bool has_shani = false, has_avx2 = false, has_bmi2 = false;
+    p71_x86_cpu_features(&has_shani, &has_avx2, &has_bmi2);
+    if (has_shani && has_avx2 && has_bmi2) {
+        scan_fn = p71_scan_subrange_x86_shani_avx2;
+        snprintf(out->backend_name, sizeof(out->backend_name),
+                 "CPU (x86_64 4x64 BMI2 + SHA-NI + AVX2-8x RIPEMD160)");
+    } else if (has_avx2 && has_bmi2) {
+        scan_fn = p71_scan_subrange_x86_avx2;
+        snprintf(out->backend_name, sizeof(out->backend_name),
+                 "CPU (x86_64 4x64 BMI2 + AVX2-8x RIPEMD160)");
+    } else if (P71_HAS_SSE2) {
+        snprintf(out->backend_name, sizeof(out->backend_name),
+                 "CPU (x86_64 4x64 + SSE2-4x RIPEMD160)");
+    } else {
+        snprintf(out->backend_name, sizeof(out->backend_name),
+                 "CPU (Portable C11 4x64 + Specialized SHA256/RIPEMD160)");
+    }
+#elif P71_HAS_SSE2
+    snprintf(out->backend_name, sizeof(out->backend_name),
+             "CPU (x86_64 4x64 + SSE2-4x RIPEMD160)");
 #else
     snprintf(out->backend_name, sizeof(out->backend_name),
              "CPU (Portable C11 4x64 + Specialized SHA256/RIPEMD160)");
@@ -2345,93 +3719,143 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
         }
     }
 
-    p71_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    kng_secp_gen_g(&ctx.G);
-    ctx.G_one = aff64_from_kng(&ctx.G);
-    memcpy(ctx.target_h160, cfg->target_h160, 20u);
+    p71_ctx_t *ctx = (p71_ctx_t *)calloc(1u, sizeof(*ctx));
+    if (!ctx) {
+        snprintf(out->error_msg, sizeof(out->error_msg), "out of memory allocating p71 context");
+        return false;
+    }
+    ctx->scan_fn = scan_fn;
+
+    kng_secp_gen_g(&ctx->G);
+    ctx->G_one = aff64_from_kng(&ctx->G);
+    memcpy(ctx->target_h160, cfg->target_h160, 20u);
     for (int i = 0; i < 5; ++i) {
-        ctx.target_w[i] = ((uint32_t)cfg->target_h160[4 * i])
-                        | ((uint32_t)cfg->target_h160[4 * i + 1] << 8)
-                        | ((uint32_t)cfg->target_h160[4 * i + 2] << 16)
-                        | ((uint32_t)cfg->target_h160[4 * i + 3] << 24);
+        ctx->target_w[i] = ((uint32_t)cfg->target_h160[4 * i])
+                         | ((uint32_t)cfg->target_h160[4 * i + 1] << 8)
+                         | ((uint32_t)cfg->target_h160[4 * i + 2] << 16)
+                         | ((uint32_t)cfg->target_h160[4 * i + 3] << 24);
     }
 
-    /* Precompute read-only L1-resident G_tbl[0..255] = (j+1)*G and step_513 = 513*G */
+    /* Precompute G_pow2[0..255], G_tbl[0..M-1], step_batch = (2M+1)*G, and pair_pre[0..M/2-1] */
     {
-        p71_jac64_t jcur = { ctx.G_one.x, ctx.G_one.y, fe64_one(), 0u };
-        p71_jac64_t jpts[P71_FANOUT_M + 1u];
-        p71_fe64_t  zs[P71_FANOUT_M + 1u], invs[P71_FANOUT_M + 1u];
+        static const p71_fe64_t SECP_INV2 = {{
+            0xFFFFFFFF7FFFFE18ULL, 0xFFFFFFFFFFFFFFFFULL,
+            0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
+        }};
+        const size_t setup_cap = ((size_t)P71_FANOUT_M + 1u > 256u) ? ((size_t)P71_FANOUT_M + 1u) : 256u;
+        p71_jac64_t *jpts = (p71_jac64_t *)malloc(setup_cap * sizeof(*jpts));
+        p71_fe64_t  *zs   = (p71_fe64_t *)malloc(setup_cap * sizeof(*zs));
+        p71_fe64_t  *invs = (p71_fe64_t *)malloc(setup_cap * sizeof(*invs));
+        if (!jpts || !zs || !invs) {
+            free(jpts);
+            free(zs);
+            free(invs);
+            free(ctx);
+            snprintf(out->error_msg, sizeof(out->error_msg), "out of memory initializing p71 tables");
+            return false;
+        }
+
+        /* Batch-invert [2^b]G once at setup */
+        p71_jac64_t jpow = { ctx->G_one.x, ctx->G_one.y, fe64_one(), 0u };
+        for (size_t b = 0u; b < 256u; ++b) {
+            jpts[b] = jpow;
+            zs[b]   = jpow.z;
+            if (b + 1u < 256u) jpow = jac64_double(jpow);
+        }
+        fe64_batch_inv_inplace(invs, zs, 256u, false);
+        for (size_t b = 0u; b < 256u; ++b) {
+            p71_fe64_t iz2 = fe64_sqr(invs[b]);
+            p71_fe64_t iz3 = fe64_mul(iz2, invs[b]);
+            ctx->G_pow2[b].x   = fe64_mul(jpts[b].x, iz2);
+            ctx->G_pow2[b].y   = fe64_mul(jpts[b].y, iz3);
+            ctx->G_pow2[b].inf = 0u;
+        }
+
+        /* Batch-invert G_tbl[0..M-1] = (j+1)*G and step_batch = (2M+1)*G = 2*(M*G) + G */
+        p71_jac64_t jcur = { ctx->G_one.x, ctx->G_one.y, fe64_one(), 0u };
         for (size_t j = 0u; j < P71_FANOUT_M; ++j) {
-            if (j > 0u) jcur = jac64_madd(jcur, ctx.G_one);
+            if (j > 0u) jcur = jac64_madd(jcur, ctx->G_one);
             jpts[j] = jcur;
             zs[j]   = jcur.z;
         }
-        /* step_513 = 2*(256*G) + G */
-        p71_jac64_t j513 = jac64_madd(jac64_double(jpts[P71_FANOUT_M - 1u]), ctx.G_one);
-        jpts[P71_FANOUT_M] = j513;
-        zs[P71_FANOUT_M]   = j513.z;
+        p71_jac64_t jstep = jac64_madd(jac64_double(jpts[P71_FANOUT_M - 1u]), ctx->G_one);
+        jpts[P71_FANOUT_M] = jstep;
+        zs[P71_FANOUT_M]   = jstep.z;
         fe64_batch_inv_inplace(invs, zs, (size_t)P71_FANOUT_M + 1u, false);
         for (size_t j = 0u; j <= P71_FANOUT_M; ++j) {
             p71_fe64_t iz2 = fe64_sqr(invs[j]);
             p71_fe64_t iz3 = fe64_mul(iz2, invs[j]);
             p71_aff64_t a = { fe64_mul(jpts[j].x, iz2), fe64_mul(jpts[j].y, iz3), 0u };
             if (j < P71_FANOUT_M) {
-                ctx.G_tbl[j]  = a;
-                ctx.neg_Gy[j] = fe64_neg(a.y);
+                ctx->G_tbl[j].x     = a.x;
+                ctx->G_tbl[j].y     = a.y;
+                ctx->G_tbl[j].neg_y = fe64_neg(a.y);
             } else {
-                ctx.step_513 = a;
+                ctx->step_batch = a;
             }
         }
+
+        for (size_t c = 0u; c < P71_FANOUT_M / 2u; ++c) {
+            const p71_fe64_t x0 = ctx->G_tbl[2u * c].x;
+            const p71_fe64_t x1 = ctx->G_tbl[2u * c + 1u].x;
+            ctx->pair_pre[c].mid_x        = fe64_mul(fe64_add(x0, x1), SECP_INV2);
+            const p71_fe64_t hd           = fe64_mul(fe64_sub(x0, x1), SECP_INV2);
+            ctx->pair_pre[c].half_diff_sq = fe64_sqr(hd);
+        }
+
+        free(jpts);
+        free(zs);
+        free(invs);
     }
 
-    ctx.start_key = start_key;
-    ctx.end_key   = end_key;
+    ctx->start_key = start_key;
+    ctx->end_key   = end_key;
     kng_fe256_t diff;
     u256_sub(&diff, &end_key, &start_key);
-    u256_add_u64(&ctx.total_span, &diff, 1ULL);
+    u256_add_u64(&ctx->total_span, &diff, 1ULL);
 
     uint64_t span64 = 0ULL;
-    ctx.span_fits_u64 = u256_fits_u64(&ctx.total_span, &span64);
-    ctx.max_keys = cfg->max_keys;
+    ctx->span_fits_u64 = u256_fits_u64(&ctx->total_span, &span64);
+    ctx->max_keys = cfg->max_keys;
     if (!cfg->random_mode) {
-        if (ctx.max_keys > 0ULL && (!ctx.span_fits_u64 || ctx.max_keys < span64)) {
-            ctx.total_chunks = (ctx.max_keys + P71_CHUNK_KEYS - 1ULL) / P71_CHUNK_KEYS;
-        } else if (ctx.span_fits_u64) {
-            ctx.total_chunks = (span64 + P71_CHUNK_KEYS - 1ULL) / P71_CHUNK_KEYS;
+        if (ctx->max_keys > 0ULL && (!ctx->span_fits_u64 || ctx->max_keys < span64)) {
+            ctx->total_chunks = (ctx->max_keys + P71_CHUNK_KEYS - 1ULL) / P71_CHUNK_KEYS;
+        } else if (ctx->span_fits_u64) {
+            ctx->total_chunks = (span64 + P71_CHUNK_KEYS - 1ULL) / P71_CHUNK_KEYS;
         } else {
-            ctx.total_chunks = 0ULL; /* > 2^64 keys */
+            ctx->total_chunks = 0ULL; /* > 2^64 keys */
         }
     }
 
-    ctx.random_mode = cfg->random_mode;
-    ctx.random_chunk_bits = (cfg->random_chunk_bits >= 16u && cfg->random_chunk_bits <= 40u)
+    ctx->cfg_ref     = cfg;
+    ctx->random_mode = cfg->random_mode || cfg->middle_out_mode;
+    ctx->random_chunk_bits = (cfg->random_chunk_bits >= 16u && cfg->random_chunk_bits <= 40u)
         ? cfg->random_chunk_bits : 22u;
-    ctx.base_seed = (cfg->random_seed != 0ULL) ? cfg->random_seed : p71_os_seed64();
+    ctx->base_seed = (cfg->random_seed != 0ULL) ? cfg->random_seed : p71_os_seed64();
 
     uint32_t n_threads = (cfg->threads > 0u) ? cfg->threads : p71_detect_cpus();
-    if (!cfg->random_mode && ctx.total_chunks > 0ULL && (uint64_t)n_threads > ctx.total_chunks) {
-        n_threads = (uint32_t)ctx.total_chunks;
+    if (!cfg->random_mode && ctx->total_chunks > 0ULL && (uint64_t)n_threads > ctx->total_chunks) {
+        n_threads = (uint32_t)ctx->total_chunks;
     }
     if (n_threads < 1u) n_threads = 1u;
     if (n_threads > 256u) n_threads = 256u;
 #if defined(_WIN32)
     n_threads = 1u;
 #endif
-    ctx.n_threads = n_threads;
+    ctx->n_threads = n_threads;
 
-    P71_ATOMIC_INIT(&ctx.found, 0);
-    P71_ATOMIC_INIT(&ctx.next_chunk, 0ULL);
-    P71_ATOMIC_INIT(&ctx.keys_checked, 0ULL);
-    ctx.t_start_ms  = p71_now_ms();
-    ctx.deadline_ms = (cfg->duration_sec > 0.0) ? (ctx.t_start_ms + cfg->duration_sec * 1000.0) : 0.0;
+    P71_ATOMIC_INIT(&ctx->found, 0);
+    P71_ATOMIC_INIT(&ctx->next_chunk, 0ULL);
+    P71_ATOMIC_INIT(&ctx->keys_checked, 0ULL);
+    ctx->t_start_ms  = p71_now_ms();
+    ctx->deadline_ms = (cfg->duration_sec > 0.0) ? (ctx->t_start_ms + cfg->duration_sec * 1000.0) : 0.0;
 
 #if !defined(_WIN32)
-    pthread_mutex_init(&ctx.result_mu, NULL);
+    pthread_mutex_init(&ctx->result_mu, NULL);
 #endif
 
     if (n_threads == 1u) {
-        p71_worker_arg_t arg = { &ctx, 0u };
+        p71_worker_arg_t arg = { ctx, 0u };
         p71_cpu_worker(&arg);
     } else {
 #if !defined(_WIN32)
@@ -2439,7 +3863,7 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
         p71_worker_arg_t *args = (p71_worker_arg_t *)malloc((size_t)n_threads * sizeof(p71_worker_arg_t));
         if (ths && args) {
             for (uint32_t t = 0u; t < n_threads; ++t) {
-                args[t].ctx = &ctx;
+                args[t].ctx = ctx;
                 args[t].tid = t;
                 pthread_create(&ths[t], NULL, p71_cpu_worker, &args[t]);
             }
@@ -2447,8 +3871,8 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
                 pthread_join(ths[t], NULL);
             }
         } else {
-            ctx.n_threads = 1u;
-            p71_worker_arg_t arg = { &ctx, 0u };
+            ctx->n_threads = 1u;
+            p71_worker_arg_t arg = { ctx, 0u };
             p71_cpu_worker(&arg);
         }
         free(ths);
@@ -2457,29 +3881,30 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
     }
 
 #if !defined(_WIN32)
-    pthread_mutex_destroy(&ctx.result_mu);
+    pthread_mutex_destroy(&ctx->result_mu);
 #endif
 
-    double elapsed_ms = p71_now_ms() - ctx.t_start_ms;
-    uint64_t checked  = (uint64_t)P71_ATOMIC_LOAD(&ctx.keys_checked);
+    double elapsed_ms = p71_now_ms() - ctx->t_start_ms;
+    uint64_t checked  = (uint64_t)P71_ATOMIC_LOAD(&ctx->keys_checked);
 
     /* Save sequential checkpoint if configured */
-    if (!cfg->random_mode && cfg->checkpoint_path[0] && !ctx.solved) {
+    if (!cfg->random_mode && cfg->checkpoint_path[0] && !ctx->solved) {
         kng_fe256_t next_k = start_key;
         u256_add_u64(&next_k, &start_key, checked);
         p71_checkpoint_save(cfg->checkpoint_path, h160_hex, &next_k, checked);
     }
 
-    out->found         = ctx.solved;
-    out->interrupted   = p71_stop_requested() && !ctx.solved;
+    out->found         = ctx->solved;
+    out->interrupted   = p71_stop_requested() && !ctx->solved;
     out->keys_checked  = checked;
     out->elapsed_ms    = elapsed_ms;
     out->mkeys_per_sec = (elapsed_ms > 0.0) ? ((double)checked / (elapsed_ms * 1000.0)) : 0.0;
-    if (ctx.solved) {
-        out->privkey = ctx.found_key;
-        p71_u256_to_compact_hex(out->privkey_hex, &ctx.found_key);
-        p71_privkey_to_wif(out->wif, &ctx.found_key);
+    if (ctx->solved) {
+        out->privkey = ctx->found_key;
+        p71_u256_to_compact_hex(out->privkey_hex, &ctx->found_key);
+        p71_privkey_to_wif(out->wif, &ctx->found_key);
         p71_encode_p2pkh_address(out->matched_address, cfg->target_h160);
     }
+    free(ctx);
     return true;
 }
