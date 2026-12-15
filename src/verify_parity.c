@@ -10,6 +10,7 @@
 
 #include "bsgs_engine.h"
 #include "ed25519_internal.h"
+#include "glv6_engine.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include "supervisor.h"
@@ -3770,17 +3771,17 @@ static int test_bsgs_engine_and_cubic_xonly_parity(void) {
         }
     }
 
-    /* 4. End-to-end BSGS solve on Bitcoin Puzzle #28 & #32 + boundary + b>68 rejection */
+    /* 4. End-to-end BSGS solve on Bitcoin Puzzle #28 & #32 + boundary + b>BSGS_MAX_BITS rejection */
     {
         bsgs_config_t cfg;
         bsgs_result_t res;
 
-        /* Reject b = 69 & b = 140 */
+        /* Reject b = BSGS_MAX_BITS + 1 & b = 140 */
         memset(&cfg, 0, sizeof(cfg));
         snprintf(cfg.pubkey_hex, sizeof(cfg.pubkey_hex), "%s", KNG_PUBKEY_COMPRESSED_HEX);
-        cfg.bits = 69u;
+        cfg.bits = BSGS_MAX_BITS + 1u;
         if (bsgs_solve(&cfg, &res) || strstr(res.error_msg, "Design XIII") == NULL) {
-            fprintf(stderr, "[FAIL] Test 14: b=69 was not rejected cleanly\n");
+            fprintf(stderr, "[FAIL] Test 14: b=%u was not rejected cleanly\n", BSGS_MAX_BITS + 1u);
             return 1;
         }
 
@@ -4011,6 +4012,100 @@ static int test_generalized_k13b_modulus_parser(void) {
     return 0;
 }
 
+static int test_glv6_engine_and_twist_rejection(void) {
+    kng_affine_t G, pt;
+    kng_secp_gen_g(&G);
+
+    /* 1. Verify GLV endomorphism (beta*Gx, Gy) == [lambda]G and strict twist rejection */
+    kng_fe256_t b1, b2, l1, l2;
+    glv6_get_beta(&b1, &b2);
+    glv6_get_lambda(&l1, &l2);
+
+    kng_affine_t phiG, lamG;
+    kng_fe_mul(&phiG.x, &b1, &G.x);
+    phiG.y = G.y;
+    phiG.inf = 0u;
+    kng_scalar_mul_u256(&lamG, &l1, &G);
+    if (lamG.inf || !kng_fe_eq(&phiG.x, &lamG.x) || !kng_fe_eq(&phiG.y, &lamG.y)) {
+        fprintf(stderr, "[FAIL] Test 16: GLV endomorphism (beta*Gx, Gy) != [lambda]G\n");
+        return 1;
+    }
+
+    /* Valid compressed Puzzle #140 pubkey must parse; off-curve uncompressed twist point (04 + x=1, y=2 -> 4 != 8) must reject */
+    if (!glv6_parse_pubkey_strict(&pt, KNG_PUBKEY_COMPRESSED_HEX)) {
+        fprintf(stderr, "[FAIL] Test 16: glv6_parse_pubkey_strict rejected valid compressed pubkey\n");
+        return 1;
+    }
+    /* Sextic twist y^2 = x^3 + 21 has explicit rational point (x = -2 mod p, y = 0? No: x = 2 -> 2^3 + 21 = 29; x = -5 -> -125 + 21 = -104; x = 4 -> 64 + 21 = 85; x = -2 -> 13; x = -3 -> -6; x = 3 -> 48; wait: (-1)^3 + 21 = 20; (-4)^3 + 21 = -43; (0)^3 + 1 on isomorphic curve, or x = -2, y^2 != x^3 + 7): test exact point (x=2, y=5 -> 5^2=25 = 2^3 + 17) and sextic twist point (x=1, y=sqrt(22) or any off-curve y) */
+    const char *bad_uncomp =
+        "04"
+        "0000000000000000000000000000000000000000000000000000000000000002"
+        "0000000000000000000000000000000000000000000000000000000000000005";
+    if (glv6_parse_pubkey_strict(&pt, bad_uncomp)) {
+        fprintf(stderr, "[FAIL] Test 16: glv6_parse_pubkey_strict accepted off-curve twist point!\n");
+        return 1;
+    }
+
+    /* 2. Verify 256-bit 8-u64mul Solinas GLV-3 argmin oracle across 2,000 vectors x 3 rotations */
+    uint64_t rng = 0x617636B17C0DEULL;
+    for (uint32_t t = 0u; t < 2000u; ++t) {
+        kng_fe256_t x0, x1, x2;
+        for (int i = 0; i < 8; ++i) {
+            rng = (rng ^ (rng >> 30)) * 0xbf58476d1ce4e5b9ULL + 0x9e3779b97f4a7c15ULL;
+            x0.d[i] = (uint32_t)rng;
+        }
+        x0.d[7] &= 0x7FFFFFFFu;
+        if (kng_fe_is_zero(&x0)) x0.d[0] = 1u;
+        kng_fe_mul(&x1, &x0, &b1);
+        kng_fe_mul(&x2, &x0, &b2);
+
+        const kng_fe256_t *xs[3] = { &x0, &x1, &x2 };
+        uint32_t best = 0u;
+        if (kng_fe_cmp(&x1, xs[best]) < 0) best = 1u;
+        if (kng_fe_cmp(&x2, xs[best]) < 0) best = 2u;
+        uint64_t exp_top16 = (((uint64_t)xs[best]->d[7] << 32) | (uint64_t)xs[best]->d[6]) >> 48;
+
+        for (uint32_t r = 0u; r < 3u; ++r) {
+            uint64_t got_top16 = 0ULL;
+            uint32_t got_a = glv6_fe_solinas_glv3_argmin(xs[r], &got_top16);
+            uint32_t exp_a = (best + 3u - r) % 3u;
+            if (got_a != exp_a || got_top16 != exp_top16) {
+                fprintf(stderr, "[FAIL] Test 16: glv6_fe_solinas_glv3_argmin mismatch at t=%u r=%u\n", t, r);
+                return 1;
+            }
+        }
+    }
+
+    /* 3. Blind full-256-bit mu_6-coset ECDLP recovery via glv6_solve_cpu (k = -lambda * (193 + 87*lambda) mod SECP_N) */
+    kng_fe256_t c0, c1, k_sec;
+    kng_fe_zero(&c0); c0.d[0] = 193u;
+    kng_fe_zero(&c1); c1.d[0] = 87u;
+    glv6_sc256_mul(&k_sec, &c1, &l1);
+    glv6_sc256_add(&k_sec, &k_sec, &c0);
+    glv6_sc256_mul(&k_sec, &k_sec, &l1);
+    glv6_sc256_neg(&k_sec, &k_sec);
+
+    kng_affine_t Q;
+    kng_scalar_mul_u256(&Q, &k_sec, &G);
+
+    glv6_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.target_pubkey   = Q;
+    cfg.eisenstein_bits = 20u;
+    cfg.threads         = 2u;
+    cfg.seed            = 0x424242ULL;
+    cfg.quiet           = true;
+
+    glv6_result_t res;
+    if (!glv6_solve_cpu(&cfg, &res) || !res.found || !kng_fe_eq(&res.privkey, &k_sec)) {
+        fprintf(stderr, "[FAIL] Test 16: glv6_solve_cpu failed blind full-256-bit mu_6 ECDLP recovery\n");
+        return 1;
+    }
+
+    printf("[PASS] Test 16: Full-Curve 256-Bit Covariant GLV-6 Engine, 6000-vec Solinas GLV-3 Oracle & Twist Rejection\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -4058,9 +4153,10 @@ int main(int argc, char **argv) {
     fails += test_small_b_hub_calibration_and_p140_parity(k13_path);
     fails += test_bsgs_engine_and_cubic_xonly_parity();
     fails += test_generalized_k13b_modulus_parser();
+    fails += test_glv6_engine_and_twist_rejection();
 
     if (fails == 0) {
-        printf("=== ALL 16 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 17 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

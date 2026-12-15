@@ -243,7 +243,9 @@ bool kng_watchdog_init(
         snprintf(wd->pci_bus_id, sizeof(wd->pci_bus_id), "%s", pci_bus_id);
     }
 
-    kng_nvml_api_t *api = nvml_try_load();
+    /* Skip dlopen("libnvidia-ml.so.1") and /dev/nvidiactl ioctls when no physical GPU is bound */
+    kng_nvml_api_t *api = ((pci_bus_id && pci_bus_id[0]) || fallback_nvml_index >= 0)
+        ? nvml_try_load() : NULL;
     if (api) {
         nvmlDevice_t dev = NULL;
         nvmlReturn_t rc = -1;
@@ -284,7 +286,7 @@ bool kng_watchdog_init(
                 wd->current_duty * 100.0);
     }
 
-    wd->ema_slice_ms         = wd->profile.target_slice_ms * 0.5;
+    wd->ema_slice_ms         = 0.0;
     wd->emergency_pause_kind = KNG_WD_RUN;
     wd->last_action          = KNG_WD_RUN;
     return true;
@@ -569,7 +571,7 @@ uint32_t kng_watchdog_tune_steps(
     if (min_steps < 1u) min_steps = 1u;
     if (max_steps < min_steps) max_steps = min_steps;
     if (current_steps < min_steps) current_steps = min_steps;
-    if (!isfinite(measured_slice_ms) || measured_slice_ms <= 0.05) {
+    if (!isfinite(measured_slice_ms) || measured_slice_ms <= 0.0) {
         wd->consecutive_over_cap++;
         uint32_t next_safe = current_steps / 2u;
         if (next_safe < min_steps) next_safe = min_steps;
@@ -601,8 +603,11 @@ uint32_t kng_watchdog_tune_steps(
     } else {
         wd->consecutive_over_cap = 0;
         if (wd->ema_slice_ms < target * 0.82) {
-            double ratio = (target * 0.90) / wd->ema_slice_ms;
-            if (ratio > 1.25) ratio = 1.25;
+            double ref_ms = (wd->ema_slice_ms < target * 0.25 && measured_slice_ms > wd->ema_slice_ms)
+                ? measured_slice_ms : wd->ema_slice_ms;
+            double ratio = (target * 0.90) / ref_ms;
+            double max_ratio = (wd->ema_slice_ms < target * 0.25) ? 8.0 : 1.25;
+            if (ratio > max_ratio) ratio = max_ratio;
             next = (uint32_t)ceil((double)current_steps * ratio);
         }
     }

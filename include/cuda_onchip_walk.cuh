@@ -14,8 +14,8 @@
  *
  * Inclusion contract:
  *   Included into `native-solver/src/cuda_backend.cu` immediately after `k_walk_batch_sm61`
- *   (line 5108). Host dispatch must guard `compute_major >= 8 && !ctx->m1_warp_tiled_pts` and
- *   configure `cudaFuncAttributeMaxDynamicSharedMemorySize` with
+ *   (line 5108). Host dispatch must guard `compute_major >= 6 (sm_61+) && !ctx->m1_warp_tiled_pts`
+ *   and configure `cudaFuncAttributeMaxDynamicSharedMemorySize` with
  *   `cuda_onchip_dyn_smem_bytes(BLOCK_THREADS, SMEM_PREF_SLOTS)` when `SMEM_PREF_SLOTS > 0`.
  */
 
@@ -24,6 +24,58 @@
 
 static inline size_t cuda_onchip_dyn_smem_bytes(uint32_t block_threads, uint32_t smem_pref_slots) {
     return (size_t)smem_pref_slots * 2u * (size_t)block_threads * sizeof(uint4);
+}
+
+__device__ __forceinline__ Fe256 kng_onchip_sub_jx(const Fe256 &wx, const Fe256 &smem_jx) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    return fe_add_neg256_sm61(wx, smem_jx);
+#else
+    return fe_sub_opt(smem_jx, wx);
+#endif
+}
+
+__device__ __forceinline__ Fe256 kng_onchip_sub_jy(const Fe256 &wy, const Fe256 &smem_jy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    return fe_add_neg256_sm61(wy, smem_jy);
+#else
+    return fe_sub_opt(smem_jy, wy);
+#endif
+}
+
+__device__ __forceinline__ Fe256 kng_onchip_calc_rx(
+    const Fe256 &lam2,
+    const Fe256 &wx,
+    const Fe256 &smem_jx
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    Fe256 rx = fe_add_neg256_sm61(fe_sub_opt_sm61(lam2, wx), smem_jx);
+    fe_norm_inplace(rx);
+    return rx;
+#else
+    return fe_sub2_norm(lam2, wx, smem_jx);
+#endif
+}
+
+__device__ __forceinline__ Fe256 kng_onchip_calc_ry_neg_odd(
+    const Fe256 &lam,
+    const Fe256 &wx,
+    const Fe256 &rx,
+    const Fe256 &wy,
+    uint32_t &y_odd
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    Fe256 ry = fe_sub_opt_sm61(fe_mul_walk(lam, fe_sub_opt_sm61(wx, rx)), wy);
+    fe_norm_inplace(ry);
+    y_odd = ry.d[0] & 1u;
+    fe_neg_cond_sm61(ry, y_odd);
+    return ry;
+#else
+    Fe256 ry = fe_sub_opt(fe_mul_walk(lam, fe_sub_opt(wx, rx)), wy);
+    fe_norm_inplace(ry);
+    y_odd = ry.d[0] & 1u;
+    fe_neg_cond_norm_nz(ry, y_odd);
+    return ry;
+#endif
 }
 
 /* Explicit scalar register-pinned walker storage (NEVER a runtime-indexed local array -> 0 B spills). */
@@ -88,7 +140,17 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
         Fe256 _p;                                                                                  \
         if constexpr (DIR_DOWN) {                                                                  \
             if constexpr ((B_IDX) > 0u) {                                                          \
-                if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {                 \
+                if constexpr (REG_PREF_SLOTS > 0u) {                                               \
+                    if ((uint32_t)(B_IDX) + 1u == b_th) {                                          \
+                        _p = pref_edge;                                                            \
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) >= 1u &&                  \
+                                         ((B_IDX) - 1u) < SMEM_PREF_SLOTS) {                       \
+                        _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(                             \
+                            s_dyn_pref, (B_IDX) - 1u, tid);                                        \
+                    } else {                                                                       \
+                        _p = load_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx);               \
+                    }                                                                              \
+                } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {          \
                     _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(s_dyn_pref, (B_IDX), tid);       \
                 } else {                                                                           \
                     _p = load_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx);                   \
@@ -96,7 +158,17 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             }                                                                                      \
         } else {                                                                                   \
             if (__builtin_expect((uint32_t)(B_IDX) + 1u < b_th, 1)) {                              \
-                if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {                 \
+                if constexpr (REG_PREF_SLOTS > 0u) {                                               \
+                    if constexpr ((B_IDX) == 0u) {                                                 \
+                        _p = pref_edge;                                                            \
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) >= 1u &&                  \
+                                         ((B_IDX) - 1u) < SMEM_PREF_SLOTS) {                       \
+                        _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(                             \
+                            s_dyn_pref, (B_IDX) - 1u, tid);                                        \
+                    } else {                                                                       \
+                        _p = load_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx);               \
+                    }                                                                              \
+                } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {          \
                     _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(s_dyn_pref, (B_IDX), tid);       \
                 } else {                                                                           \
                     _p = load_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx);                   \
@@ -115,7 +187,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             if (__builtin_expect(((P_HOT).w & 0x600u) != 0u, 0)) {                                 \
                 _j_idx = compute_j_idx((P_WX), _mode, _esc2, _idx);                                \
             }                                                                                      \
-            _dx    = fe_sub_opt(ld_smem_jx(_j_idx), (P_WX));                                       \
+            _dx    = kng_onchip_sub_jx((P_WX), ld_smem_jx(_j_idx));                                \
             _was_z = fe_is_zero_dev(_dx) ? 1u : 0u;                                                \
             _dx.d[0] |= _was_z;                                                                    \
         } else {                                                                                   \
@@ -147,16 +219,13 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
         if (__builtin_expect((_alive & (_was_z ^ 1u)) != 0u, 1)) {                                 \
             uint32_t _old_x0 = (P_WX).d[0];                                                        \
             uint32_t _old_x1 = (P_WX).d[1];                                                        \
-            Fe256 _dy        = fe_sub_opt(ld_smem_jy(_j_idx), (P_WY));                             \
+            Fe256 _dy        = kng_onchip_sub_jy((P_WY), ld_smem_jy(_j_idx));                      \
             Fe256 _lam       = fe_mul_walk(_dy, _inv_b);                                           \
             Fe256 _lam2      = fe_sqr_walk(_lam);                                                  \
-            Fe256 _rx        = fe_sub2_norm(_lam2, (P_WX), ld_smem_jx(_j_idx));                    \
-            Fe256 _wx_sub_rx = fe_sub_opt((P_WX), _rx);                                            \
+            Fe256 _rx        = kng_onchip_calc_rx(_lam2, (P_WX), ld_smem_jx(_j_idx));              \
+            uint32_t _y_odd  = 0u;                                                                 \
+            Fe256 _ry        = kng_onchip_calc_ry_neg_odd(_lam, (P_WX), _rx, (P_WY), _y_odd);      \
             (P_WX)           = _rx;                                                                \
-            Fe256 _ry        = fe_sub_opt(fe_mul_walk(_lam, _wx_sub_rx), (P_WY));                  \
-            fe_norm_inplace(_ry);                                                                  \
-            uint32_t _y_odd  = _ry.d[0] & 1u;                                                      \
-            fe_neg_cond_norm_nz(_ry, _y_odd);                                                      \
             (P_WY)           = _ry;                                                                \
                                                                                                    \
             uint2 _jmlo    = s_jm_lo[_j_idx];                                                      \
@@ -265,7 +334,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             if (__builtin_expect(_next_mode == KNG_MODE_CANON_ESC || _next_esc2 != 0u, 0)) {       \
                 _nj = compute_j_idx((P_WX), _next_mode, _next_esc2, _idx);                         \
             }                                                                                      \
-            _ndx = fe_sub_opt(ld_smem_jx(_nj), (P_WX));                                            \
+            _ndx = kng_onchip_sub_jx((P_WX), ld_smem_jx(_nj));                                     \
             _ndx.d[0] |= (fe_is_zero_dev(_ndx) ? 1u : 0u);                                         \
         } else {                                                                                   \
             _ndx = fe_one_dev();                                                                   \
@@ -273,7 +342,17 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
         if constexpr (DIR_DOWN) {                                                                  \
             if (__builtin_expect((uint32_t)(B_IDX) + 1u < b_th, 1)) {                              \
-                if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {                 \
+                if constexpr (REG_PREF_SLOTS > 0u) {                                               \
+                    if constexpr ((B_IDX) == 0u) {                                                 \
+                        pref_edge = acc_next;                                                      \
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) >= 1u &&                  \
+                                         ((B_IDX) - 1u) < SMEM_PREF_SLOTS) {                       \
+                        kng_onchip_store_smem_pref<BLOCK_THREADS>(                                 \
+                            s_dyn_pref, (B_IDX) - 1u, tid, acc_next);                              \
+                    } else {                                                                       \
+                        store_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx, acc_next);         \
+                    }                                                                              \
+                } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {          \
                     kng_onchip_store_smem_pref<BLOCK_THREADS>(s_dyn_pref, (B_IDX), tid, acc_next); \
                 } else {                                                                           \
                     store_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx, acc_next);             \
@@ -286,7 +365,17 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             if constexpr ((B_IDX) == 0u) {                                                         \
                 acc_next = _ndx;                                                                   \
             } else {                                                                               \
-                if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {                 \
+                if constexpr (REG_PREF_SLOTS > 0u) {                                               \
+                    if ((uint32_t)(B_IDX) + 1u == b_th) {                                          \
+                        pref_edge = acc_next;                                                      \
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) >= 1u &&                  \
+                                         ((B_IDX) - 1u) < SMEM_PREF_SLOTS) {                       \
+                        kng_onchip_store_smem_pref<BLOCK_THREADS>(                                 \
+                            s_dyn_pref, (B_IDX) - 1u, tid, acc_next);                              \
+                    } else {                                                                       \
+                        store_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx, acc_next);         \
+                    }                                                                              \
+                } else if constexpr (SMEM_PREF_SLOTS > 0u && (B_IDX) < SMEM_PREF_SLOTS) {          \
                     kng_onchip_store_smem_pref<BLOCK_THREADS>(s_dyn_pref, (B_IDX), tid, acc_next); \
                 } else {                                                                           \
                     store_pts_off_ptr(w_pts + pref_base_off + (size_t)_idx, acc_next);             \
@@ -314,7 +403,23 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
         Fe256 _wx  = load_pts_cs_ptr(_ptr_wx);                                                     \
         Fe256 _p;                                                                                  \
         if (__builtin_expect(_s_start_mem + 1u < b_th, 1)) {                                       \
-            if constexpr (SMEM_PREF_SLOTS > K_PIN) {                                               \
+            if constexpr (REG_PREF_SLOTS > 0u) {                                                   \
+                if (dir_down || (_b_start_mem == 0u)) {                                            \
+                    _p = pref_edge;                                                                \
+                } else if constexpr (SMEM_PREF_SLOTS > 0u) {                                       \
+                    if (_b_start_mem >= 1u && (_b_start_mem - 1u) < SMEM_PREF_SLOTS) {             \
+                        _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(                             \
+                            s_dyn_pref, _b_start_mem - 1u, tid);                                   \
+                    } else {                                                                       \
+                        uint4 *_p_pref = (uint4 *)((uintptr_t)_ptr_wx + wy_bytes +                 \
+                                                   (wy_bytes << 1u));                              \
+                        _p = load_pts_off_ptr(_p_pref);                                            \
+                    }                                                                              \
+                } else {                                                                           \
+                    uint4 *_p_pref = (uint4 *)((uintptr_t)_ptr_wx + wy_bytes + (wy_bytes << 1u));  \
+                    _p = load_pts_off_ptr(_p_pref);                                                \
+                }                                                                                  \
+            } else if constexpr (SMEM_PREF_SLOTS > K_PIN) {                                        \
                 if (_b_start_mem < SMEM_PREF_SLOTS) {                                              \
                     _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(s_dyn_pref, _b_start_mem, tid);  \
                 } else {                                                                           \
@@ -348,7 +453,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                 if (__builtin_expect((_hot.w & 0x600u) != 0u, 0)) {                                \
                     _j_idx = compute_j_idx(_wx, _mode, _esc2, _idx);                               \
                 }                                                                                  \
-                _dx    = fe_sub_opt(ld_smem_jx(_j_idx), _wx);                                      \
+                _dx    = kng_onchip_sub_jx(_wx, ld_smem_jx(_j_idx));                               \
                 _was_z = fe_is_zero_dev(_dx) ? 1u : 0u;                                            \
                 _dx.d[0] |= _was_z;                                                                \
             } else {                                                                               \
@@ -371,15 +476,13 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             if (__builtin_expect((_alive & (_was_z ^ 1u)) != 0u, 1)) {                             \
                 uint32_t _old_x0 = _wx.d[0];                                                       \
                 uint32_t _old_x1 = _wx.d[1];                                                       \
-                Fe256 _dy        = fe_sub_opt(ld_smem_jy(_j_idx), _wy);                            \
+                Fe256 _dy        = kng_onchip_sub_jy(_wy, ld_smem_jy(_j_idx));                   \
                 Fe256 _lam       = fe_mul_walk(_dy, _inv_b);                                       \
                 Fe256 _lam2      = fe_sqr_walk(_lam);                                              \
-                _rx              = fe_sub2_norm(_lam2, _wx, ld_smem_jx(_j_idx));                   \
+                _rx              = kng_onchip_calc_rx(_lam2, _wx, ld_smem_jx(_j_idx));             \
                 store_pts_wt_ptr(_cur_wx, _rx);                                                    \
-                Fe256 _ry        = fe_sub_opt(fe_mul_walk(_lam, fe_sub_opt(_wx, _rx)), _wy);       \
-                fe_norm_inplace(_ry);                                                              \
-                uint32_t _y_odd  = _ry.d[0] & 1u;                                                  \
-                fe_neg_cond_norm_nz(_ry, _y_odd);                                                  \
+                uint32_t _y_odd  = 0u;                                                             \
+                Fe256 _ry        = kng_onchip_calc_ry_neg_odd(_lam, _wx, _rx, _wy, _y_odd);        \
                 store_pts_wt_ptr(_cur_wy, _ry);                                                    \
                                                                                                    \
                 uint2 _jmlo    = s_jm_lo[_j_idx];                                                  \
@@ -491,7 +594,17 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                 _hot = load_hot128_ptr(_ptr_hot);                                                  \
                 _wx  = load_pts_cs_ptr(_ptr_wx);                                                   \
                 if (__builtin_expect(_s + 2u < b_th, 1)) {                                         \
-                    if constexpr (SMEM_PREF_SLOTS > K_PIN) {                                       \
+                    if constexpr (REG_PREF_SLOTS > 0u && SMEM_PREF_SLOTS > 0u) {                   \
+                        const uint32_t _b_nxt = dir_down ? (b_th - 2u - _m) : (K_PIN + _m + 1u);   \
+                        if (_b_nxt >= 1u && (_b_nxt - 1u) < SMEM_PREF_SLOTS) {                     \
+                            _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(                         \
+                                s_dyn_pref, _b_nxt - 1u, tid);                                     \
+                        } else {                                                                   \
+                            uint4 *_nxt_pref = (uint4 *)((uintptr_t)_ptr_wx + wy_bytes +           \
+                                                         (wy_bytes << 1u));                        \
+                            _p = load_pts_off_ptr(_nxt_pref);                                      \
+                        }                                                                          \
+                    } else if constexpr (REG_PREF_SLOTS == 0u && SMEM_PREF_SLOTS > K_PIN) {        \
                         const uint32_t _b_nxt = dir_down ? (b_th - 2u - _m) : (K_PIN + _m + 1u);   \
                         if (_b_nxt < SMEM_PREF_SLOTS) {                                            \
                             _p = kng_onchip_load_smem_pref<BLOCK_THREADS>(s_dyn_pref, _b_nxt, tid);\
@@ -514,7 +627,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                 if (__builtin_expect(_next_mode == KNG_MODE_CANON_ESC || _next_esc2 != 0u, 0)) {   \
                     _nj = compute_j_idx(_rx, _next_mode, _next_esc2, _idx);                        \
                 }                                                                                  \
-                _ndx = fe_sub_opt(ld_smem_jx(_nj), _rx);                                           \
+                _ndx = kng_onchip_sub_jx(_rx, ld_smem_jx(_nj));                                    \
                 _ndx.d[0] |= (fe_is_zero_dev(_ndx) ? 1u : 0u);                                     \
             } else {                                                                               \
                 _ndx = fe_one_dev();                                                               \
@@ -523,7 +636,23 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             if (__builtin_expect(_s == 0u, 0)) {                                                   \
                 acc_next = _ndx;                                                                   \
             } else {                                                                               \
-                if constexpr (SMEM_PREF_SLOTS > K_PIN) {                                           \
+                if constexpr (REG_PREF_SLOTS > 0u) {                                               \
+                    const uint32_t _b_cur = dir_down ? (b_th - 1u - _m) : (K_PIN + _m);            \
+                    if (dir_down ? (_b_cur == 0u) : (_b_cur + 1u == b_th)) {                       \
+                        pref_edge = acc_next;                                                      \
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u) {                                   \
+                        if (_b_cur >= 1u && (_b_cur - 1u) < SMEM_PREF_SLOTS) {                     \
+                            kng_onchip_store_smem_pref<BLOCK_THREADS>(                             \
+                                s_dyn_pref, _b_cur - 1u, tid, acc_next);                           \
+                        } else {                                                                   \
+                            uint4 *_cur_pref = (uint4 *)((uintptr_t)_cur_wy + (wy_bytes << 1u));   \
+                            store_pts_off_ptr(_cur_pref, acc_next);                                \
+                        }                                                                          \
+                    } else {                                                                       \
+                        uint4 *_cur_pref = (uint4 *)((uintptr_t)_cur_wy + (wy_bytes << 1u));       \
+                        store_pts_off_ptr(_cur_pref, acc_next);                                    \
+                    }                                                                              \
+                } else if constexpr (SMEM_PREF_SLOTS > K_PIN) {                                    \
                     const uint32_t _b_cur = dir_down ? (b_th - 1u - _m) : (K_PIN + _m);            \
                     if (_b_cur < SMEM_PREF_SLOTS) {                                                \
                         kng_onchip_store_smem_pref<BLOCK_THREADS>(s_dyn_pref, _b_cur, tid, acc_next);\
@@ -544,7 +673,8 @@ template <
     uint32_t BLOCK_THREADS,
     uint32_t MIN_BLOCKS = 1u,
     uint32_t K_PIN = 0u,
-    uint32_t SMEM_PREF_SLOTS = 0u
+    uint32_t SMEM_PREF_SLOTS = 0u,
+    uint32_t REG_PREF_SLOTS = 0u
 >
 __global__ __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS)
 void k_walk_m1_onchip(
@@ -560,13 +690,26 @@ void k_walk_m1_onchip(
     static_assert(BLOCK_THREADS >= 64u && (BLOCK_THREADS % 32u) == 0u && BLOCK_THREADS <= 1024u,
                   "BLOCK_THREADS must be a warp multiple in [64..1024]");
     static_assert(K_PIN <= 4u, "K_PIN must be in [0..4]");
+    static_assert(REG_PREF_SLOTS <= 1u, "REG_PREF_SLOTS must be 0 or 1");
     static_assert(KNG_PTS_WX == 0u && KNG_PTS_WY == 2u && KNG_PTS_PREF == 6u,
                   "k_walk_m1_onchip assumes WX=0, WY=2, PREF=6 plane offsets");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !KNG_M1_WARP_TILED_PTS
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !KNG_M1_WARP_TILED_PTS
     constexpr bool k_onchip_arch_enabled =
-        ((__CUDA_ARCH__ >= 800) || (SMEM_PREF_SLOTS == 0u)) &&
+#if (__CUDA_ARCH__ < 700)
+        (SMEM_PREF_SLOTS == 0u) && ((BLOCK_THREADS * MIN_BLOCKS <= 256u) || (K_PIN == 0u)) &&
+        ((REG_PREF_SLOTS == 0u) || (K_PIN <= 3u && BLOCK_THREADS * MIN_BLOCKS <= 256u));
+#elif (__CUDA_ARCH__ < 800)
+        (MIN_BLOCKS == 1u) &&
+        ((SMEM_PREF_SLOTS == 0u) ||
+         (BLOCK_THREADS == 256u && SMEM_PREF_SLOTS <= 2u) ||
+         (BLOCK_THREADS == 128u && SMEM_PREF_SLOTS <= 4u) ||
+         (BLOCK_THREADS == 512u && SMEM_PREF_SLOTS <= 1u)) &&
+        ((BLOCK_THREADS * MIN_BLOCKS <= 256u) || (K_PIN == 0u && REG_PREF_SLOTS == 0u));
+#else
+        (REG_PREF_SLOTS == 0u) &&
         ((__CUDA_ARCH__ < 1000) || (K_PIN <= 2u) || (K_PIN == 3u && SMEM_PREF_SLOTS >= 3u));
+#endif
     if constexpr (!k_onchip_arch_enabled) {
         (void)params;
         (void)lut;
@@ -586,7 +729,11 @@ void k_walk_m1_onchip(
     __shared__ uint2    s_jm_lo[KNG_LUT_TOT];
     __shared__ uint32_t s_jm_hi[KNG_LUT_TOT];
     __shared__ uint8_t  s_jm3_br[32u];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
+#else
+    __shared__ Fe256    s_warp_roots[NUM_WARPS];
+#endif
     extern __shared__ uint4 s_dyn_pref[];
     (void)s_dyn_pref;
 
@@ -615,10 +762,19 @@ void k_walk_m1_onchip(
             lm = load_lut_u128(lut, 12032u + (size_t)br * 4u);
             s_jm3_br[br] = (uint8_t)lm.w[3];
         }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+        Fe256 nlx = fe_neg256_sm61(lx);
+        Fe256 nly = fe_neg256_sm61(ly);
+        s_jx_lo[k] = make_uint4(nlx.d[0], nlx.d[1], nlx.d[2], nlx.d[3]);
+        s_jx_hi[k] = make_uint4(nlx.d[4], nlx.d[5], nlx.d[6], nlx.d[7]);
+        s_jy_lo[k] = make_uint4(nly.d[0], nly.d[1], nly.d[2], nly.d[3]);
+        s_jy_hi[k] = make_uint4(nly.d[4], nly.d[5], nly.d[6], nly.d[7]);
+#else
         s_jx_lo[k] = make_uint4(lx.d[0], lx.d[1], lx.d[2], lx.d[3]);
         s_jx_hi[k] = make_uint4(lx.d[4], lx.d[5], lx.d[6], lx.d[7]);
         s_jy_lo[k] = make_uint4(ly.d[0], ly.d[1], ly.d[2], ly.d[3]);
         s_jy_hi[k] = make_uint4(ly.d[4], ly.d[5], ly.d[6], ly.d[7]);
+#endif
         s_jm_lo[k] = make_uint2(lm.w[0], lm.w[1]);
         s_jm_hi[k] = lm.w[2];
     }
@@ -699,15 +855,36 @@ void k_walk_m1_onchip(
     }
 
     Fe256 inv_all;
+    Fe256 pref_edge = fe_one_dev();
     if (__builtin_expect(params.pref_valid != 0u, 1)) {
         uint4 lo = w_pts[inv_tail_base + (size_t)idx_base];
         uint4 hi = w_pts[inv_tail_base + (size_t)n_threads_grid + (size_t)idx_base];
         inv_all.d[0] = lo.x; inv_all.d[1] = lo.y; inv_all.d[2] = lo.z; inv_all.d[3] = lo.w;
         inv_all.d[4] = hi.x; inv_all.d[5] = hi.y; inv_all.d[6] = hi.z; inv_all.d[7] = hi.w;
 
-        /* Preload active SMEM PREF slots for batch 0's direction so cross-slice & checkpoint round-trips match 100%. */
-        if constexpr (SMEM_PREF_SLOTS > 0u) {
-            const bool first_dir_down  = ((params.pref_parity & 1u) == 0u);
+        /* Preload active SMEM/reg PREF slots for batch 0's direction so cross-slice & checkpoint round-trips match 100%. */
+        const bool first_dir_down = ((params.pref_parity & 1u) == 0u);
+        if constexpr (REG_PREF_SLOTS > 0u) {
+            if (b_th >= 2u) {
+                const uint32_t edge_b = first_dir_down ? (b_th - 1u) : 0u;
+                pref_edge = load_pts<KNG_LAYOUT_M1_LINEAR>(
+                    w_pts, KNG_PTS_PREF, stride, edge_b * n_threads_grid + idx_base);
+            }
+            if constexpr (SMEM_PREF_SLOTS > 0u) {
+                if (b_th >= 3u) {
+                    const uint32_t smem_b_cap = b_th - 1u;
+                    const uint32_t smem_b_hi  = ((SMEM_PREF_SLOTS + 1u) < smem_b_cap)
+                                                ? (SMEM_PREF_SLOTS + 1u) : smem_b_cap;
+                    #pragma unroll 1
+                    for (uint32_t b = 1u; b < smem_b_hi; ++b) {
+                        const uint32_t idx = b * n_threads_grid + idx_base;
+                        kng_onchip_store_smem_pref<BLOCK_THREADS>(
+                            s_dyn_pref, b - 1u, tid,
+                            load_pts<KNG_LAYOUT_M1_LINEAR>(w_pts, KNG_PTS_PREF, stride, idx));
+                    }
+                }
+            }
+        } else if constexpr (SMEM_PREF_SLOTS > 0u) {
             const uint32_t smem_b_lo   = first_dir_down ? 1u : 0u;
             const uint32_t smem_b_cap  = first_dir_down ? b_th : (b_th - 1u);
             const uint32_t smem_b_hi   = (smem_b_cap < SMEM_PREF_SLOTS) ? smem_b_cap : SMEM_PREF_SLOTS;
@@ -725,13 +902,25 @@ void k_walk_m1_onchip(
             Fe256 dx = fe_one_dev();
             if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
                 uint32_t j = compute_j_idx(wx, mode, kng_hot_esc2(hw), idx);
-                dx = fe_sub_opt(ld_smem_jx(j), wx);
+                dx = kng_onchip_sub_jx(wx, ld_smem_jx(j));
                 if (fe_is_zero_dev(dx)) dx = fe_one_dev();
             }
             if (b == 0u) {
                 acc = dx;
             } else {
-                if constexpr (SMEM_PREF_SLOTS > 0u) {
+                if constexpr (REG_PREF_SLOTS > 0u) {
+                    if (b + 1u == b_th) {
+                        pref_edge = acc;
+                    } else if constexpr (SMEM_PREF_SLOTS > 0u) {
+                        if ((b - 1u) < SMEM_PREF_SLOTS) {
+                            kng_onchip_store_smem_pref<BLOCK_THREADS>(s_dyn_pref, b - 1u, tid, acc);
+                        } else {
+                            store_pts<KNG_LAYOUT_M1_LINEAR>(w_pts, KNG_PTS_PREF, stride, idx, acc);
+                        }
+                    } else {
+                        store_pts<KNG_LAYOUT_M1_LINEAR>(w_pts, KNG_PTS_PREF, stride, idx, acc);
+                    }
+                } else if constexpr (SMEM_PREF_SLOTS > 0u) {
                     if (b < SMEM_PREF_SLOTS) {
                         kng_onchip_store_smem_pref<BLOCK_THREADS>(s_dyn_pref, b, tid, acc);
                     } else {
@@ -982,8 +1171,29 @@ void k_walk_m1_onchip(
         }
     }
 
-    /* Flush valid dynamic-SMEM PREF slots back to global w_pts so next slice / checkpoint is 100% bit-exact. */
-    if constexpr (SMEM_PREF_SLOTS > 0u) {
+    /* Flush valid dynamic-SMEM and register PREF slots back to global w_pts so next slice / checkpoint is 100% bit-exact. */
+    if constexpr (REG_PREF_SLOTS > 0u) {
+        const bool last_dir_down = (((params.pref_parity + params.steps_per_dispatch - 1u) & 1u) == 0u);
+        if (b_th >= 2u) {
+            const uint32_t edge_b = last_dir_down ? 0u : (b_th - 1u);
+            store_pts<KNG_LAYOUT_M1_LINEAR>(
+                w_pts, KNG_PTS_PREF, stride, edge_b * n_threads_grid + idx_base, pref_edge);
+        }
+        if constexpr (SMEM_PREF_SLOTS > 0u) {
+            if (b_th >= 3u) {
+                const uint32_t smem_b_cap = b_th - 1u;
+                const uint32_t smem_b_hi  = ((SMEM_PREF_SLOTS + 1u) < smem_b_cap)
+                                            ? (SMEM_PREF_SLOTS + 1u) : smem_b_cap;
+                #pragma unroll 1
+                for (uint32_t b = 1u; b < smem_b_hi; ++b) {
+                    const uint32_t idx = b * n_threads_grid + idx_base;
+                    store_pts<KNG_LAYOUT_M1_LINEAR>(
+                        w_pts, KNG_PTS_PREF, stride, idx,
+                        kng_onchip_load_smem_pref<BLOCK_THREADS>(s_dyn_pref, b - 1u, tid));
+                }
+            }
+        }
+    } else if constexpr (SMEM_PREF_SLOTS > 0u) {
         const bool last_dir_down  = (((params.pref_parity + params.steps_per_dispatch - 1u) & 1u) == 0u);
         const uint32_t smem_b_lo  = last_dir_down ? 0u : 1u;
         const uint32_t smem_b_cap = last_dir_down ? (b_th - 1u) : b_th;
@@ -1018,7 +1228,7 @@ void k_walk_m1_onchip(
     }
     } /* if constexpr (k_onchip_arch_enabled) */
 #else
-    /* Compile-safe zero-spill stub for < sm_75 and warp-tiled targets (host guards dispatch). */
+    /* Compile-safe zero-spill stub for < sm_61 and warp-tiled targets (host guards dispatch). */
     (void)params;
     (void)lut;
     (void)w_pts;

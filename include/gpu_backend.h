@@ -150,6 +150,13 @@ struct kng_gpu_backend {
 /* Available backend registrations */
 const kng_gpu_vtable_t *kng_cuda_backend_vtable(void);
 const kng_gpu_vtable_t *kng_vulkan_amd_backend_vtable(void);
+const kng_gpu_vtable_t *kng_cpu_backend_vtable(void);
+
+/* Configure explicit thread count for CPU Kangaroo backend (0 = auto-detect) */
+void kng_cpu_backend_set_threads(uint32_t n_threads);
+
+/* Standalone multi-threaded Implicit-y + 8-u64mul Solinas Sign-Oracle + K=1 (+J0) Wormhole CPU benchmark */
+int kng_run_wormhole_cpu_bench(uint32_t bench_seconds, uint32_t n_threads);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,11 @@ set(KNG_CLIENT_SOURCES
     src/pool_client.c
     src/supervisor.c
     src/vulkan_amd_stub.c
+    src/cpu_kangaroo.c
+    src/p71_engine.c
+    src/p71_main.c
+    src/glv6_engine.c
+    src/glv6_main.c
     src/main.c
 )
 
@@ -32,7 +37,7 @@ if(NOT WIN32 AND KNG_ENABLE_CURL)
 endif()
 
 # Standalone host parity & safety verification binary (no CUDA required)
-add_executable(verify_parity ${KNG_CORE_SOURCES} src/pool_client.c src/supervisor.c src/bsgs_engine.c src/verify_parity.c)
+add_executable(verify_parity ${KNG_CORE_SOURCES} src/pool_client.c src/supervisor.c src/bsgs_engine.c src/p71_engine.c src/glv6_engine.c src/verify_parity.c)
 target_include_directories(verify_parity PRIVATE include)
 if(WIN32)
     target_link_libraries(verify_parity PRIVATE winhttp)
@@ -79,7 +84,7 @@ if(KNG_ENABLE_CUDA)
                 set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89")
             endif()
         endif()
-        list(APPEND KNG_CLIENT_SOURCES src/cuda_backend.cu)
+        list(APPEND KNG_CLIENT_SOURCES src/cuda_backend.cu src/p71_cuda.cu src/glv6_cuda.cu)
     else()
         message(WARNING "CUDA compiler not found — building host-only binary without CUDA.")
         set(KNG_ENABLE_CUDA OFF)
@@ -90,7 +95,7 @@ add_executable(btcroo-native ${KNG_CLIENT_SOURCES})
 target_include_directories(btcroo-native PRIVATE include)
 
 if(KNG_ENABLE_CUDA)
-    target_compile_definitions(btcroo-native PRIVATE KNG_ENABLE_CUDA=1)
+    target_compile_definitions(btcroo-native PRIVATE KNG_ENABLE_CUDA=1 P71_ENABLE_CUDA=1)
     set_target_properties(btcroo-native PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
     target_compile_options(btcroo-native PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xptxas=-v>)
 endif()

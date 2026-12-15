@@ -23,6 +23,7 @@
 #  include <windows.h>
 #else
 #  include <fcntl.h>
+#  include <pthread.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <unistd.h>
@@ -53,6 +54,7 @@ static inline u128_pair_t u128p_add(u128_pair_t a, u128_pair_t b) {
     return r;
 }
 
+#if !defined(__SIZEOF_INT128__)
 static inline int u128p_cmp(u128_pair_t a, u128_pair_t b) {
     if (a.hi != b.hi) return (a.hi < b.hi) ? -1 : 1;
     if (a.lo != b.lo) return (a.lo < b.lo) ? -1 : 1;
@@ -65,6 +67,7 @@ static inline u128_pair_t u128p_sub(u128_pair_t a, u128_pair_t b) {
     r.hi = a.hi - b.hi - (a.lo < b.lo ? 1ULL : 0ULL);
     return r;
 }
+#endif
 
 static inline u128_pair_t u128p_shl1(u128_pair_t a) {
     u128_pair_t r;
@@ -75,6 +78,13 @@ static inline u128_pair_t u128p_shl1(u128_pair_t a) {
 
 static inline u128_pair_t u128p_mod(u128_pair_t num, u128_pair_t den) {
     if (den.hi == 0 && den.lo == 0) return num;
+#if defined(__SIZEOF_INT128__)
+    unsigned __int128 a = (((unsigned __int128)num.hi) << 64) | (unsigned __int128)num.lo;
+    unsigned __int128 b = (((unsigned __int128)den.hi) << 64) | (unsigned __int128)den.lo;
+    unsigned __int128 m = a % b;
+    u128_pair_t rem = { (uint64_t)m, (uint64_t)(m >> 64) };
+    return rem;
+#else
     if (u128p_cmp(num, den) < 0) return num;
     u128_pair_t rem = {0, 0};
     for (int bit = 127; bit >= 0; --bit) {
@@ -87,6 +97,7 @@ static inline u128_pair_t u128p_mod(u128_pair_t num, u128_pair_t den) {
         }
     }
     return rem;
+#endif
 }
 
 static inline u128_pair_t u128p_from_splitmix(uint64_t *state) {
@@ -222,30 +233,116 @@ static void u256_to_s192(kng_s192_t *out, const kng_fe256_t *a) {
 
 /* ==================== G-Window (24 * 256) & Jump List ==================== */
 
+static void build_gwin_windows_range(
+    kng_affine_t *gwin,
+    const kng_affine_t bases[24],
+    uint32_t w_begin,
+    uint32_t w_end
+) {
+    kng_jac_t jacs[255];
+    kng_affine_t affs[255];
+    kng_fe256_t one;
+    kng_fe_one(&one);
+
+    for (uint32_t w8 = w_begin; w8 < w_end; ++w8) {
+        const kng_affine_t *base = &bases[w8];
+        kng_jac_t cur = { base->x, base->y, one, 0u };
+        jacs[0] = cur;
+        kng_jac_double(&cur, &cur);
+        jacs[1] = cur;
+        for (uint32_t d = 3u; d <= 255u; ++d) {
+            kng_jac_madd(&cur, &cur, base);
+            jacs[d - 1u] = cur;
+        }
+        kng_batch_jac_to_affine(affs, jacs, 255u);
+        for (uint32_t d = 1u; d < 256u; ++d) {
+            gwin[w8 * 256u + d] = affs[d - 1u];
+        }
+    }
+}
+
+#if !defined(_WIN32)
+#define JT_MAX_THREADS 8u
+
+static uint32_t jt_thread_count(uint32_t work_items) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t nt = (n > 1L) ? (uint32_t)n : 1u;
+    if (nt > JT_MAX_THREADS) nt = JT_MAX_THREADS;
+    if (nt > work_items) nt = work_items;
+    return (nt < 1u) ? 1u : nt;
+}
+
+typedef struct {
+    kng_affine_t *gwin;
+    const kng_affine_t *bases;
+    uint32_t tid;
+    uint32_t nw;
+} gwin_worker_arg_t;
+
+static void *gwin_worker_fn(void *p) {
+    const gwin_worker_arg_t *arg = (const gwin_worker_arg_t *)p;
+    for (uint32_t w8 = arg->tid; w8 < 24u; w8 += arg->nw) {
+        build_gwin_windows_range(arg->gwin, arg->bases, w8, w8 + 1u);
+    }
+    return NULL;
+}
+#endif
+
 static kng_affine_t *build_gwin_table(void) {
     kng_affine_t *gwin = (kng_affine_t *)calloc(KNG_GWIN_ENTRIES, sizeof(kng_affine_t));
     if (!gwin) return NULL;
     for (size_t i = 0; i < KNG_GWIN_ENTRIES; ++i) gwin[i].inf = 1u;
 
-    kng_affine_t base;
-    kng_secp_gen_g(&base);
-
-    kng_jac_t jacs[256];
-    kng_affine_t affs[256];
-
-    for (uint32_t w8 = 0; w8 < 24u; ++w8) {
-        kng_jac_t cur;
-        kng_fe_zero(&cur.x); kng_fe_zero(&cur.y); kng_fe_one(&cur.z); cur.inf = 1u;
-        for (uint32_t d = 1u; d <= 256u; ++d) {
-            kng_jac_madd(&cur, &cur, &base);
-            jacs[d - 1u] = cur;
+    kng_affine_t bases[24];
+    kng_jac_t j_bases[24];
+    kng_secp_gen_g(&bases[0]);
+    j_bases[0].x = bases[0].x;
+    j_bases[0].y = bases[0].y;
+    kng_fe_one(&j_bases[0].z);
+    j_bases[0].inf = 0u;
+    for (uint32_t w8 = 1u; w8 < 24u; ++w8) {
+        kng_jac_t cur = j_bases[w8 - 1u];
+        for (int s = 0; s < 8; ++s) {
+            kng_jac_double(&cur, &cur);
         }
-        kng_batch_jac_to_affine(affs, jacs, 256u);
-        for (uint32_t d = 1u; d < 256u; ++d) {
-            gwin[w8 * 256u + d] = affs[d - 1u];
-        }
-        base = affs[255];
+        j_bases[w8] = cur;
     }
+    kng_batch_jac_to_affine(bases, j_bases, 24u);
+
+#if !defined(_WIN32)
+    {
+        const uint32_t nw = jt_thread_count(24u);
+        if (nw > 1u) {
+            pthread_t ths[JT_MAX_THREADS];
+            gwin_worker_arg_t args[JT_MAX_THREADS];
+            uint32_t created = 0u;
+            for (uint32_t t = 0u; t < nw; ++t) {
+                args[t].gwin  = gwin;
+                args[t].bases = bases;
+                args[t].tid   = t;
+                args[t].nw    = nw;
+                if (pthread_create(&ths[t], NULL, gwin_worker_fn, &args[t]) != 0) {
+                    break;
+                }
+                created++;
+            }
+            if (created == nw) {
+                for (uint32_t t = 0u; t < nw; ++t) pthread_join(ths[t], NULL);
+                return gwin;
+            }
+            for (uint32_t t = 0u; t < created; ++t) pthread_join(ths[t], NULL);
+            if (created > 0u) {
+                for (uint32_t t = created; t < nw; ++t) {
+                    for (uint32_t w8 = t; w8 < 24u; w8 += nw) {
+                        build_gwin_windows_range(gwin, bases, w8, w8 + 1u);
+                    }
+                }
+                return gwin;
+            }
+        }
+    }
+#endif
+    build_gwin_windows_range(gwin, bases, 0u, 24u);
     return gwin;
 }
 
@@ -269,45 +366,132 @@ static void scalar_mul_gwin_jac(kng_jac_t *out, const kng_s192_t *scalar, const 
     *out = acc;
 }
 
-static bool build_and_pack_jump_tier(
+typedef struct {
+    uint32_t    count;
+    uint64_t    seed_init;
+    u128_pair_t min_mult;
+    u128_pair_t span_mult;
+    size_t      x_off;
+    size_t      y_off;
+    size_t      m_off;
+} jt_tier_spec_t;
+
+#if !defined(_WIN32)
+typedef struct {
+    kng_jac_t          *jacs;
+    kng_affine_t       *affs;
+    const kng_s192_t   *scalars;
+    const kng_affine_t *gwin;
+    uint32_t            begin;
+    uint32_t            end;
+} jump_tier_worker_arg_t;
+
+static void *jump_tier_worker_fn(void *p) {
+    const jump_tier_worker_arg_t *arg = (const jump_tier_worker_arg_t *)p;
+    for (uint32_t i = arg->begin; i < arg->end; ++i) {
+        scalar_mul_gwin_jac(&arg->jacs[i], &arg->scalars[i], arg->gwin);
+    }
+    if (arg->end > arg->begin) {
+        kng_batch_jac_to_affine(&arg->affs[arg->begin], &arg->jacs[arg->begin], arg->end - arg->begin);
+    }
+    return NULL;
+}
+#endif
+
+static bool build_and_pack_jump_tiers(
     uint32_t *lut,
-    uint32_t count,
-    uint64_t seed_init,
-    u128_pair_t min_mult,
-    u128_pair_t span_mult,
+    const jt_tier_spec_t *tiers,
+    size_t n_tiers,
     uint32_t modulus_L,
-    const kng_affine_t *gwin,
-    size_t x_off,
-    size_t y_off,
-    size_t m_off
+    const kng_affine_t *gwin
 ) {
-    u128_pair_t *mults = (u128_pair_t *)calloc(count, sizeof(u128_pair_t));
-    kng_jac_t   *jacs  = (kng_jac_t *)calloc(count, sizeof(kng_jac_t));
-    kng_affine_t *affs = (kng_affine_t *)calloc(count, sizeof(kng_affine_t));
-    if (!mults || !jacs || !affs) {
-        free(mults); free(jacs); free(affs);
+    uint32_t total_cnt = 0u;
+    for (size_t t = 0; t < n_tiers; ++t) total_cnt += tiers[t].count;
+    if (total_cnt == 0u) return true;
+
+    u128_pair_t  *mults   = (u128_pair_t *)calloc(total_cnt, sizeof(u128_pair_t));
+    kng_s192_t   *scalars = (kng_s192_t *)calloc(total_cnt, sizeof(kng_s192_t));
+    kng_jac_t    *jacs    = (kng_jac_t *)calloc(total_cnt, sizeof(kng_jac_t));
+    kng_affine_t *affs    = (kng_affine_t *)calloc(total_cnt, sizeof(kng_affine_t));
+    if (!mults || !scalars || !jacs || !affs) {
+        free(mults); free(scalars); free(jacs); free(affs);
         return false;
     }
 
-    uint64_t state = seed_init;
-    for (uint32_t i = 0; i < count; ++i) {
-        u128_pair_t draw = u128p_from_splitmix(&state);
-        u128_pair_t rem  = u128p_mod(draw, span_mult);
-        u128_pair_t mult = u128p_add(min_mult, rem);
-        kng_s192_t scalar;
-        u128p_mul_u32_to_s192(&scalar, mult, modulus_L);
-        mults[i] = mult;
-        scalar_mul_gwin_jac(&jacs[i], &scalar, gwin);
+    uint32_t off = 0u;
+    for (size_t t = 0; t < n_tiers; ++t) {
+        uint64_t state = tiers[t].seed_init;
+        for (uint32_t i = 0; i < tiers[t].count; ++i) {
+            u128_pair_t draw = u128p_from_splitmix(&state);
+            u128_pair_t rem  = u128p_mod(draw, tiers[t].span_mult);
+            u128_pair_t mult = u128p_add(tiers[t].min_mult, rem);
+            mults[off + i] = mult;
+            u128p_mul_u32_to_s192(&scalars[off + i], mult, modulus_L);
+        }
+        off += tiers[t].count;
     }
-    kng_batch_jac_to_affine(affs, jacs, count);
 
-    for (uint32_t i = 0; i < count; ++i) {
-        write_fe256_u32(lut, x_off + (size_t)i * 8u, &affs[i].x);
-        write_fe256_u32(lut, y_off + (size_t)i * 8u, &affs[i].y);
-        write_u128p_u32(lut, m_off + (size_t)i * 4u, mults[i]);
+    bool done_parallel = false;
+#if !defined(_WIN32)
+    if (total_cnt >= 64u) {
+        const uint32_t nw = jt_thread_count(total_cnt / 16u);
+        if (nw > 1u) {
+            pthread_t ths[JT_MAX_THREADS];
+            jump_tier_worker_arg_t args[JT_MAX_THREADS];
+            uint32_t created = 0u;
+            uint32_t chunk = (total_cnt + nw - 1u) / nw;
+            for (uint32_t t = 0u; t < nw; ++t) {
+                uint32_t b = t * chunk;
+                if (b > total_cnt) b = total_cnt;
+                uint32_t e = (b + chunk < total_cnt) ? (b + chunk) : total_cnt;
+                args[t].jacs    = jacs;
+                args[t].affs    = affs;
+                args[t].scalars = scalars;
+                args[t].gwin    = gwin;
+                args[t].begin   = b;
+                args[t].end     = e;
+                if (pthread_create(&ths[t], NULL, jump_tier_worker_fn, &args[t]) != 0) {
+                    break;
+                }
+                created++;
+            }
+            if (created == nw) {
+                for (uint32_t t = 0u; t < nw; ++t) pthread_join(ths[t], NULL);
+                done_parallel = true;
+            } else {
+                for (uint32_t t = 0u; t < created; ++t) pthread_join(ths[t], NULL);
+                uint32_t done_end = created * chunk;
+                if (done_end < total_cnt) {
+                    for (uint32_t i = done_end; i < total_cnt; ++i) {
+                        scalar_mul_gwin_jac(&jacs[i], &scalars[i], gwin);
+                    }
+                    kng_batch_jac_to_affine(&affs[done_end], &jacs[done_end], total_cnt - done_end);
+                }
+                done_parallel = (created > 0u);
+            }
+        }
+    }
+#endif
+    if (!done_parallel) {
+        for (uint32_t i = 0; i < total_cnt; ++i) {
+            scalar_mul_gwin_jac(&jacs[i], &scalars[i], gwin);
+        }
+        kng_batch_jac_to_affine(affs, jacs, total_cnt);
+    }
+
+    off = 0u;
+    for (size_t t = 0; t < n_tiers; ++t) {
+        const jt_tier_spec_t *sp = &tiers[t];
+        for (uint32_t i = 0; i < sp->count; ++i) {
+            write_fe256_u32(lut, sp->x_off + (size_t)i * 8u, &affs[off + i].x);
+            write_fe256_u32(lut, sp->y_off + (size_t)i * 8u, &affs[off + i].y);
+            write_u128p_u32(lut, sp->m_off + (size_t)i * 4u, mults[off + i]);
+        }
+        off += sp->count;
     }
 
     free(mults);
+    free(scalars);
     free(jacs);
     free(affs);
     return true;
@@ -932,16 +1116,12 @@ bool kng_build_tables_with_blinded(
     u128_pair_t two_mm  = u128p_shl1(max_mult);
     u128_pair_t bre_min = u128p_add(two_mm, one);
 
-    bool ok = true;
-    ok = ok && build_and_pack_jump_tier(
-        lut, puzzle->jump_count, lseed, one, max_mult,
-        puzzle->modulus_L, gwin, 0u, 4096u, 8192u);
-    ok = ok && build_and_pack_jump_tier(
-        lut, puzzle->escape_count, eseed, esc_min, max_mult,
-        puzzle->modulus_L, gwin, 10240u, 10752u, 11264u);
-    ok = ok && build_and_pack_jump_tier(
-        lut, puzzle->brent_count, bseed, bre_min, two_mm,
-        puzzle->modulus_L, gwin, 11520u, 11776u, 12032u);
+    const jt_tier_spec_t tiers[3] = {
+        { puzzle->jump_count,   lseed, one,     max_mult, 0u,     4096u,  8192u  },
+        { puzzle->escape_count, eseed, esc_min, max_mult, 10240u, 10752u, 11264u },
+        { puzzle->brent_count,  bseed, bre_min, two_mm,   11520u, 11776u, 12032u }
+    };
+    bool ok = build_and_pack_jump_tiers(lut, tiers, 3u, puzzle->modulus_L, gwin);
 
     if (!ok) {
         free(lut);

@@ -32,7 +32,7 @@ extern "C" {
  * ============================================================================ */
 
 #define BSGS_MIN_BITS 16u
-#define BSGS_MAX_BITS 68u
+#define BSGS_MAX_BITS 74u
 
 /* Precomputed Cubic-Rescaled Weierstrass x-Only Giant Stride Constants */
 typedef struct {
@@ -62,6 +62,9 @@ typedef bool (*bsgs_point_cb_t)(const kng_fe256_t *x_coord, int64_t idx, void *u
 typedef struct {
     uint8_t  *data;       /* n_slots * slot_bytes contiguous buffer */
     size_t    n_slots;
+    size_t    shard_slots;/* slots per radix shard */
+    uint32_t  n_shards;   /* power of 2 in [1, 64] */
+    uint32_t  shard_mask; /* n_shards - 1 */
     uint32_t  slot_bytes; /* 2, 3, 4, or 5 bytes per slot */
     uint32_t  fp_bits;    /* 10, 16, 22, or 28 fingerprint bits */
     uint32_t  seg_bits;   /* 6, 8, 10, or 12 segment ID bits */
@@ -77,8 +80,27 @@ typedef struct {
     bool        has_start;    /* If false, default start = 2^(B-1) */
     kng_fe256_t start_key;    /* 256-bit unsigned interval start */
     uint32_t    threads;      /* 0 = auto-detect CPU cores */
+    uint64_t    max_ram_mb;   /* 0 = unconstrained optimal L*; >0 = cap filter RAM to MiB */
     bool        verbose;
+    bool        force_streaming; /* Force 2-epoch 16-bit Cuckoo streaming (e.g. self-tests) */
 } bsgs_config_t;
+
+typedef struct {
+    uint32_t    bits;
+    uint32_t    d_tree;
+    uint32_t    slot_bits;
+    uint32_t    n_segments;
+    uint64_t    baby_L;
+    uint64_t    giant_stride_S;
+    uint64_t    max_giants;
+    uint64_t    filter_bytes;
+    double      bytes_per_baby;
+    double      baby_m_equiv_per_pt;
+    double      giant_m_equiv_per_step;
+    double      expected_ops;
+    double      expected_m_equiv;
+    char        error_msg[256];
+} bsgs_plan_t;
 
 typedef struct {
     bool        solved;
@@ -149,7 +171,10 @@ size_t bsgs_seg_filter_query(
     size_t max_out
 );
 
-/* Top-level interval-ECDLP BSGS solver (b in [16, 68]) */
+/* Dry-run sizing & cost planner (zero filter allocation, supports up to BSGS_MAX_BITS) */
+bool bsgs_plan(const bsgs_config_t *cfg, bsgs_plan_t *out);
+
+/* Top-level interval-ECDLP BSGS solver (b in [16, 74]) */
 bool bsgs_solve(const bsgs_config_t *cfg, bsgs_result_t *out);
 
 /* Utility: format 256-bit key without leading zeros ("0" if zero) */

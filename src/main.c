@@ -8,7 +8,9 @@
 #  endif
 #endif
 
+#include "glv6_engine.h"
 #include "gpu_backend.h"
+#include "p71_engine.h"
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include "supervisor.h"
@@ -39,6 +41,13 @@ static double monotonic_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
+
+#if !defined(_WIN32) && (defined(KNG_ENABLE_CUDA) || defined(P71_ENABLE_CUDA))
+__attribute__((constructor(101)))
+static void kng_enable_lazy_cuda_module_loading(void) {
+    (void)setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 }
 #endif
 
@@ -139,6 +148,8 @@ typedef struct {
     bool                    allow_insecure_http;
     bool                    offline_bench;
     uint32_t                bench_seconds;
+    bool                    wormhole_bench;
+    uint32_t                cpu_threads;
     bool                    selftest;
     bool                    gpu_verify;
     bool                    list_devices;
@@ -146,17 +157,23 @@ typedef struct {
 
 static void print_usage(const char *prog) {
     printf(
-        "BTCroo Native Client v%s\n"
-        "Usage: %s [options]\n"
+        "BTCroo Unified Native Solver v%s (Puzzle #140 Kangaroo + Puzzle #71 P2PKH + 256-Bit GLV-6 ECDLP)\n"
+        "Usage:\n"
+        "  %s [--puzzle 140] [options]          Attack Bitcoin Puzzle #140 (default)\n"
+        "  %s --puzzle 71 [p71-options]         Attack Bitcoin Puzzle #71 (see --puzzle 71 --help)\n"
+        "  %s glv6 [glv6-options]               Full-Curve 256-Bit Covariant GLV-6 ECDLP (see glv6 --help)\n"
         "\n"
-        "Options:\n"
+        "Puzzle #140 Options:\n"
+        "  --puzzle <140|71|256> Target engine: 140 (Kangaroo) | 71 (P2PKH fan-out) | 256 (GLV-6 ECDLP)\n"
         "  --address <btc>       Mainnet BTC payout address (Bech32/Bech32m/Base58Check)\n"
         "  --profile <name>      Safety profile: eco | balanced (default) | high | rig\n"
         "  --i-accept-rig-mode   Required explicit acknowledgement for 'rig' (95%% / 84C)\n"
         "  --max-temp <C>        Lower thermal hard-pause ceiling (55..84, capped by profile)\n"
         "  --allow-battery       Allow running on laptop battery power\n"
         "  --ignore-fan-zero     Ignore 0-RPM fan fault (for water-cooled/passive GPUs; thermal cap stays active)\n"
-        "  --backend <name>      GPU backend: cuda (default) | vulkan\n"
+        "  --backend <name>      Compute backend: cuda (default) | cpu | vulkan\n"
+        "  --cpu                 Shorthand for --backend cpu (multi-threaded CPU Kangaroo)\n"
+        "  --threads <T>         CPU worker thread count for --backend cpu / --wormhole-bench\n"
         "  --device <idx>        Single GPU index (default: 0)\n"
         "  --device-name <str>   Select single GPU by substring match (e.g. \"2070\")\n"
         "  --devices <spec>      Multi-GPU supervisor: 'all' or comma-separated indices/names (e.g. '0,1' or '1070,2070')\n"
@@ -173,12 +190,13 @@ static void print_usage(const char *prog) {
         "  --ckpt-interval <s>   Periodic checkpoint save interval in sec (default: 600, 0=exit only)\n"
         "  --receipts <path>     Local Ed25519 receipt log (default: receipts.jsonl)\n"
         "  --dry-run             Offline mode (zero network requests, local walk only)\n"
-        "  --offline-bench [sec] Run timed offline GPU benchmark (default: 15s)\n"
+        "  --offline-bench [sec] Run timed offline Puzzle #140 benchmark (default: 15s)\n"
+        "  --wormhole-bench [s]  Run SOTA Implicit-y + 8-u64mul Solinas Sign-Oracle CPU benchmark\n"
         "  --selftest            Run quick host crypto/address/watchdog self-test & exit\n"
-        "  --gpu-verify          Verify GPU walk vs independent host secp256k1 & DP oracle\n"
+        "  --gpu-verify          Verify GPU/CPU walk vs independent host secp256k1 & DP oracle\n"
         "  -V, --version         Print client version and exit\n"
-        "  -h, --help            Show this help message\n",
-        KNG_NATIVE_CLIENT_VERSION, prog, KNG_MAX_GPU_WALKERS, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
+        "  -h, --help            Show this help message (use --puzzle 71 --help or glv6 --help for mode options)\n",
+        KNG_NATIVE_CLIENT_VERSION, prog, prog, prog, KNG_MAX_GPU_WALKERS, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
     );
 }
 
@@ -269,13 +287,22 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     o->schedule_path[0]  = '\0';
     snprintf(o->checkpoint_path, sizeof(o->checkpoint_path), "checkpoint.bin");
     snprintf(o->receipts_path, sizeof(o->receipts_path), "receipts.jsonl");
+#ifdef KNG_ENABLE_CUDA
     snprintf(o->backend_name, sizeof(o->backend_name), "cuda");
+#else
+    snprintf(o->backend_name, sizeof(o->backend_name), "cpu");
+#endif
     o->device_index      = -1;
     o->profile_id        = KNG_PROFILE_BALANCED;
     o->ckpt_interval_sec = 600u;
     o->bench_seconds     = 15u;
 
-    for (int i = 1; i < argc; ++i) {
+    int start_i = 1;
+    if (argc > 1 && (strcmp(argv[1], "p140") == 0 || strcmp(argv[1], "puzzle140") == 0)) {
+        start_i = 2;
+    }
+
+    for (int i = start_i; i < argc; ++i) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             print_usage(argv[0]);
@@ -283,6 +310,12 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         } else if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
             printf("btcroo-native v%s\n", KNG_NATIVE_CLIENT_VERSION);
             exit(0);
+        } else if (strcmp(arg, "--puzzle") == 0 && i + 1 < argc) {
+            uint32_t pnum = 0u;
+            if (!parse_strict_u32(argv[++i], 1u, 256u, "--puzzle", &pnum) || pnum != 140u) {
+                fprintf(stderr, "Unsupported --puzzle %u in Kangaroo mode (expected 140 or 71)\n", pnum);
+                return false;
+            }
         } else if (strcmp(arg, "--address") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->address, sizeof(o->address), argv[++i], "--address")) return false;
         } else if (strcmp(arg, "--pool") == 0 && i + 1 < argc) {
@@ -310,10 +343,16 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             o->receipts_explicit = true;
         } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->backend_name, sizeof(o->backend_name), argv[++i], "--backend")) return false;
-            if (strcmp(o->backend_name, "cuda") != 0 && strcmp(o->backend_name, "vulkan") != 0) {
-                fprintf(stderr, "Unknown --backend \"%s\" (expected cuda|vulkan)\n", o->backend_name);
+            if (strcmp(o->backend_name, "cuda") != 0 &&
+                strcmp(o->backend_name, "cpu") != 0 &&
+                strcmp(o->backend_name, "vulkan") != 0) {
+                fprintf(stderr, "Unknown --backend \"%s\" (expected cuda|cpu|vulkan)\n", o->backend_name);
                 return false;
             }
+        } else if (strcmp(arg, "--cpu") == 0) {
+            snprintf(o->backend_name, sizeof(o->backend_name), "cpu");
+        } else if (strcmp(arg, "--threads") == 0 && i + 1 < argc) {
+            if (!parse_strict_u32(argv[++i], 1u, 256u, "--threads", &o->cpu_threads)) return false;
         } else if (strcmp(arg, "--device") == 0 && i + 1 < argc) {
             if (!parse_strict_i32(argv[++i], 0, 1024, "--device", &o->device_index)) return false;
         } else if (strcmp(arg, "--device-name") == 0 && i + 1 < argc) {
@@ -351,6 +390,15 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             o->dry_run = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 if (!parse_strict_u32(argv[++i], 1u, 86400u, "--offline-bench", &o->bench_seconds)) {
+                    return false;
+                }
+            }
+        } else if (strcmp(arg, "--wormhole-bench") == 0) {
+            o->wormhole_bench = true;
+            o->dry_run = true;
+            o->bench_seconds = 5u;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (!parse_strict_u32(argv[++i], 1u, 86400u, "--wormhole-bench", &o->bench_seconds)) {
                     return false;
                 }
             }
@@ -413,11 +461,11 @@ static int run_quick_selftest(void) {
     kng_free_tables(&tables);
 
     kng_watchdog_t wd;
-    if (kng_watchdog_init(&wd, KNG_PROFILE_RIG, false, 0, false, NULL, 0)) {
+    if (kng_watchdog_init(&wd, KNG_PROFILE_RIG, false, 0, false, NULL, -1)) {
         fprintf(stderr, "[selftest] FAIL: rig profile should fail without --i-accept-rig-mode!\n");
         return 1;
     }
-    if (!kng_watchdog_init(&wd, KNG_PROFILE_BALANCED, false, 0, false, NULL, 0)) {
+    if (!kng_watchdog_init(&wd, KNG_PROFILE_BALANCED, false, 0, false, NULL, -1)) {
         fprintf(stderr, "[selftest] FAIL: balanced watchdog init failed!\n");
         return 1;
     }
@@ -1185,20 +1233,111 @@ static void emit_sup_halt(const char *sup_token, const char *reason) {
     fflush(stdout);
 }
 
+static bool should_route_to_glv6(int argc, char **argv) {
+    if (argc <= 1) return false;
+    if (strcmp(argv[1], "glv6") == 0 ||
+        strcmp(argv[1], "ecdlp") == 0 ||
+        strcmp(argv[1], "puzzle256") == 0) {
+        return true;
+    }
+    bool explicit_other = (strcmp(argv[1], "p140") == 0 ||
+                           strcmp(argv[1], "puzzle140") == 0 ||
+                           strcmp(argv[1], "p71") == 0 ||
+                           strcmp(argv[1], "puzzle71") == 0);
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "--glv6") == 0) return true;
+        if (strcmp(a, "--puzzle") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i + 1], "256") == 0) return true;
+            if (strcmp(argv[i + 1], "140") == 0 || strcmp(argv[i + 1], "71") == 0) {
+                explicit_other = true;
+            }
+            ++i;
+            continue;
+        }
+        if (!explicit_other &&
+            (strcmp(a, "--pubkey") == 0 ||
+             strcmp(a, "--eisenstein-bits") == 0 ||
+             strcmp(a, "--challenge-bits") == 0 ||
+             strcmp(a, "--dp-bits") == 0 ||
+             strcmp(a, "--max-steps") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool should_route_to_p71(int argc, char **argv) {
+    if (argc <= 1) return false;
+    if (strcmp(argv[1], "p71") == 0 || strcmp(argv[1], "puzzle71") == 0) {
+        return true;
+    }
+    bool explicit_p140 = (strcmp(argv[1], "p140") == 0 || strcmp(argv[1], "puzzle140") == 0);
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "--puzzle") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i + 1], "71") == 0) return true;
+            if (strcmp(argv[i + 1], "140") == 0) explicit_p140 = true;
+            ++i;
+            continue;
+        }
+        if (!explicit_p140 &&
+            (strcmp(a, "--bits") == 0 ||
+             strcmp(a, "--hash160") == 0 ||
+             strcmp(a, "--start-hex") == 0 ||
+             strcmp(a, "--end-hex") == 0 ||
+             strcmp(a, "--skip-start-pct") == 0 ||
+             strcmp(a, "--skip-end-pct") == 0 ||
+             strcmp(a, "--trim-edges") == 0 ||
+             strcmp(a, "--random") == 0 ||
+             strcmp(a, "--middle-out") == 0 ||
+             strcmp(a, "--min-radius-pct") == 0 ||
+             strcmp(a, "--max-radius-pct") == 0 ||
+             strcmp(a, "--expand-hours") == 0 ||
+             strcmp(a, "--chunk-bits") == 0 ||
+             strcmp(a, "--max-keys") == 0 ||
+             strcmp(a, "--self-test") == 0 ||
+             strcmp(a, "--bench") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
+#if !defined(_WIN32) && (defined(KNG_ENABLE_CUDA) || defined(P71_ENABLE_CUDA))
+    (void)setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+#endif
+    if (should_route_to_glv6(argc, argv)) {
+        return glv6_cli_run(argc, argv);
+    }
+    if (should_route_to_p71(argc, argv)) {
+        return p71_cli_run(argc, argv);
+    }
+
     cli_opts_t opts;
     if (!parse_args(argc, argv, &opts)) {
         print_usage(argv[0]);
         return 2;
     }
 
+    if (opts.cpu_threads > 0u) {
+        kng_cpu_backend_set_threads(opts.cpu_threads);
+    }
+
     if (opts.selftest) {
         return run_quick_selftest();
     }
 
+    if (opts.wormhole_bench) {
+        return kng_run_wormhole_cpu_bench(opts.bench_seconds, opts.cpu_threads);
+    }
+
     const kng_gpu_vtable_t *vt = (strcmp(opts.backend_name, "vulkan") == 0)
         ? kng_vulkan_amd_backend_vtable()
-        : kng_cuda_backend_vtable();
+        : (strcmp(opts.backend_name, "cpu") == 0)
+            ? kng_cpu_backend_vtable()
+            : kng_cuda_backend_vtable();
 
     if (opts.list_devices) {
         kng_gpu_device_info_t devs[16];
@@ -1755,7 +1894,7 @@ int main(int argc, char **argv) {
         queue_push(staged_micro, slice_micro, st.micro_dp_count, NULL);
 
         /* Tune steps_per_dispatch to enforce <= 28ms WDDM TDR slice cap */
-        steps_per_dispatch = kng_watchdog_tune_steps(&wd, steps_per_dispatch, st.slice_ms, 1u, 1024u);
+        steps_per_dispatch = kng_watchdog_tune_steps(&wd, steps_per_dispatch, st.slice_ms, 1u, 8192u);
         if (steps_per_dispatch == 1u && wd.consecutive_over_cap >= 10u) {
             fprintf(stderr,
                     "[safety] WARNING: 1-step GPU slice exceeded TDR ceiling 10x consecutively — cooling down 5s.\n");
@@ -1763,8 +1902,9 @@ int main(int argc, char **argv) {
             wd.consecutive_over_cap = 0u;
         }
 
-        /* Duty-cycle rest to enforce profile thermal/power cap */
-        double rest_ms = kng_watchdog_rest_ms(&wd, st.slice_ms);
+        /* Duty-cycle rest to enforce profile thermal/power cap (skip NVML sleep on pure CPU backend) */
+        double rest_ms = (strcmp(vt->engine_name, "cpu") == 0)
+            ? 0.0 : kng_watchdog_rest_ms(&wd, st.slice_ms);
         if (rest_ms >= 1.0) {
             interruptible_sleep((uint32_t)rest_ms);
         }
