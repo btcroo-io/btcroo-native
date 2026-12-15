@@ -43,7 +43,7 @@ docker run --rm \
       BEGIN {
         act["sm_61"]  = "k_walk_batch_sm61<512>"
         act["sm_70"]  = "k_walk_batch<512>"
-        act["sm_75"]  = "k_walk_batch<512>"
+        act["sm_75"]  = "k_walk_batch_m4<512>"
         act["sm_80"]  = "k_walk_batch_sm61<512>"
         act["sm_86"]  = "k_walk_batch<512>"
         act["sm_89"]  = "k_walk_batch_sm61<512>"
@@ -61,6 +61,9 @@ docker run --rm \
         if ($0 ~ /_Z17k_walk_batch_sm61ILj512E(Lj1)?E/) {
           cur_k = "k_walk_batch_sm61<512>"
           if (cur_sm != "" && act[cur_sm] == cur_k) cur_key = cur_sm
+        } else if ($0 ~ /_Z15k_walk_batch_m4ILj512E(Lj1)?E/) {
+          cur_k = "k_walk_batch_m4<512>"
+          if (cur_sm != "" && act[cur_sm] == cur_k) cur_key = cur_sm
         } else if ($0 ~ /_Z12k_walk_batchILj512E(Lj1)?E/) {
           cur_k = "k_walk_batch<512>"
           if (cur_sm != "" && act[cur_sm] == cur_k) cur_key = cur_sm
@@ -73,7 +76,7 @@ docker run --rm \
         }
         next
       }
-      want_entry == 1 && /Function properties for _Z(17k_walk_batch_sm61|12k_walk_batch|16k_walk_m1_onchip)/ {
+      want_entry == 1 && /Function properties for _Z(17k_walk_batch_sm61|15k_walk_batch_m4|12k_walk_batch|16k_walk_m1_onchip)/ {
         want_entry = 2
         next
       }

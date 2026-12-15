@@ -4737,10 +4737,115 @@ void k_walk_batch(
     }
 }
 
-#if KNG_CUDA_EXPERIMENTAL_KERNELS
-/* 4-Lane Cooperative m=4 Zero-Bubble Walk Kernel (6.00M + 1.00S, -50% PREF GDDR6 traffic = 163.2 B/step!):
+/* 4-Lane Cooperative m=4 Zero-Bubble Walk Kernel (6.00M + 1.00S, -50% PREF GDDR6 traffic = 164.27 B/step!):
  * Uses the exact same WX/WY/hot64/jlog64/hot128 storage & checkpoints as m=2, while sharing 1 32-B PREF
  * slot across 4 adjacent warp lanes (8 quads/warp -> 128-B coalesced lo/hi cache lines). */
+
+template <uint32_t BLOCK_THREADS>
+__global__ __launch_bounds__(BLOCK_THREADS, 1)
+void k_init_pref_m4(
+    CudaWalkParams params,
+    const uint32_t *__restrict__ lut,
+    uint4 *__restrict__ w_pts,
+    const uint2 *__restrict__ w_hot64,
+    const uint4 *__restrict__ w_rare
+) {
+    constexpr uint32_t NUM_WARPS = BLOCK_THREADS / 32u;
+    __shared__ uint4 s_jx_lo[KNG_LUT_TOT];
+    __shared__ uint4 s_jx_hi[KNG_LUT_TOT];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !KNG_M2_INV_FULL_WARP
+    __shared__ Fe256 s_warp_roots[2u * NUM_WARPS];
+#else
+    __shared__ Fe256 s_warp_roots[NUM_WARPS];
+#endif
+
+    const uint32_t tid            = threadIdx.x;
+    const uint32_t stride         = params.num_walkers;
+    const uint32_t b_th           = params.b_th;
+    const uint32_t n_threads_grid = gridDim.x * BLOCK_THREADS;
+    const uint32_t idx_base       = blockIdx.x * BLOCK_THREADS + tid;
+    const uint32_t gl             = tid & 3u;
+    const uint32_t n_quads_grid   = n_threads_grid >> 2u;
+    const uint32_t quad_base      = idx_base >> 2u;
+
+    for (uint32_t k = tid; k < KNG_LUT_TOT; k += BLOCK_THREADS) {
+        Fe256 lx;
+        if (k < 512u) {
+            lx = load_lut_fe(lut, (size_t)k * 8u);
+        } else if (k < 576u) {
+            lx = load_lut_fe(lut, 10240u + (size_t)(k - 512u) * 8u);
+        } else {
+            lx = load_lut_fe(lut, 11520u + (size_t)(k - 576u) * 8u);
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+        Fe256 nlx = fe_neg256_sm61(lx);
+        s_jx_lo[k] = make_uint4(nlx.d[0], nlx.d[1], nlx.d[2], nlx.d[3]);
+        s_jx_hi[k] = make_uint4(nlx.d[4], nlx.d[5], nlx.d[6], nlx.d[7]);
+#else
+        s_jx_lo[k] = make_uint4(lx.d[0], lx.d[1], lx.d[2], lx.d[3]);
+        s_jx_hi[k] = make_uint4(lx.d[4], lx.d[5], lx.d[6], lx.d[7]);
+#endif
+    }
+    __syncthreads();
+
+    if (n_threads_grid == 0u || b_th < 2u || (size_t)b_th * n_threads_grid > (size_t)stride) {
+        return;
+    }
+
+    auto ld_smem_jx = [&](uint32_t j) -> Fe256 {
+        uint4 lo = s_jx_lo[j];
+        uint4 hi = s_jx_hi[j];
+        Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
+        return o;
+    };
+
+    const size_t pref_plane_u4 = (size_t)KNG_PTS_PREF * (size_t)stride;
+    const size_t inv_tail_base = (size_t)8u * stride;
+    auto pref_ptr_m4 = [&](uint32_t qidx) -> uint4 * {
+        return w_pts + pref_plane_u4 + (((size_t)(qidx >> 3u) << 4u) + (size_t)(qidx & 7u));
+    };
+
+    Fe256 acc = fe_one_dev();
+    #pragma unroll 1
+    for (uint32_t b = 0u; b < b_th; ++b) {
+        uint32_t idx  = b * n_threads_grid + idx_base;
+        uint32_t hx   = __ldcs(&w_hot64[idx]).x;
+        Fe256    wx   = load_pts<KNG_LAYOUT_M2_TILED_JLOG>(w_pts, KNG_PTS_WX, stride, idx);
+        uint32_t mode = kng_hot64_mode(hx);
+        Fe256 dx = fe_one_dev();
+        if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
+            uint32_t j = (wx.d[2] ^ (wx.d[3] * 0x9e3779b9u)) & 511u;
+            if (__builtin_expect((hx & 0x400000u) != 0u, 0)) {
+                j = compute_j_idx_cold(wx.d[0], wx.d[1], mode, idx, stride, w_rare);
+            }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+            dx = fe_add_neg256_sm61(wx, ld_smem_jx(j));
+#else
+            dx = fe_sub_opt(ld_smem_jx(j), wx);
+#endif
+            if (fe_is_zero_dev(dx)) dx = fe_one_dev();
+        }
+        Fe256 d01 = fe_mul_walk(dx, fe_shfl_xor(dx, 1));
+        Fe256 q_b = fe_mul_walk(d01, fe_shfl_xor(d01, 2));
+        if (b == 0u) {
+            acc = q_b;
+        } else {
+            if (gl == 0u) {
+                uint4 *qp = pref_ptr_m4(b * n_quads_grid + quad_base);
+                __stcg(qp,     make_uint4(acc.d[0], acc.d[1], acc.d[2], acc.d[3]));
+                __stcg(qp + 8, make_uint4(acc.d[4], acc.d[5], acc.d[6], acc.d[7]));
+            }
+            acc = fe_mul_walk(acc, q_b);
+        }
+    }
+    Fe256 pair_in = (gl < 2u) ? acc : fe_one_dev();
+    Fe256 inv_tot = block_batch_inv_m2<BLOCK_THREADS>(pair_in, s_warp_roots);
+    if (gl == 0u) {
+        w_pts[inv_tail_base + (size_t)quad_base]                        = make_uint4(inv_tot.d[0], inv_tot.d[1], inv_tot.d[2], inv_tot.d[3]);
+        w_pts[inv_tail_base + (size_t)n_quads_grid + (size_t)quad_base] = make_uint4(inv_tot.d[4], inv_tot.d[5], inv_tot.d[6], inv_tot.d[7]);
+    }
+}
+
 template <uint32_t BLOCK_THREADS, uint32_t MIN_BLOCKS = 1u>
 __global__ __launch_bounds__(BLOCK_THREADS, MIN_BLOCKS)
 void k_walk_batch_m4(
@@ -4859,87 +4964,164 @@ void k_walk_batch_m4(
     };
 
     Fe256 state_p;
-    if (__builtin_expect(params.pref_valid != 0u, 1)) {
-        if (gl == 0u) {
-            uint4 lo = w_pts[inv_tail_base + (size_t)quad_base];
-            uint4 hi = w_pts[inv_tail_base + (size_t)n_quads_grid + (size_t)quad_base];
-            state_p.d[0] = lo.x; state_p.d[1] = lo.y; state_p.d[2] = lo.z; state_p.d[3] = lo.w;
-            state_p.d[4] = hi.x; state_p.d[5] = hi.y; state_p.d[6] = hi.z; state_p.d[7] = hi.w;
-        } else {
-            state_p = fe_one_dev();
-        }
+    if (gl == 2u) {
+        uint4 lo = w_pts[inv_tail_base + (size_t)quad_base];
+        uint4 hi = w_pts[inv_tail_base + (size_t)n_quads_grid + (size_t)quad_base];
+        state_p.d[0] = lo.x; state_p.d[1] = lo.y; state_p.d[2] = lo.z; state_p.d[3] = lo.w;
+        state_p.d[4] = hi.x; state_p.d[5] = hi.y; state_p.d[6] = hi.z; state_p.d[7] = hi.w;
     } else {
-        Fe256 acc = fe_one_dev();
-        #pragma unroll 1
-        for (uint32_t b = 0u; b < b_th; ++b) {
-            uint32_t idx  = b * n_threads_grid + idx_base;
-            uint32_t hx   = __ldcs(&w_hot64[idx]).x;
-            Fe256    wx   = load_pts<KNG_LAYOUT_M2_TILED_JLOG>(w_pts, KNG_PTS_WX, stride, idx);
-            uint32_t mode = kng_hot64_mode(hx);
-            Fe256 dx = fe_one_dev();
-            if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
-                uint32_t j = compute_j_idx(wx, mode, kng_hot64_esc2(hx), idx);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-                dx = fe_add_neg256_sm61(wx, ld_smem_jx(j));
-#else
-                dx = fe_sub_opt(ld_smem_jx(j), wx);
-#endif
-                if (fe_is_zero_dev(dx)) dx = fe_one_dev();
-            }
-            Fe256 d01 = fe_mul_walk(dx, fe_shfl_xor(dx, 1));
-            Fe256 q_b = fe_mul_walk(d01, fe_shfl_xor(d01, 2));
-            if (b == 0u) {
-                acc = q_b;
-            } else {
-                if (gl == 0u) {
-                    uint4 *qp = pref_ptr_m4(b * n_quads_grid + quad_base);
-                    __stcg(qp,     make_uint4(acc.d[0], acc.d[1], acc.d[2], acc.d[3]));
-                    __stcg(qp + 8, make_uint4(acc.d[4], acc.d[5], acc.d[6], acc.d[7]));
-                }
-                acc = fe_mul_walk(acc, q_b);
-            }
-        }
-        Fe256 pair_in = (gl < 2u) ? acc : fe_one_dev();
-        Fe256 inv_tot = block_batch_inv_m2<BLOCK_THREADS>(pair_in, s_warp_roots);
-        state_p = (gl == 0u) ? inv_tot : fe_one_dev();
+        state_p = fe_one_dev();
     }
 
-    auto load_wx_ptr = [](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t pol_last = 0ULL, pol_norm = 0ULL, pol_first = 0ULL;
+    asm("createpolicy.fractional.L2::evict_last.b64   %0, 1.0;" : "=l"(pol_last));
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol_norm));
+    asm("createpolicy.fractional.L2::evict_first.b64  %0, 1.0;" : "=l"(pol_first));
+    const uint64_t pol_wx = ((uint64_t)params.persist_l2_bytes >= (uint64_t)stride * 56ULL)
+        ? pol_last : pol_norm;
+    auto ld_u4_pol = [](const uint4 *ptr, uint64_t pol) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "l"(pol));
+        return v;
+    };
+    auto st_u4_pol = [](uint4 *ptr, uint4 v, uint64_t pol) {
+        asm volatile("st.global.cs.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol)
+            : "memory");
+    };
+    auto ld_u2_pol = [](const uint2 *ptr, uint64_t pol) -> uint2 {
+        uint2 v;
+        asm volatile("ld.global.cs.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(v.x), "=r"(v.y)
+            : "l"(ptr), "l"(pol));
+        return v;
+    };
+    auto st_u2_pol = [](uint2 *ptr, uint2 v, uint64_t pol) {
+        asm volatile("st.global.cs.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+            :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol)
+            : "memory");
+    };
+#endif
+
+    auto load_wx_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,      pol_wx);
+        uint4 hi = ld_u4_pol(ptr + 32, pol_wx);
+#else
         uint4 lo = __ldcs(ptr);
         uint4 hi = __ldcs(ptr + 32);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_wx_ptr = [](uint4 *ptr, const Fe256 &v) {
+    auto store_wx_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_wx);
+        st_u4_pol(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_wx);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        ptr[0]  = make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]);
+        ptr[32] = make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]);
+#else
         __stwt(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stwt(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     };
-    auto load_wy_ptr = [](const uint4 *ptr) -> Fe256 {
+    auto load_wy_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,      pol_norm);
+        uint4 hi = ld_u4_pol(ptr + 32, pol_norm);
+#else
         uint4 lo = __ldcs(ptr);
         uint4 hi = __ldcs(ptr + 32);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_wy_ptr = [](uint4 *ptr, const Fe256 &v) {
+    auto store_wy_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_norm);
+        st_u4_pol(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_norm);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        ptr[0]  = make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]);
+        ptr[32] = make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]);
+#else
         __stwt(ptr,      make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stwt(ptr + 32, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     };
-    auto load_pref4_ptr = [](const uint4 *ptr) -> Fe256 {
+    auto load_pref4_ptr = [&](const uint4 *ptr) -> Fe256 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint4 lo = ld_u4_pol(ptr,     pol_last);
+        uint4 hi = ld_u4_pol(ptr + 8, pol_last);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        uint4 lo = __ldcs(ptr);
+        uint4 hi = __ldcs(ptr + 8);
+#else
         uint4 lo = __ldlu(ptr);
         uint4 hi = __ldlu(ptr + 8);
+#endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
     };
-    auto store_pref4_ptr = [](uint4 *ptr, const Fe256 &v) {
+    auto store_pref4_ptr = [&](uint4 *ptr, const Fe256 &v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]), pol_last);
+        st_u4_pol(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]), pol_last);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __stcs(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stcs(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#else
         __stcg(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stcg(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+#endif
     };
-    auto load_hot_ptr  = [](const uint2 *ptr) -> uint2 { return __ldcs(ptr); };
-    auto store_hot_ptr = [](uint2 *ptr, uint2 v)       { __stwt(ptr, v); };
-    auto load_cold_u4  = [](const uint4 *ptr) -> uint4 { return __ldcs(ptr); };
-    auto store_cold_u4 = [](uint4 *ptr, uint4 v)       { __stwt(ptr, v); };
-    auto load_cold_u2  = [](const uint2 *ptr) -> uint2 { return __ldcs(ptr); };
-    auto store_cold_u2 = [](uint2 *ptr, uint2 v)       { __stwt(ptr, v); };
+    auto load_hot_ptr = [&](const uint2 *ptr) -> uint2 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u2_pol(ptr, pol_last);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_hot_ptr = [&](uint2 *ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u2_pol(ptr, v, pol_last);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        *ptr = v;
+#else
+        __stwt(ptr, v);
+#endif
+    };
+    auto load_cold_u4 = [&](const uint4 *ptr) -> uint4 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u4_pol(ptr, pol_first);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_cold_u4 = [&](uint4 *ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u4_pol(ptr, v, pol_first);
+#else
+        __stwt(ptr, v);
+#endif
+    };
+    auto load_cold_u2 = [&](const uint2 *ptr) -> uint2 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        return ld_u2_pol(ptr, pol_first);
+#else
+        return __ldcs(ptr);
+#endif
+    };
+    auto store_cold_u2 = [&](uint2 *ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        st_u2_pol(ptr, v, pol_first);
+#else
+        __stwt(ptr, v);
+#endif
+    };
 
     #pragma unroll 1
     for (uint32_t batch = 0u; batch < params.steps_per_dispatch; ++batch) {
@@ -4983,7 +5165,7 @@ void k_walk_batch_m4(
         uint2 hot = load_hot_ptr(ptr_hot);
         Fe256 wx  = load_wx_ptr(ptr_xy);
         Fe256 p   = fe_one_dev();
-        if (gl == 0u) {
+        if (gl == 2u) {
             p = load_pref4_ptr(ptr_pref);
         }
 #endif
@@ -4993,7 +5175,7 @@ void k_walk_batch_m4(
             const uint32_t idx      = idx_cur;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
             Fe256 p = fe_one_dev();
-            if (gl == 0u && __builtin_expect(s + 1u < b_th, 1)) {
+            if (gl == 2u && __builtin_expect(s + 1u < b_th, 1)) {
                 p = load_pref4_ptr(pref_ptr_m4(qidx_cur));
             }
             Fe256 wy = load_wy_ptr(xy_ptr_m4(idx) + 64);
@@ -5025,35 +5207,31 @@ void k_walk_batch_m4(
                 dx.d[0] |= (was_z ? 1u : 0u);
             }
 
-            /* Wave 1: gl0 = inv_Q, gl1 = d01, gl2 = d23, gl3 = nQ_prev */
+            /* Wave 1 (symmetric quad): gl0 = d01, gl1 = nQ_prev, gl2 = inv_Q, gl3 = d23 */
             Fe256 dx_peer1 = fe_shfl_xor(dx, 1);
             Fe256 nd_peer2 = fe_shfl_xor(nd_half, 2);
-            Fe256 opA1     = fe_sel(gl == 0u, state_p, fe_sel(gl == 3u, nd_half,  dx));
-            Fe256 opB1     = fe_sel(gl == 0u, p,       fe_sel(gl == 3u, nd_peer2, dx_peer1));
+            Fe256 opA1     = fe_sel(gl == 2u, state_p, fe_sel(gl == 1u, nd_half,  dx));
+            Fe256 opB1     = fe_sel(gl == 2u, p,       fe_sel(gl == 1u, nd_peer2, dx_peer1));
             Fe256 w1       = fe_mul_walk(opA1, opB1);
 
-            /* Wave 2: gl0 = inv_01, gl1 = Q_s, gl2 = inv_23, gl3 = acc_new */
-            Fe256 w1_0     = fe_shfl_idx(w1, (int)(qbase + 0u));
-            Fe256 w1_1     = fe_shfl_idx(w1, (int)(qbase + 1u));
-            Fe256 w1_2     = fe_shfl_idx(w1, (int)(qbase + 2u));
-            Fe256 opA2     = fe_sel((gl & 1u) == 0u, w1_0, fe_sel(gl == 1u, w1_1, state_p));
-            Fe256 opB2     = fe_sel(gl < 2u,         w1_2, fe_sel(gl == 2u, w1_1, w1));
-            Fe256 w2       = fe_mul_walk(opA2, opB2);
+            /* Wave 2 (1-SHFL permutation): gl0 = inv_23, gl1 = acc_new, gl2 = inv_01, gl3 = Q_s */
+            Fe256 w1_peer  = fe_shfl_idx(w1, (int)(qbase + ((0x36u >> (gl << 1u)) & 3u)));
+            Fe256 opA2     = fe_sel(gl == 1u, state_p, w1);
+            Fe256 w2       = fe_mul_walk(opA2, w1_peer);
             if (__builtin_expect(s > 0u, 1)) {
-                if (gl == 3u) {
+                if (gl == 1u) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
                     store_pref4_ptr(pref_ptr_m4(qidx_cur), w2);
 #else
                     store_pref4_ptr(cur_pref, w2);
 #endif
-                    state_p = w2;
                 }
             }
-            Fe256 q_cur    = fe_shfl_idx(w2, (int)(qbase + 1u));
-            nd_half        = fe_sel(gl == 0u, q_cur, nd_half);
+            /* Zero-cost Warp Register Parking: gl==3 parks Q_s; gl==1 holds acc_new. */
+            state_p = fe_sel((gl == 3u) || (s > 0u && gl == 1u), w2, state_p);
 
             /* Wave 3: exact dx^-1 across all 4 lanes */
-            Fe256 inv_pair = fe_shfl_idx(w2, (int)(qbase + (gl & 2u)));
+            Fe256 inv_pair = fe_shfl_idx(w2, (int)(qbase + ((gl & 2u) ^ 2u)));
             Fe256 inv_b    = fe_mul_walk(inv_pair, dx_peer1);
 
             Fe256    rx = fe_zero_dev();
@@ -5237,7 +5415,7 @@ void k_walk_batch_m4(
                 hot = load_hot_ptr(ptr_hot);
                 wx  = load_wx_ptr(ptr_xy);
                 if (__builtin_expect(s + 2u < b_th, 1)) {
-                    if (gl == 0u) {
+                    if (gl == 2u) {
                         p = load_pref4_ptr(ptr_pref);
                     } else {
                         asm("" : "=r"(p.d[0]), "=r"(p.d[1]), "=r"(p.d[2]), "=r"(p.d[3]),
@@ -5256,24 +5434,23 @@ void k_walk_batch_m4(
             }
 #endif
 
-            /* Wave 6: gl0 = inv_rem * Q_s, gl1 = nd01, gl3 = nd23 */
-            Fe256 ndx_peer1 = fe_shfl_xor(ndx, 1);
-            Fe256 opA6      = fe_sel(gl == 0u, state_p, ndx);
-            Fe256 opB6      = fe_sel(gl == 0u, nd_half, ndx_peer1);
-            Fe256 w6        = fe_mul_walk(opA6, opB6);
-            state_p         = fe_sel(gl == 0u,        w6, state_p);
-            nd_half         = fe_sel((gl & 1u) != 0u, w6, nd_half);
+            /* Wave 6 (1-SHFL): gl0,1 = nd01, gl2 = inv_rem * Q_s, gl3 = nd23 */
+            Fe256 peer6     = fe_shfl_xor(fe_sel(gl == 3u, state_p, ndx), 1);
+            Fe256 opA6      = fe_sel(gl == 2u, state_p, ndx);
+            Fe256 w6        = fe_mul_walk(opA6, peer6);
+            state_p         = fe_sel(gl == 2u, w6, state_p);
+            nd_half         = w6;
         }
 
         Fe256 nq_last   = fe_mul_walk(nd_half, fe_shfl_xor(nd_half, 2));
         Fe256 tot_acc   = fe_mul_walk(state_p, nq_last);
-        Fe256 bcast_acc = fe_shfl_idx(tot_acc, (int)(qbase + 3u));
-        Fe256 pair_in   = (gl < 2u) ? bcast_acc : fe_one_dev();
+        Fe256 bcast_acc = fe_shfl_idx(tot_acc, (int)(qbase + 1u));
+        Fe256 pair_in   = (gl >= 2u) ? bcast_acc : fe_one_dev();
         Fe256 inv_tot   = block_batch_inv_m2<BLOCK_THREADS>(pair_in, s_warp_roots);
-        state_p         = (gl == 0u) ? inv_tot : fe_one_dev();
+        state_p         = (gl == 2u) ? inv_tot : fe_one_dev();
     }
 
-    if (gl == 0u) {
+    if (gl == 2u) {
         w_pts[inv_tail_base + (size_t)quad_base]                        = make_uint4(state_p.d[0], state_p.d[1], state_p.d[2], state_p.d[3]);
         w_pts[inv_tail_base + (size_t)n_quads_grid + (size_t)quad_base] = make_uint4(state_p.d[4], state_p.d[5], state_p.d[6], state_p.d[7]);
     }
@@ -5295,7 +5472,6 @@ void k_walk_batch_m4(
         if (loc_ovf   != 0u) atomicAdd(&dp_out->ovf_respawns, loc_ovf);
     }
 }
-#endif
 
 /* Dedicated Pascal sm_61 TRUE 0-Spill m=1 Walk Kernel (5.0M + 1S, 0 SHFL, 0 SEL, p loaded at top -> 0 B spills!) */
 template <uint32_t BLOCK_THREADS, uint32_t MIN_BLOCKS = 1u>
@@ -6668,7 +6844,16 @@ static const void *cuda_m1_onchip_kernel_ptr(
     return NULL;
 }
 
-static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_blocks) {
+static const void *cuda_m2_kernel_ptr(uint32_t block_threads, uint32_t min_blocks, bool use_m4_walk = false) {
+    if (use_m4_walk) {
+        if (min_blocks >= 2u) {
+            if (block_threads == 128u) return (const void *)k_walk_batch_m4<128u, 2u>;
+            if (block_threads == 256u) return (const void *)k_walk_batch_m4<256u, 2u>;
+        }
+        if (block_threads == 128u) return (const void *)k_walk_batch_m4<128u, 1u>;
+        if (block_threads == 256u) return (const void *)k_walk_batch_m4<256u, 1u>;
+        return (const void *)k_walk_batch_m4<512u, 1u>;
+    }
     if (min_blocks >= 2u) {
         if (block_threads == 128u) return (const void *)k_walk_batch<128u, 2u>;
         if (block_threads == 256u) return (const void *)k_walk_batch<256u, 2u>;
@@ -6768,22 +6953,22 @@ static void *cuda_create(
     uint64_t seed = opts->rng_seed ? opts->rng_seed : 0x243f6a8885a308d3ULL;
     uint32_t dead_flags = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
     const uint32_t est_min_blocks =
-        (((sel->compute_major >= 8u && block_threads <= 256u) ||
+        (((sel->compute_major >= 7u && block_threads <= 256u) ||
           (sel->compute_major == 6u && sel->compute_minor >= 1u && is_m1 && block_threads == 128u)) &&
          arch.blocks_per_sm >= 2u) ? 2u : 1u;
 
     ctx->device_index    = sel->device_index;
     ctx->layout_mode     = layout_mode;
+    ctx->use_m4_walk     = (layout_mode == KNG_LAYOUT_M2_TILED_JLOG) &&
+                           (sel->compute_major == 7u && sel->compute_minor == 5u);
     {
         const char *lraw = getenv("KNG_CUDA_LAYOUT");
-        if (layout_mode == KNG_LAYOUT_M2_TILED_JLOG && lraw &&
-            (strcmp(lraw, "m4") == 0 || strcmp(lraw, "M4") == 0 || strcmp(lraw, "4") == 0)) {
-#if KNG_CUDA_EXPERIMENTAL_KERNELS
-            ctx->use_m4_walk = true;
-#else
-            fprintf(stderr,
-                    "[cuda] Ignoring KNG_CUDA_LAYOUT=m4 (rebuild with -DKNG_CUDA_EXPERIMENTAL_KERNELS=1 to enable); using m2.\n");
-#endif
+        if (layout_mode == KNG_LAYOUT_M2_TILED_JLOG && lraw && lraw[0]) {
+            if (strcmp(lraw, "m4") == 0 || strcmp(lraw, "M4") == 0 || strcmp(lraw, "4") == 0) {
+                ctx->use_m4_walk = true;
+            } else if (strcmp(lraw, "m2") == 0 || strcmp(lraw, "M2") == 0 || strcmp(lraw, "2") == 0) {
+                ctx->use_m4_walk = false;
+            }
         }
     }
     ctx->sm_count        = sel->sm_count;
@@ -7042,7 +7227,7 @@ static void *cuda_create(
     }
 
     ctx->min_blocks_per_sm =
-        (((sel->compute_major >= 8u && block_threads <= 256u) ||
+        (((sel->compute_major >= 7u && block_threads <= 256u) ||
           (sel->compute_major == 6u && sel->compute_minor >= 1u && is_m1 && block_threads == 128u)) &&
          grid_blocks >= sel->sm_count * 2u) ? 2u : 1u;
 
@@ -7066,11 +7251,11 @@ static void *cuda_create(
     ctx->async_consumer_sms = async_consumer_sms;
     ctx->use_onchip_kernel  = want_onchip;
 
-    /* Request max SMEM carveout on Ampere+ when targeting >=2 concurrent blocks/SM (~45.7 KiB/block). */
+    /* Request max SMEM carveout on Turing+ when targeting >=2 concurrent blocks/SM (~45.7 KiB/block). */
     if (ctx->min_blocks_per_sm >= 2u && !ctx->use_onchip_kernel) {
         const void *walk_fn = is_m1
             ? cuda_m1_kernel_ptr(block_threads, ctx->min_blocks_per_sm)
-            : cuda_m2_kernel_ptr(block_threads, ctx->min_blocks_per_sm);
+            : cuda_m2_kernel_ptr(block_threads, ctx->min_blocks_per_sm, ctx->use_m4_walk);
         (void)cudaFuncSetAttribute(
             walk_fn,
             cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -7119,7 +7304,7 @@ static void *cuda_create(
                 sel->compute_major, sel->compute_minor, sel->sm_count,
                 (double)l2_bytes / (1024.0 * 1024.0),
                 (double)ctx->persist_l2_bytes / (1024.0 * 1024.0),
-                is_m1 ? "m1" : "m2",
+                is_m1 ? "m1" : (ctx->use_m4_walk ? "m4" : "m2"),
                 grid_blocks, block_threads, b_th, nw, extra_banner);
     }
 
@@ -8001,9 +8186,21 @@ static inline void launch_m1_async_split(CudaBackendCtx *ctx, const CudaWalkPara
 #endif
 }
 
+static inline void launch_m4_pref_init(CudaBackendCtx *ctx, const CudaWalkParams &p) {
+    if (ctx->block_threads == 128u) {
+        k_init_pref_m4<128u><<<ctx->grid_blocks, 128u, 0, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_hot64, ctx->d_w_rare);
+    } else if (ctx->block_threads == 256u) {
+        k_init_pref_m4<256u><<<ctx->grid_blocks, 256u, 0, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_hot64, ctx->d_w_rare);
+    } else {
+        k_init_pref_m4<512u><<<ctx->grid_blocks, 512u, 0, ctx->stream>>>(
+            p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_hot64, ctx->d_w_rare);
+    }
+}
+
 template <uint32_t BT, uint32_t MB>
 static inline void launch_m2_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) {
-#if KNG_CUDA_EXPERIMENTAL_KERNELS
     if (ctx->use_m4_walk) {
         k_walk_batch_m4<BT, MB>
             <<<ctx->grid_blocks, BT, 0, ctx->stream>>>(
@@ -8011,7 +8208,6 @@ static inline void launch_m2_walk(CudaBackendCtx *ctx, const CudaWalkParams &p) 
                 ctx->d_w_hot128, ctx->d_w_hot64, ctx->d_w_jlog64, ctx->d_w_rare, ctx->d_dp_out);
         return;
     }
-#endif
     k_walk_batch<BT, MB>
         <<<ctx->grid_blocks, BT, 0, ctx->stream>>>(
             p, ctx->d_lut, ctx->d_w_pts, ctx->d_w_meta,
@@ -8072,6 +8268,10 @@ static bool cuda_walk_slice(
             launch_m1_walk<512u, 1u>(ctx, p);
         }
     } else {
+        if (ctx->use_m4_walk && !ctx->pref_valid) {
+            launch_m4_pref_init(ctx, p);
+            p.pref_valid = 1u;
+        }
         if (ctx->block_threads == 128u) {
             if (two_blk) launch_m2_walk<128u, 2u>(ctx, p);
             else         launch_m2_walk<128u, 1u>(ctx, p);
