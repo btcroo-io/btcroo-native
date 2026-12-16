@@ -5,7 +5,7 @@ set -euo pipefail
 # Targets Ubuntu 22.04 (glibc 2.35) by default; zero link-time libcurl (uses runtime dlopen).
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(awk -F'"' '/#define KNG_NATIVE_CLIENT_VERSION/ {print $2; exit}' "$ROOT_DIR/include/protocol.h")"
-BASE_IMAGE="${BASE_IMAGE:-nvidia/cuda:12.8.1-devel-ubuntu22.04}"
+BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/cuda:12.8.1-devel-ubuntu22.04}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 PKG_NAME="btcroo-native-v${VERSION}-linux-x86_64"
 
