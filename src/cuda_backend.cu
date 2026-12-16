@@ -5056,12 +5056,9 @@ void k_walk_batch_m4(
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         uint4 lo = ld_u4_pol(ptr,     pol_last);
         uint4 hi = ld_u4_pol(ptr + 8, pol_last);
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+#else
         uint4 lo = __ldcs(ptr);
         uint4 hi = __ldcs(ptr + 8);
-#else
-        uint4 lo = __ldlu(ptr);
-        uint4 hi = __ldlu(ptr + 8);
 #endif
         Fe256 r = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return r;
@@ -5074,8 +5071,8 @@ void k_walk_batch_m4(
         __stcs(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
         __stcs(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #else
-        __stcg(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
-        __stcg(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
+        __stwt(ptr,     make_uint4(v.d[0], v.d[1], v.d[2], v.d[3]));
+        __stwt(ptr + 8, make_uint4(v.d[4], v.d[5], v.d[6], v.d[7]));
 #endif
     };
     auto load_hot_ptr = [&](const uint2 *ptr) -> uint2 {
