@@ -668,13 +668,14 @@ static inline void p71_sha256_pub33_to_le8(
     w12 += P71_SHA_S0(w13) + w5  + P71_SHA_S1(w10); P71_SHA_R(e, f, g, h, a, b, c, d, w12, 0x90befffau);
     w13 += P71_SHA_S0(w14) + w6  + P71_SHA_S1(w11); P71_SHA_R(d, e, f, g, h, a, b, c, w13, 0xa4506cebu);
     w14 += P71_SHA_S0(w15) + w7  + P71_SHA_S1(w12); P71_SHA_R(c, d, e, f, g, h, a, b, w14, 0xbef9a3f7u);
-    w15 += P71_SHA_S0(w0)  + w8  + P71_SHA_S1(w13); P71_SHA_R(b, c, d, e, f, g, h, a, w15, 0xc67178f2u);
+    /* Round 63: r63_iv4 fusion absorbs IV[4] (0x510e527fu) into K[63] (-1 ADD32) */
+    w15 += P71_SHA_S0(w0)  + w8  + P71_SHA_S1(w13); P71_SHA_R(b, c, d, e, f, g, h, a, w15, 0x177fcb71u);
 
-    out_le[0] = p71_bswap32(0x6a09e667u + a);
+    out_le[0] = p71_bswap32(0x18fb93e8u + a);
     out_le[1] = p71_bswap32(0xbb67ae85u + b);
     out_le[2] = p71_bswap32(0x3c6ef372u + c);
     out_le[3] = p71_bswap32(0xa54ff53au + d);
-    out_le[4] = p71_bswap32(0x510e527fu + e);
+    out_le[4] = p71_bswap32(e);
     out_le[5] = p71_bswap32(0x9b05688cu + f);
     out_le[6] = p71_bswap32(0x1f83d9abu + g);
     out_le[7] = p71_bswap32(0x5be0cd19u + h);
@@ -815,16 +816,17 @@ static inline void p71_sha256_x2_pub33_to_le8(
     wa12 += P71_SHA_S0(wa13) + wa5  + P71_SHA_S1(wa10); wb12 += P71_SHA_S0(wb13) + wb5  + P71_SHA_S1(wb10); P71_SHA_R2(e, f, g, h, a, b, c, d, wa12, wb12, 0x90befffau);
     wa13 += P71_SHA_S0(wa14) + wa6  + P71_SHA_S1(wa11); wb13 += P71_SHA_S0(wb14) + wb6  + P71_SHA_S1(wb11); P71_SHA_R2(d, e, f, g, h, a, b, c, wa13, wb13, 0xa4506cebu);
     wa14 += P71_SHA_S0(wa15) + wa7  + P71_SHA_S1(wa12); wb14 += P71_SHA_S0(wb15) + wb7  + P71_SHA_S1(wb12); P71_SHA_R2(c, d, e, f, g, h, a, b, wa14, wb14, 0xbef9a3f7u);
-    wa15 += P71_SHA_S0(wa0)  + wa8  + P71_SHA_S1(wa13); wb15 += P71_SHA_S0(wb0)  + wb8  + P71_SHA_S1(wb13); P71_SHA_R2(b, c, d, e, f, g, h, a, wa15, wb15, 0xc67178f2u);
+    /* Round 63: r63_iv4 fusion absorbs IV[4] (0x510e527fu) into K[63] (-2 ADD32/pair) */
+    wa15 += P71_SHA_S0(wa0)  + wa8  + P71_SHA_S1(wa13); wb15 += P71_SHA_S0(wb0)  + wb8  + P71_SHA_S1(wb13); P71_SHA_R2(b, c, d, e, f, g, h, a, wa15, wb15, 0x177fcb71u);
 
 #undef P71_SHA_R2
 #undef P71_SHA_R2_NOW
 
-    out0[0] = p71_bswap32(0x6a09e667u + a0); out1[0] = p71_bswap32(0x6a09e667u + a1);
+    out0[0] = p71_bswap32(0x18fb93e8u + a0); out1[0] = p71_bswap32(0x18fb93e8u + a1);
     out0[1] = p71_bswap32(0xbb67ae85u + b0); out1[1] = p71_bswap32(0xbb67ae85u + b1);
     out0[2] = p71_bswap32(0x3c6ef372u + c0); out1[2] = p71_bswap32(0x3c6ef372u + c1);
     out0[3] = p71_bswap32(0xa54ff53au + d0); out1[3] = p71_bswap32(0xa54ff53au + d1);
-    out0[4] = p71_bswap32(0x510e527fu + e0); out1[4] = p71_bswap32(0x510e527fu + e1);
+    out0[4] = p71_bswap32(e0);               out1[4] = p71_bswap32(e1);
     out0[5] = p71_bswap32(0x9b05688cu + f0); out1[5] = p71_bswap32(0x9b05688cu + f1);
     out0[6] = p71_bswap32(0x1f83d9abu + g0); out1[6] = p71_bswap32(0x1f83d9abu + g1);
     out0[7] = p71_bswap32(0x5be0cd19u + h0); out1[7] = p71_bswap32(0x5be0cd19u + h1);

@@ -1433,17 +1433,31 @@ __device__ __forceinline__ void dev_sha256_pub33_to_le8(
     w12 += DEV_SHA_S0(w13) + w5  + DEV_SHA_S1(w10); DEV_SHA_R(e, f, g, h, a, b, c, d, 0x90befffau + w12);
     w13 += DEV_SHA_S0(w14) + w6  + DEV_SHA_S1(w11); DEV_SHA_R(d, e, f, g, h, a, b, c, 0xa4506cebu + w13);
     w14 += DEV_SHA_S0(w15) + w7  + DEV_SHA_S1(w12); DEV_SHA_R(c, d, e, f, g, h, a, b, 0xbef9a3f7u + w14);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    /* Round 63 (Pascal sm_61 lacks 3-input IADD3): r63_iv4 absorbs IV[4] into K[63] (-1 IADD/key) */
+    w15 += DEV_SHA_S0(w0 ) + w8  + DEV_SHA_S1(w13); DEV_SHA_R(b, c, d, e, f, g, h, a, 0x177fcb71u + w15);
+#else
+    /* Turing+ (sm_70+): IADD3 fuses (d + t1 + IV[4]) in 1 inst; keep native K[63] schedule */
     w15 += DEV_SHA_S0(w0 ) + w8  + DEV_SHA_S1(w13); DEV_SHA_R(b, c, d, e, f, g, h, a, 0xc67178f2u + w15);
+#endif
 
 #undef DEV_SHA_S0
 #undef DEV_SHA_S1
 #undef DEV_SHA_R
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+    s0 = dev_bswap32(0x18fb93e8u + a);
+    s1 = dev_bswap32(0xbb67ae85u + b);
+    s2 = dev_bswap32(0x3c6ef372u + c);
+    s3 = dev_bswap32(0xa54ff53au + d);
+    s4 = dev_bswap32(e);
+#else
     s0 = dev_bswap32(0x6a09e667u + a);
     s1 = dev_bswap32(0xbb67ae85u + b);
     s2 = dev_bswap32(0x3c6ef372u + c);
     s3 = dev_bswap32(0xa54ff53au + d);
     s4 = dev_bswap32(0x510e527fu + e);
+#endif
     s5 = dev_bswap32(0x9b05688cu + f);
     s6 = dev_bswap32(0x1f83d9abu + g);
     s7 = dev_bswap32(0x5be0cd19u + h);

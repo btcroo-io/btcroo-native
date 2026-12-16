@@ -75,6 +75,23 @@ struct Glv6DpRing {
     Glv6RawDp recs[GLV6_CUDA_DP_RING_CAP];
 };
 
+/* Lossless L2-resident 16B ulonglong2 bucket pre-filter (4 x ulonglong2 = 64B cache line = 16x32b tags) */
+#define GLV6_L2_BKT_VEC        4u
+#define GLV6_L2_BKT_SLOTS      16u
+#define GLV6_HOST_RING_CAP     (GLV6_CUDA_DP_RING_CAP * 2u)
+
+struct Glv6HostRing {
+    Glv6RawDp recs[GLV6_HOST_RING_CAP];
+};
+
+struct Glv6L2Ctrl {
+    uint32_t           host_cnt;
+    uint32_t           l2_ins_cnt;
+    uint32_t           same_bkt_flag;
+    uint32_t           n_dp;
+    unsigned long long steps_total;
+};
+
 struct Glv6SpawnItem {
     uint32_t  tid;
     uint32_t  inf;
@@ -1847,6 +1864,251 @@ void k_glv6_walk(
     }
 }
 
+/* ==================== Lossless L2-Resident 16B ulonglong2 Bucket Pre-Filter ==================== */
+
+__device__ __forceinline__ bool glv6_dev_fe_eq_u32(const Glv6Fe256 &a, const Glv6Fe256 &b) {
+    uint32_t diff = (a.d[0] ^ b.d[0]) | (a.d[1] ^ b.d[1])
+                  | (a.d[2] ^ b.d[2]) | (a.d[3] ^ b.d[3])
+                  | (a.d[4] ^ b.d[4]) | (a.d[5] ^ b.d[5])
+                  | (a.d[6] ^ b.d[6]) | (a.d[7] ^ b.d[7]);
+    return diff == 0u;
+}
+
+__device__ __forceinline__ uint64_t glv6_dp_hash_xmin_dev(const Glv6Fe256 &x) {
+    uint64_t lo = ((uint64_t)x.d[1] << 32) | (uint64_t)x.d[0];
+    uint64_t mi = ((uint64_t)x.d[5] << 32) | (uint64_t)x.d[4];
+    uint64_t hi = ((uint64_t)x.d[7] << 32) | (uint64_t)x.d[6];
+    return glv6_mix64_dev(lo ^ (mi * 0x9e3779b97f4a7c15ULL)) ^ glv6_mix64_dev(hi);
+}
+
+/* Pass 1: 100% read-only __ldg 128-bit ulonglong2 L2 cache-line probe (zero spinlocks, grid-stride) */
+__global__ void k_glv6_l2_probe(
+    const Glv6DpRing *__restrict__ d_dp_ring,
+    const ulonglong2 *__restrict__ d_l2_tags,
+    const uint32_t   *__restrict__ d_l2_cnt,
+    const Glv6Fe256  *__restrict__ d_l2_xmin,
+    const Glv6RawDp  *__restrict__ d_l2_recs,
+    uint32_t                       bkt_mask,
+    uint32_t                       allow_insert,
+    Glv6Fe256        *__restrict__ d_batch_xmin,
+    uint32_t         *__restrict__ d_batch_bkt,
+    uint32_t         *__restrict__ d_batch_tag,
+    uint32_t         *__restrict__ d_batch_prev_cnt,
+    uint32_t         *__restrict__ d_batch_slot,
+    Glv6HostRing     *__restrict__ d_host_ring,
+    Glv6L2Ctrl       *__restrict__ d_ctrl
+) {
+    uint32_t n_dp = d_dp_ring->count;
+    if (n_dp > GLV6_CUDA_DP_RING_CAP) n_dp = GLV6_CUDA_DP_RING_CAP;
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_ctrl->n_dp = n_dp;
+    }
+    if (n_dp == 0u) return;
+
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = tid; idx < n_dp; idx += stride) {
+        const Glv6Fe256 rx     = d_dp_ring->recs[idx].x;
+        const uint32_t  a_star = glv6_solinas_glv3_argmin_dev(rx, nullptr);
+        Glv6Fe256       xmin   = glv6_apply_beta_pow_dev(rx, a_star);
+        glv6_dev_fe_norm_inplace(xmin);
+
+        const uint64_t h        = glv6_dp_hash_xmin_dev(xmin);
+        const uint32_t b        = (uint32_t)(h & (uint64_t)bkt_mask);
+        const uint32_t tag      = (uint32_t)(h >> 32) | 1u;
+        const uint32_t prev_cnt = __ldg(d_l2_cnt + b);
+
+        /* Load entire 64-byte L2 bucket (16 x 32-bit micro-tags) via 4 x 128-bit __ldg */
+        const ulonglong2 *bkt_ptr = d_l2_tags + ((size_t)b << 2);
+        const ulonglong2 v0 = __ldg(bkt_ptr + 0);
+        const ulonglong2 v1 = __ldg(bkt_ptr + 1);
+        const ulonglong2 v2 = __ldg(bkt_ptr + 2);
+        const ulonglong2 v3 = __ldg(bkt_ptr + 3);
+
+        /* Register-only 16-slot match mask (empty slots == 0u, stored tags have | 1u != 0u) */
+        uint32_t mm = 0u;
+        mm |= ((uint32_t)v0.x == tag)         ? (1u << 0)  : 0u;
+        mm |= ((uint32_t)(v0.x >> 32) == tag) ? (1u << 1)  : 0u;
+        mm |= ((uint32_t)v0.y == tag)         ? (1u << 2)  : 0u;
+        mm |= ((uint32_t)(v0.y >> 32) == tag) ? (1u << 3)  : 0u;
+        mm |= ((uint32_t)v1.x == tag)         ? (1u << 4)  : 0u;
+        mm |= ((uint32_t)(v1.x >> 32) == tag) ? (1u << 5)  : 0u;
+        mm |= ((uint32_t)v1.y == tag)         ? (1u << 6)  : 0u;
+        mm |= ((uint32_t)(v1.y >> 32) == tag) ? (1u << 7)  : 0u;
+        mm |= ((uint32_t)v2.x == tag)         ? (1u << 8)  : 0u;
+        mm |= ((uint32_t)(v2.x >> 32) == tag) ? (1u << 9)  : 0u;
+        mm |= ((uint32_t)v2.y == tag)         ? (1u << 10) : 0u;
+        mm |= ((uint32_t)(v2.y >> 32) == tag) ? (1u << 11) : 0u;
+        mm |= ((uint32_t)v3.x == tag)         ? (1u << 12) : 0u;
+        mm |= ((uint32_t)(v3.x >> 32) == tag) ? (1u << 13) : 0u;
+        mm |= ((uint32_t)v3.y == tag)         ? (1u << 14) : 0u;
+        mm |= ((uint32_t)(v3.y >> 32) == tag) ? (1u << 15) : 0u;
+
+        bool hit = false;
+        if (__builtin_expect(mm != 0u, 0)) {
+            const size_t base = (size_t)b * GLV6_L2_BKT_SLOTS;
+            while (mm != 0u) {
+                const uint32_t s = (uint32_t)(__ffs((int)mm) - 1);
+                mm &= mm - 1u;
+                if (glv6_dev_fe_eq_u32(xmin, d_l2_xmin[base + s])) {
+                    const Glv6RawDp stored = d_l2_recs[base + s];
+                    const Glv6RawDp raw    = d_dp_ring->recs[idx];
+                    /* Provably fruitless duplicate check (identical canonical cb => db == 0 mod r):
+                     * Case 1: identical (x, y, wb); Case 2: negated (x, -y, -wb mod n). */
+                    bool same_x = glv6_dev_fe_eq_u32(raw.x, stored.x);
+                    bool fruitless = false;
+                    if (same_x) {
+                        if (glv6_dev_fe_eq_u32(raw.y, stored.y)) {
+                            fruitless = glv6_dev_fe_eq_u32(raw.wb, stored.wb);
+                        } else {
+                            fruitless = glv6_dev_fe_eq_u32(raw.wb, glv6_dev_sc256_neg(stored.wb));
+                        }
+                    }
+                    if (!fruitless) {
+                        uint32_t pos = atomicAdd(&d_ctrl->host_cnt, 2u);
+                        if (pos + 1u < GLV6_HOST_RING_CAP) {
+                            d_host_ring->recs[pos]      = stored;
+                            d_host_ring->recs[pos + 1u] = raw;
+                        }
+                    }
+                    d_batch_slot[idx] = 0xFFFFFFFEu; /* handled (dropped if fruitless, emitted if valid) */
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) continue;
+
+        if (!allow_insert || prev_cnt >= GLV6_L2_BKT_SLOTS) {
+            /* Bucket overflowed or L2 table saturated: forward losslessly to host shard table */
+            uint32_t pos = atomicAdd(&d_ctrl->host_cnt, 1u);
+            if (pos < GLV6_HOST_RING_CAP) {
+                d_host_ring->recs[pos] = d_dp_ring->recs[idx];
+            }
+            d_batch_prev_cnt[idx] = prev_cnt;
+            d_batch_slot[idx]     = 0xFFFFFFFDu;
+            continue;
+        }
+
+        d_batch_xmin[idx]     = xmin;
+        d_batch_bkt[idx]      = b;
+        d_batch_tag[idx]      = tag;
+        d_batch_prev_cnt[idx] = prev_cnt;
+        d_batch_slot[idx]     = 0xFFFFFFFFu; /* ready for Pass 2 L2 insert */
+    }
+}
+
+/* Pass 2: Lock-free atomic slot claim & L2 tag publish (overflow spills losslessly to host) */
+__global__ void k_glv6_l2_insert(
+    const Glv6DpRing *__restrict__ d_dp_ring,
+    ulonglong2       *__restrict__ d_l2_tags,
+    uint32_t         *__restrict__ d_l2_cnt,
+    Glv6Fe256        *__restrict__ d_l2_xmin,
+    Glv6RawDp        *__restrict__ d_l2_recs,
+    const Glv6Fe256  *__restrict__ d_batch_xmin,
+    const uint32_t   *__restrict__ d_batch_bkt,
+    const uint32_t   *__restrict__ d_batch_tag,
+    const uint32_t   *__restrict__ d_batch_prev_cnt,
+    uint32_t         *__restrict__ d_batch_slot,
+    Glv6HostRing     *__restrict__ d_host_ring,
+    Glv6L2Ctrl       *__restrict__ d_ctrl
+) {
+    const uint32_t n_dp = d_ctrl->n_dp;
+    if (n_dp == 0u) return;
+
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = tid; idx < n_dp; idx += stride) {
+        if (d_batch_slot[idx] != 0xFFFFFFFFu) continue;
+
+        const uint32_t b        = d_batch_bkt[idx];
+        const uint32_t tag      = d_batch_tag[idx];
+        const uint32_t prev_cnt = d_batch_prev_cnt[idx];
+        const uint32_t s        = atomicAdd(&d_l2_cnt[b], 1u);
+
+        if (s < GLV6_L2_BKT_SLOTS) {
+            const size_t pos = (size_t)b * GLV6_L2_BKT_SLOTS + s;
+            d_l2_recs[pos] = d_dp_ring->recs[idx];
+            d_l2_xmin[pos] = d_batch_xmin[idx];
+            ((uint32_t *)d_l2_tags)[pos] = tag;
+            d_batch_slot[idx] = s;
+            atomicAdd(&d_ctrl->l2_ins_cnt, 1u);
+            if (s > prev_cnt) {
+                d_ctrl->same_bkt_flag = 1u;
+            }
+        } else {
+            uint32_t hpos = atomicAdd(&d_ctrl->host_cnt, 1u);
+            if (hpos < GLV6_HOST_RING_CAP) {
+                d_host_ring->recs[hpos] = d_dp_ring->recs[idx];
+            }
+            d_batch_slot[idx] = 0xFFFFFFFDu;
+            if (prev_cnt < GLV6_L2_BKT_SLOTS) {
+                d_ctrl->same_bkt_flag = 1u;
+            }
+        }
+    }
+}
+
+/* Pass 3: GPU-side steps snapshot, ring reset, and rare same-slice same-bucket cross-check */
+__global__ void k_glv6_l2_same_batch_check(
+    Glv6DpRing                 *__restrict__ d_dp_ring,
+    const unsigned long long   *__restrict__ d_steps_total,
+    const Glv6Fe256            *__restrict__ d_l2_xmin,
+    const Glv6RawDp            *__restrict__ d_l2_recs,
+    const Glv6Fe256            *__restrict__ d_batch_xmin,
+    const uint32_t             *__restrict__ d_batch_bkt,
+    const uint32_t             *__restrict__ d_batch_prev_cnt,
+    const uint32_t             *__restrict__ d_batch_slot,
+    Glv6HostRing               *__restrict__ d_host_ring,
+    Glv6L2Ctrl                 *__restrict__ d_ctrl
+) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_ctrl->steps_total = *d_steps_total;
+        d_dp_ring->count    = 0u;
+    }
+    if (d_ctrl->same_bkt_flag == 0u) return;
+
+    const uint32_t n_dp   = d_ctrl->n_dp;
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t idx = tid; idx < n_dp; idx += stride) {
+        const uint32_t slot = d_batch_slot[idx];
+        if (slot == 0xFFFFFFFEu) continue;
+        const uint32_t prev_cnt = d_batch_prev_cnt[idx];
+        if (prev_cnt >= GLV6_L2_BKT_SLOTS) continue;
+
+        const uint32_t end_s = (slot < GLV6_L2_BKT_SLOTS) ? slot : GLV6_L2_BKT_SLOTS;
+        if (end_s <= prev_cnt) continue;
+
+        const uint32_t  b    = d_batch_bkt[idx];
+        const Glv6Fe256 xmin = d_batch_xmin[idx];
+        const size_t    base = (size_t)b * GLV6_L2_BKT_SLOTS;
+        for (uint32_t k = prev_cnt; k < end_s; ++k) {
+            if (glv6_dev_fe_eq_u32(xmin, d_l2_xmin[base + k])) {
+                const Glv6RawDp stored = d_l2_recs[base + k];
+                const Glv6RawDp raw    = d_dp_ring->recs[idx];
+                bool same_x = glv6_dev_fe_eq_u32(raw.x, stored.x);
+                bool fruitless = false;
+                if (same_x) {
+                    if (glv6_dev_fe_eq_u32(raw.y, stored.y)) {
+                        fruitless = glv6_dev_fe_eq_u32(raw.wb, stored.wb);
+                    } else {
+                        fruitless = glv6_dev_fe_eq_u32(raw.wb, glv6_dev_sc256_neg(stored.wb));
+                    }
+                }
+                if (!fruitless) {
+                    uint32_t hpos = atomicAdd(&d_ctrl->host_cnt, 2u);
+                    if (hpos + 1u < GLV6_HOST_RING_CAP) {
+                        d_host_ring->recs[hpos]      = stored;
+                        d_host_ring->recs[hpos + 1u] = raw;
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 /* ==================== Host-Side Multi-GPU Driver & Sharded DP Table ==================== */
 
 static double glv6_cuda_now_ms() {
@@ -2190,6 +2452,7 @@ struct Glv6GpuWorkerArg {
     uint32_t       global_offset;
     uint64_t       steps_done;
     double         walk_ms;
+    bool           use_l2_filter;
     bool           ok;
     char           error_msg[256];
     char           gpu_name[64];
@@ -2221,6 +2484,25 @@ static void glv6_cuda_worker(Glv6GpuWorkerArg *warg) {
     Glv6AffNoInf   *d_win_q        = nullptr;
     uint32_t       *d_stop_flag    = nullptr;
     unsigned long long *d_steps_total = nullptr;
+
+    /* Lossless L2-resident 16B ulonglong2 bucket pre-filter buffers (single-GPU solve fast path) */
+    bool            l2_active       = false;
+    uint32_t        l2_s_bits       = 0u;
+    uint32_t        l2_bkt_mask     = 0u;
+    uint64_t        l2_slot_cap     = 0ULL;
+    uint64_t        l2_filled       = 0ULL;
+    ulonglong2     *d_l2_tags       = nullptr;
+    uint32_t       *d_l2_cnt        = nullptr;
+    Glv6Fe256      *d_l2_xmin       = nullptr;
+    Glv6RawDp      *d_l2_recs       = nullptr;
+    Glv6Fe256      *d_batch_xmin    = nullptr;
+    uint32_t       *d_batch_bkt     = nullptr;
+    uint32_t       *d_batch_tag     = nullptr;
+    uint32_t       *d_batch_prev    = nullptr;
+    uint32_t       *d_batch_slot    = nullptr;
+    Glv6HostRing   *d_host_ring     = nullptr;
+    Glv6L2Ctrl     *d_l2_ctrl       = nullptr;
+    Glv6L2Ctrl     *h_l2_ctrl       = nullptr;
 
     bool            use_wd         = false;
     bool            enforce_duty   = false;
@@ -2327,7 +2609,7 @@ static void glv6_cuda_worker(Glv6GpuWorkerArg *warg) {
     GLV6_CUDA_CHECK(cudaMalloc(&d_spawn_steps, (size_t)active_walkers * sizeof(uint32_t)));
     GLV6_CUDA_CHECK(cudaMalloc(&d_dp_ring,     sizeof(Glv6DpRing)));
     GLV6_CUDA_CHECK(cudaMemset(d_dp_ring, 0, sizeof(uint32_t)));
-    GLV6_CUDA_CHECK(cudaHostAlloc(&h_dp_buf, GLV6_CUDA_DP_RING_CAP * sizeof(Glv6RawDp), cudaHostAllocDefault));
+    GLV6_CUDA_CHECK(cudaHostAlloc(&h_dp_buf, GLV6_HOST_RING_CAP * sizeof(Glv6RawDp), cudaHostAllocDefault));
     GLV6_CUDA_CHECK(cudaMalloc(&d_respawn_cnt, sizeof(uint32_t)));
     GLV6_CUDA_CHECK(cudaMemset(d_respawn_cnt, 0, sizeof(uint32_t)));
     GLV6_CUDA_CHECK(cudaMalloc(&d_respawn_ids, (size_t)active_walkers * sizeof(uint32_t)));
@@ -2338,6 +2620,73 @@ static void glv6_cuda_worker(Glv6GpuWorkerArg *warg) {
     GLV6_CUDA_CHECK(cudaMemset(d_stop_flag, 0, sizeof(uint32_t)));
     GLV6_CUDA_CHECK(cudaMalloc(&d_steps_total, sizeof(unsigned long long)));
     GLV6_CUDA_CHECK(cudaMemset(d_steps_total, 0, sizeof(unsigned long long)));
+
+    /* Auto-size lossless L2-resident 16B ulonglong2 bucket pre-filter (<= 50% L2, <= 12.5% free VRAM) */
+    if (warg->use_l2_filter && !cfg->bench_only) {
+        size_t free_vram = 0u, total_vram = 0u;
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+            size_t l2_bytes = (prop.l2CacheSize > 0) ? (size_t)prop.l2CacheSize : (2u << 20);
+            size_t vram_cap = free_vram / 8u;
+            if (vram_cap > (512ULL << 20)) vram_cap = (512ULL << 20);
+            uint32_t s_try = 18u;
+            while (s_try >= 12u) {
+                size_t nb        = (size_t)1u << s_try;
+                size_t tag_bytes = nb * GLV6_L2_BKT_VEC * sizeof(ulonglong2);
+                size_t all_bytes = tag_bytes + nb * sizeof(uint32_t)
+                                 + nb * GLV6_L2_BKT_SLOTS * (sizeof(Glv6Fe256) + sizeof(Glv6RawDp))
+                                 + sizeof(Glv6HostRing)
+                                 + (size_t)GLV6_CUDA_DP_RING_CAP * (sizeof(Glv6Fe256) + 4u * sizeof(uint32_t));
+                if (tag_bytes <= (l2_bytes / 2u) && all_bytes <= vram_cap) break;
+                --s_try;
+            }
+            if (s_try >= 12u) {
+                const size_t nb = (size_t)1u << s_try;
+                cudaError_t e1  = cudaMalloc(&d_l2_tags,       nb * GLV6_L2_BKT_VEC * sizeof(ulonglong2));
+                cudaError_t e2  = (e1 == cudaSuccess) ? cudaMalloc(&d_l2_cnt,        nb * sizeof(uint32_t)) : e1;
+                cudaError_t e3  = (e2 == cudaSuccess) ? cudaMalloc(&d_l2_xmin,       nb * GLV6_L2_BKT_SLOTS * sizeof(Glv6Fe256)) : e2;
+                cudaError_t e4  = (e3 == cudaSuccess) ? cudaMalloc(&d_l2_recs,       nb * GLV6_L2_BKT_SLOTS * sizeof(Glv6RawDp)) : e3;
+                cudaError_t e5  = (e4 == cudaSuccess) ? cudaMalloc(&d_batch_xmin,    GLV6_CUDA_DP_RING_CAP * sizeof(Glv6Fe256)) : e4;
+                cudaError_t e6  = (e5 == cudaSuccess) ? cudaMalloc(&d_batch_bkt,     GLV6_CUDA_DP_RING_CAP * sizeof(uint32_t)) : e5;
+                cudaError_t e7  = (e6 == cudaSuccess) ? cudaMalloc(&d_batch_tag,     GLV6_CUDA_DP_RING_CAP * sizeof(uint32_t)) : e6;
+                cudaError_t e8  = (e7 == cudaSuccess) ? cudaMalloc(&d_batch_prev,    GLV6_CUDA_DP_RING_CAP * sizeof(uint32_t)) : e7;
+                cudaError_t e9  = (e8 == cudaSuccess) ? cudaMalloc(&d_batch_slot,    GLV6_CUDA_DP_RING_CAP * sizeof(uint32_t)) : e8;
+                cudaError_t e10 = (e9 == cudaSuccess) ? cudaMalloc(&d_host_ring,     sizeof(Glv6HostRing)) : e9;
+                cudaError_t e11 = (e10 == cudaSuccess) ? cudaMalloc(&d_l2_ctrl,      sizeof(Glv6L2Ctrl)) : e10;
+                cudaError_t e12 = (e11 == cudaSuccess) ? cudaHostAlloc(&h_l2_ctrl,   sizeof(Glv6L2Ctrl), cudaHostAllocDefault) : e11;
+                if (e12 == cudaSuccess) {
+                    GLV6_CUDA_CHECK(cudaMemset(d_l2_tags, 0, nb * GLV6_L2_BKT_VEC * sizeof(ulonglong2)));
+                    GLV6_CUDA_CHECK(cudaMemset(d_l2_cnt,  0, nb * sizeof(uint32_t)));
+                    GLV6_CUDA_CHECK(cudaMemset(d_l2_ctrl, 0, sizeof(Glv6L2Ctrl)));
+                    l2_active   = true;
+                    l2_s_bits   = s_try;
+                    l2_bkt_mask = (uint32_t)(nb - 1u);
+                    l2_slot_cap = (uint64_t)nb * (uint64_t)GLV6_L2_BKT_SLOTS;
+                    if (!cfg->quiet) {
+                        printf("[glv6:gpu%d] Lossless L2 ulonglong2 DP pre-filter: S=%u (%zu buckets, %.2f MiB L2 tags / %.1f MiB L2, %zu slots + host spillover)\n",
+                               dev_id, l2_s_bits, nb,
+                               (double)(nb * GLV6_L2_BKT_VEC * sizeof(ulonglong2)) / (1024.0 * 1024.0),
+                               (double)l2_bytes / (1024.0 * 1024.0),
+                               nb * (size_t)GLV6_L2_BKT_SLOTS);
+                        fflush(stdout);
+                    }
+                } else {
+                    if (d_l2_tags)    { cudaFree(d_l2_tags);    d_l2_tags = nullptr; }
+                    if (d_l2_cnt)     { cudaFree(d_l2_cnt);     d_l2_cnt = nullptr; }
+                    if (d_l2_xmin)    { cudaFree(d_l2_xmin);    d_l2_xmin = nullptr; }
+                    if (d_l2_recs)    { cudaFree(d_l2_recs);    d_l2_recs = nullptr; }
+                    if (d_batch_xmin) { cudaFree(d_batch_xmin); d_batch_xmin = nullptr; }
+                    if (d_batch_bkt)  { cudaFree(d_batch_bkt);  d_batch_bkt = nullptr; }
+                    if (d_batch_tag)  { cudaFree(d_batch_tag);  d_batch_tag = nullptr; }
+                    if (d_batch_prev) { cudaFree(d_batch_prev); d_batch_prev = nullptr; }
+                    if (d_batch_slot) { cudaFree(d_batch_slot); d_batch_slot = nullptr; }
+                    if (d_host_ring)  { cudaFree(d_host_ring);  d_host_ring = nullptr; }
+                    if (d_l2_ctrl)    { cudaFree(d_l2_ctrl);    d_l2_ctrl = nullptr; }
+                    if (h_l2_ctrl)    { cudaFreeHost(h_l2_ctrl); h_l2_ctrl = nullptr; }
+                    cudaGetLastError(); /* clear sticky alloc error; fall back cleanly to host ring */
+                }
+            }
+        }
+    }
 
     /* Spawn initial walkers */
     if (cfg->eisenstein_bits > 0u && active_walkers <= 2048u) {
@@ -2439,34 +2788,88 @@ static void glv6_cuda_worker(Glv6GpuWorkerArg *warg) {
         }
 
         double slice_t0 = glv6_cuda_now_ms();
-        k_glv6_walk<<<n_blocks, GLV6_CUDA_DEF_THR>>>(
-            d_walkers_u4, d_hist_tags, d_hist_meta, d_spawn_steps,
-            active_walkers, steps_now, d_dp_ring, d_respawn_cnt, d_respawn_ids,
-            d_stop_flag, d_steps_total
-        );
-        GLV6_CUDA_CHECK(cudaGetLastError());
-        GLV6_CUDA_CHECK(cudaDeviceSynchronize());
-        double slice_ms = glv6_cuda_now_ms() - slice_t0;
-
         unsigned long long dev_steps = 0ULL;
-        GLV6_CUDA_CHECK(cudaMemcpy(&dev_steps, d_steps_total, sizeof(dev_steps), cudaMemcpyDeviceToHost));
-        uint64_t delta_steps = (uint64_t)dev_steps - gpu_steps;
-        gpu_steps = (uint64_t)dev_steps;
-        ctx->total_steps.fetch_add(delta_steps, std::memory_order_relaxed);
+        double slice_ms = 0.0;
 
-        /* Drain DP ring buffer and check collisions */
-        if (!cfg->bench_only) {
-            uint32_t dp_cnt = 0u;
-            GLV6_CUDA_CHECK(cudaMemcpy(&dp_cnt, &d_dp_ring->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            if (dp_cnt > 0u) {
-                uint32_t n_copy = (dp_cnt > GLV6_CUDA_DP_RING_CAP) ? GLV6_CUDA_DP_RING_CAP : dp_cnt;
-                GLV6_CUDA_CHECK(cudaMemcpy(h_dp_buf, d_dp_ring->recs,
-                                           (size_t)n_copy * sizeof(Glv6RawDp),
+        if (l2_active && !cfg->bench_only) {
+            /* Single-sync GPU pipeline: walk + 2.5-pass L2 ulonglong2 filter + ring reset + 24B D2H */
+            const uint32_t f_thr = 128u;
+            const uint32_t f_blk = (prop.multiProcessorCount > 0) ? (uint32_t)prop.multiProcessorCount : 32u;
+            const uint32_t allow_ins = (l2_filled < (l2_slot_cap * 3ULL) / 4ULL) ? 1u : 0u;
+
+            GLV6_CUDA_CHECK(cudaMemsetAsync(d_l2_ctrl, 0, sizeof(Glv6L2Ctrl), 0));
+            k_glv6_walk<<<n_blocks, GLV6_CUDA_DEF_THR>>>(
+                d_walkers_u4, d_hist_tags, d_hist_meta, d_spawn_steps,
+                active_walkers, steps_now, d_dp_ring, d_respawn_cnt, d_respawn_ids,
+                d_stop_flag, d_steps_total
+            );
+            k_glv6_l2_probe<<<f_blk, f_thr>>>(
+                d_dp_ring, d_l2_tags, d_l2_cnt, d_l2_xmin, d_l2_recs,
+                l2_bkt_mask, allow_ins, d_batch_xmin, d_batch_bkt, d_batch_tag,
+                d_batch_prev, d_batch_slot, d_host_ring, d_l2_ctrl
+            );
+            if (allow_ins != 0u) {
+                k_glv6_l2_insert<<<f_blk, f_thr>>>(
+                    d_dp_ring, d_l2_tags, d_l2_cnt, d_l2_xmin, d_l2_recs,
+                    d_batch_xmin, d_batch_bkt, d_batch_tag, d_batch_prev, d_batch_slot,
+                    d_host_ring, d_l2_ctrl
+                );
+            }
+            k_glv6_l2_same_batch_check<<<f_blk, f_thr>>>(
+                d_dp_ring, d_steps_total, d_l2_xmin, d_l2_recs,
+                d_batch_xmin, d_batch_bkt, d_batch_prev, d_batch_slot, d_host_ring, d_l2_ctrl
+            );
+            GLV6_CUDA_CHECK(cudaGetLastError());
+            GLV6_CUDA_CHECK(cudaMemcpy(h_l2_ctrl, d_l2_ctrl, sizeof(Glv6L2Ctrl), cudaMemcpyDeviceToHost));
+            slice_ms  = glv6_cuda_now_ms() - slice_t0;
+            dev_steps = h_l2_ctrl->steps_total;
+
+            uint64_t delta_steps = (uint64_t)dev_steps - gpu_steps;
+            gpu_steps = (uint64_t)dev_steps;
+            ctx->total_steps.fetch_add(delta_steps, std::memory_order_relaxed);
+
+            if (h_l2_ctrl->l2_ins_cnt > 0u) {
+                l2_filled += (uint64_t)h_l2_ctrl->l2_ins_cnt;
+                ctx->total_dps.fetch_add((uint64_t)h_l2_ctrl->l2_ins_cnt, std::memory_order_relaxed);
+            }
+            if (h_l2_ctrl->host_cnt > 0u) {
+                uint32_t n_host = (h_l2_ctrl->host_cnt > GLV6_HOST_RING_CAP) ? GLV6_HOST_RING_CAP : h_l2_ctrl->host_cnt;
+                GLV6_CUDA_CHECK(cudaMemcpy(h_dp_buf, d_host_ring->recs,
+                                           (size_t)n_host * sizeof(Glv6RawDp),
                                            cudaMemcpyDeviceToHost));
-                GLV6_CUDA_CHECK(cudaMemset(&d_dp_ring->count, 0, sizeof(uint32_t)));
-                for (uint32_t i = 0u; i < n_copy; ++i) {
+                for (uint32_t i = 0u; i < n_host; ++i) {
                     glv6_dp_process_raw(ctx, &h_dp_buf[i]);
                     if (ctx->solved.load(std::memory_order_relaxed)) break;
+                }
+            }
+        } else {
+            k_glv6_walk<<<n_blocks, GLV6_CUDA_DEF_THR>>>(
+                d_walkers_u4, d_hist_tags, d_hist_meta, d_spawn_steps,
+                active_walkers, steps_now, d_dp_ring, d_respawn_cnt, d_respawn_ids,
+                d_stop_flag, d_steps_total
+            );
+            GLV6_CUDA_CHECK(cudaGetLastError());
+            GLV6_CUDA_CHECK(cudaDeviceSynchronize());
+            slice_ms = glv6_cuda_now_ms() - slice_t0;
+
+            GLV6_CUDA_CHECK(cudaMemcpy(&dev_steps, d_steps_total, sizeof(dev_steps), cudaMemcpyDeviceToHost));
+            uint64_t delta_steps = (uint64_t)dev_steps - gpu_steps;
+            gpu_steps = (uint64_t)dev_steps;
+            ctx->total_steps.fetch_add(delta_steps, std::memory_order_relaxed);
+
+            if (!cfg->bench_only) {
+                uint32_t dp_cnt = 0u;
+                GLV6_CUDA_CHECK(cudaMemcpy(&dp_cnt, &d_dp_ring->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                if (dp_cnt > 0u) {
+                    uint32_t n_copy = (dp_cnt > GLV6_CUDA_DP_RING_CAP) ? GLV6_CUDA_DP_RING_CAP : dp_cnt;
+                    GLV6_CUDA_CHECK(cudaMemcpy(h_dp_buf, d_dp_ring->recs,
+                                               (size_t)n_copy * sizeof(Glv6RawDp),
+                                               cudaMemcpyDeviceToHost));
+                    GLV6_CUDA_CHECK(cudaMemset(&d_dp_ring->count, 0, sizeof(uint32_t)));
+                    for (uint32_t i = 0u; i < n_copy; ++i) {
+                        glv6_dp_process_raw(ctx, &h_dp_buf[i]);
+                        if (ctx->solved.load(std::memory_order_relaxed)) break;
+                    }
                 }
             }
         }
@@ -2569,8 +2972,20 @@ cleanup:
     if (h_respawn_ids)  cudaFreeHost(h_respawn_ids);
     if (d_spawn_items)  cudaFree(d_spawn_items);
     if (h_spawn_items)  cudaFreeHost(h_spawn_items);
-    if (d_stop_flag)    cudaFree(d_stop_flag);
-    if (d_steps_total)  cudaFree(d_steps_total);
+    if (d_stop_flag)     cudaFree(d_stop_flag);
+    if (d_steps_total)   cudaFree(d_steps_total);
+    if (d_l2_tags)       cudaFree(d_l2_tags);
+    if (d_l2_cnt)        cudaFree(d_l2_cnt);
+    if (d_l2_xmin)       cudaFree(d_l2_xmin);
+    if (d_l2_recs)       cudaFree(d_l2_recs);
+    if (d_batch_xmin)    cudaFree(d_batch_xmin);
+    if (d_batch_bkt)     cudaFree(d_batch_bkt);
+    if (d_batch_tag)     cudaFree(d_batch_tag);
+    if (d_batch_prev)    cudaFree(d_batch_prev);
+    if (d_batch_slot)    cudaFree(d_batch_slot);
+    if (d_host_ring)     cudaFree(d_host_ring);
+    if (d_l2_ctrl)       cudaFree(d_l2_ctrl);
+    if (h_l2_ctrl)       cudaFreeHost(h_l2_ctrl);
 }
 
 static void glv6_persist_found_key_cuda(const char *path, const glv6_result_t *res) {
@@ -2666,12 +3081,15 @@ extern "C" bool glv6_solve_cuda(const glv6_config_t *cfg, glv6_result_t *out) {
             return false;
         }
         uint32_t nb = glv6_pick_gpu_blocks(cfg, &prop, n_sel);
+        const char *l2_env = getenv("BTCROO_GLV6_L2_FILTER");
+        bool allow_l2 = (n_sel == 1 && !cfg->bench_only && !(l2_env && l2_env[0] == '0' && l2_env[1] == '\0'));
         wargs[g].shared        = &ctx;
         wargs[g].dev_id        = sel_devs[g];
         wargs[g].n_blocks      = nb;
         wargs[g].global_offset = total_walkers;
         wargs[g].steps_done    = 0ULL;
         wargs[g].walk_ms       = 0.0;
+        wargs[g].use_l2_filter = allow_l2;
         wargs[g].ok            = false;
         wargs[g].error_msg[0]  = '\0';
         snprintf(wargs[g].gpu_name, sizeof(wargs[g].gpu_name), "%.63s", prop.name);
