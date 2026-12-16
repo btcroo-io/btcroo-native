@@ -235,6 +235,102 @@ CK_DEFINE_FE_COMMON(bmi2, __attribute__((target("bmi2,adx"))))
 #define ck_fe_add  ck_fe_add_base
 #define ck_fe_sub  ck_fe_sub_base
 #define ck_fe_neg  ck_fe_neg_base
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+static CK_INLINE ck_fe64_t ck_fe_norm(ck_fe64_t r) {
+    if (CK_LIKELY((r.v[3] & r.v[2] & r.v[1]) != ~0ULL || r.v[0] < CK_SECP_P0)) {
+        return r;
+    }
+    ck_fe64_t out = {{ r.v[0] - CK_SECP_P0, 0ULL, 0ULL, 0ULL }};
+    return out;
+}
+
+static CK_INLINE ck_fe64_t ck_fe_add(ck_fe64_t a, ck_fe64_t b) {
+    ck_fe64_t out;
+    uint64_t adj;
+    const uint64_t c64 = CK_SECP_C64;
+    __asm__ (
+        "adds  %[r0], %[a0], %[b0]\n\t"
+        "adcs  %[r1], %[a1], %[b1]\n\t"
+        "adcs  %[r2], %[a2], %[b2]\n\t"
+        "adcs  %[r3], %[a3], %[b3]\n\t"
+        "csel  %[adj], %[c64], xzr, cs\n\t"
+        "adds  %[r0], %[r0], %[adj]\n\t"
+        "adcs  %[r1], %[r1], xzr\n\t"
+        "adcs  %[r2], %[r2], xzr\n\t"
+        "adcs  %[r3], %[r3], xzr\n\t"
+        "csel  %[adj], %[c64], xzr, cs\n\t"
+        "adds  %[r0], %[r0], %[adj]\n\t"
+        "adc   %[r1], %[r1], xzr\n\t"
+        : [r0]"=&r"(out.v[0]), [r1]"=&r"(out.v[1]),
+          [r2]"=&r"(out.v[2]), [r3]"=&r"(out.v[3]),
+          [adj]"=&r"(adj)
+        : [a0]"r"(a.v[0]), [a1]"r"(a.v[1]), [a2]"r"(a.v[2]), [a3]"r"(a.v[3]),
+          [b0]"r"(b.v[0]), [b1]"r"(b.v[1]), [b2]"r"(b.v[2]), [b3]"r"(b.v[3]),
+          [c64]"r"(c64)
+        : "cc"
+    );
+    return ck_fe_norm(out);
+}
+
+static CK_INLINE ck_fe64_t ck_fe_sub(ck_fe64_t a, ck_fe64_t b) {
+    ck_fe64_t out;
+    uint64_t adj;
+    const uint64_t c64 = CK_SECP_C64;
+    __asm__ (
+        "subs  %[r0], %[a0], %[b0]\n\t"
+        "sbcs  %[r1], %[a1], %[b1]\n\t"
+        "sbcs  %[r2], %[a2], %[b2]\n\t"
+        "sbcs  %[r3], %[a3], %[b3]\n\t"
+        "csel  %[adj], %[c64], xzr, cc\n\t"
+        "subs  %[r0], %[r0], %[adj]\n\t"
+        "sbcs  %[r1], %[r1], xzr\n\t"
+        "sbcs  %[r2], %[r2], xzr\n\t"
+        "sbcs  %[r3], %[r3], xzr\n\t"
+        "csel  %[adj], %[c64], xzr, cc\n\t"
+        "subs  %[r0], %[r0], %[adj]\n\t"
+        "sbcs  %[r1], %[r1], xzr\n\t"
+        "sbcs  %[r2], %[r2], xzr\n\t"
+        "sbc   %[r3], %[r3], xzr\n\t"
+        : [r0]"=&r"(out.v[0]), [r1]"=&r"(out.v[1]),
+          [r2]"=&r"(out.v[2]), [r3]"=&r"(out.v[3]),
+          [adj]"=&r"(adj)
+        : [a0]"r"(a.v[0]), [a1]"r"(a.v[1]), [a2]"r"(a.v[2]), [a3]"r"(a.v[3]),
+          [b0]"r"(b.v[0]), [b1]"r"(b.v[1]), [b2]"r"(b.v[2]), [b3]"r"(b.v[3]),
+          [c64]"r"(c64)
+        : "cc"
+    );
+    return ck_fe_norm(out);
+}
+
+static CK_INLINE ck_fe64_t ck_fe_neg_nz_norm(ck_fe64_t a) {
+    ck_fe64_t out;
+    const uint64_t p0 = CK_SECP_P0;
+    const uint64_t m1 = ~0ULL;
+    __asm__ (
+        "subs  %[r0], %[p0], %[a0]\n\t"
+        "sbcs  %[r1], %[m1], %[a1]\n\t"
+        "sbcs  %[r2], %[m1], %[a2]\n\t"
+        "sbc   %[r3], %[m1], %[a3]\n\t"
+        : [r0]"=&r"(out.v[0]), [r1]"=&r"(out.v[1]),
+          [r2]"=&r"(out.v[2]), [r3]"=&r"(out.v[3])
+        : [a0]"r"(a.v[0]), [a1]"r"(a.v[1]), [a2]"r"(a.v[2]), [a3]"r"(a.v[3]),
+          [p0]"r"(p0), [m1]"r"(m1)
+        : "cc"
+    );
+    return out;
+}
+
+static CK_INLINE ck_fe64_t ck_fe_neg(ck_fe64_t a) {
+    a = ck_fe_norm(a);
+    if (ck_fe_is_zero(a)) return a;
+    return ck_fe_neg_nz_norm(a);
+}
+
+#define ck_fe_norm_base        ck_fe_norm
+#define ck_fe_add_base         ck_fe_add
+#define ck_fe_sub_base         ck_fe_sub
+#define ck_fe_neg_base         ck_fe_neg
+#define ck_fe_neg_nz_norm_base ck_fe_neg_nz_norm
 #else
 static CK_INLINE ck_fe64_t ck_fe_norm(ck_fe64_t r) {
     if (CK_LIKELY((r.v[3] & r.v[2] & r.v[1]) != ~0ULL || r.v[0] < CK_SECP_P0)) {
@@ -309,6 +405,186 @@ static CK_INLINE ck_fe64_t ck_fe_neg_nz_norm(ck_fe64_t a) {
 #define ck_fe_neg_nz_norm_base ck_fe_neg_nz_norm
 #endif
 
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define CK_ARM64_REDUCE512_NR_ASM \
+    "mul   %[lo], %[t4], %[c64]\n\t" \
+    "mul   %[hi], %[t5], %[c64]\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adcs  %[t1], %[t1], %[hi]\n\t" \
+    "mul   %[lo], %[t6], %[c64]\n\t" \
+    "mul   %[hi], %[t7], %[c64]\n\t" \
+    "adcs  %[t2], %[t2], %[lo]\n\t" \
+    "adcs  %[t3], %[t3], %[hi]\n\t" \
+    "adc   %[r4], xzr, xzr\n\t" \
+    "umulh %[lo], %[t4], %[c64]\n\t" \
+    "umulh %[hi], %[t5], %[c64]\n\t" \
+    "adds  %[t1], %[t1], %[lo]\n\t" \
+    "adcs  %[t2], %[t2], %[hi]\n\t" \
+    "umulh %[lo], %[t6], %[c64]\n\t" \
+    "umulh %[hi], %[t7], %[c64]\n\t" \
+    "adcs  %[t3], %[t3], %[lo]\n\t" \
+    "adc   %[r4], %[r4], %[hi]\n\t" \
+    "mul   %[lo], %[r4], %[c64]\n\t" \
+    "umulh %[hi], %[r4], %[c64]\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adcs  %[t1], %[t1], %[hi]\n\t" \
+    "adcs  %[t2], %[t2], xzr\n\t" \
+    "adcs  %[t3], %[t3], xzr\n\t" \
+    "csel  %[lo], %[c64], xzr, cs\n\t" \
+    "adds  %[t0], %[t0], %[lo]\n\t" \
+    "adc   %[t1], %[t1], xzr\n\t"
+
+static CK_INLINE ck_fe64_t ck_fe_mul_nr_base(ck_fe64_t a, ck_fe64_t b) {
+    ck_fe64_t out;
+    uint64_t t4, t5, t6, t7, lo, hi, r4;
+    const uint64_t c64 = CK_SECP_C64;
+    __asm__ (
+        "mul   %[t0], %[a0], %[b0]\n\t"
+        "mul   %[t1], %[a0], %[b1]\n\t"
+        "mul   %[t2], %[a0], %[b2]\n\t"
+        "mul   %[t3], %[a0], %[b3]\n\t"
+        "umulh %[lo], %[a0], %[b0]\n\t"
+        "umulh %[hi], %[a0], %[b1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "umulh %[lo], %[a0], %[b2]\n\t"
+        "umulh %[hi], %[a0], %[b3]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adc   %[t4], %[hi], xzr\n\t"
+        "mul   %[lo], %[a1], %[b0]\n\t"
+        "mul   %[hi], %[a1], %[b1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "mul   %[lo], %[a1], %[b2]\n\t"
+        "mul   %[hi], %[a1], %[b3]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adc   %[t5], xzr, xzr\n\t"
+        "umulh %[lo], %[a1], %[b0]\n\t"
+        "umulh %[hi], %[a1], %[b1]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "umulh %[lo], %[a1], %[b2]\n\t"
+        "umulh %[hi], %[a1], %[b3]\n\t"
+        "adcs  %[t4], %[t4], %[lo]\n\t"
+        "adc   %[t5], %[t5], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[b0]\n\t"
+        "mul   %[hi], %[a2], %[b1]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[b2]\n\t"
+        "mul   %[hi], %[a2], %[b3]\n\t"
+        "adcs  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "adc   %[t6], xzr, xzr\n\t"
+        "umulh %[lo], %[a2], %[b0]\n\t"
+        "umulh %[hi], %[a2], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a2], %[b2]\n\t"
+        "umulh %[hi], %[a2], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[t6], %[hi]\n\t"
+        "mul   %[lo], %[a3], %[b0]\n\t"
+        "mul   %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "mul   %[lo], %[a3], %[b2]\n\t"
+        "mul   %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adcs  %[t6], %[t6], %[hi]\n\t"
+        "adc   %[t7], xzr, xzr\n\t"
+        "umulh %[lo], %[a3], %[b0]\n\t"
+        "umulh %[hi], %[a3], %[b1]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "umulh %[lo], %[a3], %[b2]\n\t"
+        "umulh %[hi], %[a3], %[b3]\n\t"
+        "adcs  %[t6], %[t6], %[lo]\n\t"
+        "adc   %[t7], %[t7], %[hi]\n\t"
+        CK_ARM64_REDUCE512_NR_ASM
+        : [t0]"=&r"(out.v[0]), [t1]"=&r"(out.v[1]),
+          [t2]"=&r"(out.v[2]), [t3]"=&r"(out.v[3]),
+          [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [r4]"=&r"(r4)
+        : [a0]"r"(a.v[0]), [a1]"r"(a.v[1]), [a2]"r"(a.v[2]), [a3]"r"(a.v[3]),
+          [b0]"r"(b.v[0]), [b1]"r"(b.v[1]), [b2]"r"(b.v[2]), [b3]"r"(b.v[3]),
+          [c64]"r"(c64)
+        : "cc"
+    );
+    return out;
+}
+
+static CK_INLINE ck_fe64_t ck_fe_mul_base(ck_fe64_t a, ck_fe64_t b) {
+    return ck_fe_norm(ck_fe_mul_nr_base(a, b));
+}
+
+static CK_INLINE ck_fe64_t ck_fe_sqr_nr_base(ck_fe64_t a) {
+    ck_fe64_t out;
+    uint64_t t4, t5, t6, t7, lo, hi, r4;
+    const uint64_t c64 = CK_SECP_C64;
+    __asm__ (
+        "mul   %[t1], %[a0], %[a1]\n\t"
+        "mul   %[t2], %[a0], %[a2]\n\t"
+        "mul   %[t3], %[a0], %[a3]\n\t"
+        "umulh %[lo], %[a0], %[a1]\n\t"
+        "umulh %[hi], %[a0], %[a2]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "umulh %[lo], %[a0], %[a3]\n\t"
+        "adc   %[t4], %[lo], xzr\n\t"
+        "mul   %[lo], %[a1], %[a2]\n\t"
+        "mul   %[hi], %[a1], %[a3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adc   %[t5], xzr, xzr\n\t"
+        "umulh %[lo], %[a1], %[a2]\n\t"
+        "umulh %[hi], %[a1], %[a3]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adc   %[t5], %[t5], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[a3]\n\t"
+        "umulh %[hi], %[a2], %[a3]\n\t"
+        "adds  %[t5], %[t5], %[lo]\n\t"
+        "adc   %[t6], %[hi], xzr\n\t"
+        "adds  %[t1], %[t1], %[t1]\n\t"
+        "adcs  %[t2], %[t2], %[t2]\n\t"
+        "adcs  %[t3], %[t3], %[t3]\n\t"
+        "adcs  %[t4], %[t4], %[t4]\n\t"
+        "adcs  %[t5], %[t5], %[t5]\n\t"
+        "adcs  %[t6], %[t6], %[t6]\n\t"
+        "adc   %[t7], xzr, xzr\n\t"
+        "mul   %[t0], %[a0], %[a0]\n\t"
+        "umulh %[lo], %[a0], %[a0]\n\t"
+        "mul   %[hi], %[a1], %[a1]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "umulh %[lo], %[a1], %[a1]\n\t"
+        "mul   %[hi], %[a2], %[a2]\n\t"
+        "adcs  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "umulh %[lo], %[a2], %[a2]\n\t"
+        "mul   %[hi], %[a3], %[a3]\n\t"
+        "adcs  %[t5], %[t5], %[lo]\n\t"
+        "adcs  %[t6], %[t6], %[hi]\n\t"
+        "umulh %[lo], %[a3], %[a3]\n\t"
+        "adc   %[t7], %[t7], %[lo]\n\t"
+        CK_ARM64_REDUCE512_NR_ASM
+        : [t0]"=&r"(out.v[0]), [t1]"=&r"(out.v[1]),
+          [t2]"=&r"(out.v[2]), [t3]"=&r"(out.v[3]),
+          [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [r4]"=&r"(r4)
+        : [a0]"r"(a.v[0]), [a1]"r"(a.v[1]), [a2]"r"(a.v[2]), [a3]"r"(a.v[3]),
+          [c64]"r"(c64)
+        : "cc"
+    );
+    return out;
+}
+
+static CK_INLINE ck_fe64_t ck_fe_sqr_base(ck_fe64_t a) {
+    return ck_fe_norm(ck_fe_sqr_nr_base(a));
+}
+#undef CK_ARM64_REDUCE512_NR_ASM
+#else
 static CK_INLINE ck_fe64_t ck_fe_reduce512(const uint64_t t[8], bool do_norm) {
     ck_u128_t acc;
     acc  = (ck_u128_t)t[4] * CK_SECP_C64 + t[0]; uint64_t r0 = (uint64_t)acc; acc >>= 64;
@@ -361,7 +637,7 @@ static CK_INLINE ck_fe64_t ck_fe_mul_core_base(ck_fe64_t a, ck_fe64_t b, bool do
 static CK_INLINE ck_fe64_t ck_fe_mul_base(ck_fe64_t a, ck_fe64_t b)    { return ck_fe_mul_core_base(a, b, true); }
 static CK_INLINE ck_fe64_t ck_fe_mul_nr_base(ck_fe64_t a, ck_fe64_t b) { return ck_fe_mul_core_base(a, b, false); }
 
-static CK_INLINE ck_fe64_t ck_fe_sqr_base(ck_fe64_t a) {
+static CK_INLINE ck_fe64_t ck_fe_sqr_core_base(ck_fe64_t a, bool do_norm) {
     uint64_t t[8];
     const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
     ck_u128_t p, c;
@@ -389,71 +665,74 @@ static CK_INLINE ck_fe64_t ck_fe_sqr_base(ck_fe64_t a) {
     p = (ck_u128_t)a3 * a3;
     s = (ck_u128_t)t[6] + (uint64_t)p + c; t[6] = (uint64_t)s; c = s >> 64;
     t[7] = t[7] + (uint64_t)(p >> 64) + (uint64_t)c;
-    return ck_fe_reduce512(t, true);
+    return ck_fe_reduce512(t, do_norm);
 }
+
+static CK_INLINE ck_fe64_t ck_fe_sqr_base(ck_fe64_t a)    { return ck_fe_sqr_core_base(a, true); }
+static CK_INLINE ck_fe64_t ck_fe_sqr_nr_base(ck_fe64_t a) { return ck_fe_sqr_core_base(a, false); }
+#endif
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 static CK_INLINE __attribute__((target("bmi2,adx")))
 ck_fe64_t ck_fe_mul_core_bmi2(ck_fe64_t a, ck_fe64_t b, bool do_norm) {
-    struct { ck_fe64_t a; ck_fe64_t b; } ab = { a, b };
     uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
     uint64_t lo, hi, rdx = a.v[0];
     __asm__ (
-        "mulx 32(%[ab]), %[t0], %[t1]\n\t"
-        "mulx 40(%[ab]), %[lo], %[t2]\n\t"
+        "mulx %[b0], %[t0], %[t1]\n\t"
+        "mulx %[b1], %[lo], %[t2]\n\t"
         "addq %[lo], %[t1]\n\t"
-        "mulx 48(%[ab]), %[lo], %[t3]\n\t"
+        "mulx %[b2], %[lo], %[t3]\n\t"
         "adcq %[lo], %[t2]\n\t"
-        "mulx 56(%[ab]), %[lo], %[t4]\n\t"
+        "mulx %[b3], %[lo], %[t4]\n\t"
         "adcq %[lo], %[t3]\n\t"
         "adcq $0, %[t4]\n\t"
 
-        "movq 8(%[ab]), %[rdx]\n\t"
-        "xorl %k[lo], %k[lo]\n\t"
-        "mulx 32(%[ab]), %[lo], %[hi]\n\t"
+        "movq %[a1], %[rdx]\n\t"
+        "xorl %k[t5], %k[t5]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t1]\n\t"
         "adoxq %[hi], %[t2]\n\t"
-        "mulx 40(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t2]\n\t"
         "adoxq %[hi], %[t3]\n\t"
-        "mulx 48(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t3]\n\t"
         "adoxq %[hi], %[t4]\n\t"
-        "mulx 56(%[ab]), %[lo], %[t5]\n\t"
+        "mulx %[b3], %[lo], %[t5]\n\t"
         "adcxq %[lo], %[t4]\n\t"
         "movl $0, %k[lo]\n\t"
         "adcxq %[lo], %[t5]\n\t"
         "adoxq %[lo], %[t5]\n\t"
 
-        "movq 16(%[ab]), %[rdx]\n\t"
-        "xorl %k[lo], %k[lo]\n\t"
-        "mulx 32(%[ab]), %[lo], %[hi]\n\t"
+        "movq %[a2], %[rdx]\n\t"
+        "xorl %k[t6], %k[t6]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t2]\n\t"
         "adoxq %[hi], %[t3]\n\t"
-        "mulx 40(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t3]\n\t"
         "adoxq %[hi], %[t4]\n\t"
-        "mulx 48(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t4]\n\t"
         "adoxq %[hi], %[t5]\n\t"
-        "mulx 56(%[ab]), %[lo], %[t6]\n\t"
+        "mulx %[b3], %[lo], %[t6]\n\t"
         "adcxq %[lo], %[t5]\n\t"
         "movl $0, %k[lo]\n\t"
         "adcxq %[lo], %[t6]\n\t"
         "adoxq %[lo], %[t6]\n\t"
 
-        "movq 24(%[ab]), %[rdx]\n\t"
-        "xorl %k[lo], %k[lo]\n\t"
-        "mulx 32(%[ab]), %[lo], %[hi]\n\t"
+        "movq %[a3], %[rdx]\n\t"
+        "xorl %k[t7], %k[t7]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t3]\n\t"
         "adoxq %[hi], %[t4]\n\t"
-        "mulx 40(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t4]\n\t"
         "adoxq %[hi], %[t5]\n\t"
-        "mulx 48(%[ab]), %[lo], %[hi]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t5]\n\t"
         "adoxq %[hi], %[t6]\n\t"
-        "mulx 56(%[ab]), %[lo], %[t7]\n\t"
+        "mulx %[b3], %[lo], %[t7]\n\t"
         "adcxq %[lo], %[t6]\n\t"
         "movl $0, %k[lo]\n\t"
         "adcxq %[lo], %[t7]\n\t"
@@ -488,8 +767,9 @@ ck_fe64_t ck_fe_mul_core_bmi2(ck_fe64_t a, ck_fe64_t b, bool do_norm) {
         "1:\n\t"
         : [t0]"=&r"(t0), [t1]"=&r"(t1), [t2]"=&r"(t2), [t3]"=&r"(t3),
           [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
-          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+d"(rdx)
-        : [ab]"r"(&ab), "m"(ab)
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3]),
+          [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3])
         : "cc"
     );
     ck_fe64_t out = {{ t0, t1, t2, t3 }};
@@ -502,31 +782,30 @@ static CK_INLINE __attribute__((target("bmi2,adx")))
 ck_fe64_t ck_fe_mul_nr_bmi2(ck_fe64_t a, ck_fe64_t b) { return ck_fe_mul_core_bmi2(a, b, false); }
 
 static CK_INLINE __attribute__((target("bmi2,adx")))
-ck_fe64_t ck_fe_sqr_bmi2(ck_fe64_t a) {
-    ck_fe64_t aa = a;
+ck_fe64_t ck_fe_sqr_core_bmi2(ck_fe64_t a, bool do_norm) {
     uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
-    uint64_t lo, hi, rdx = aa.v[0];
+    uint64_t lo, hi, rdx = a.v[0];
     __asm__ (
-        "mulx 8(%[aa]),  %[t1], %[t2]\n\t"
-        "mulx 16(%[aa]), %[lo], %[t3]\n\t"
+        "mulx %[a1], %[t1], %[t2]\n\t"
+        "mulx %[a2], %[lo], %[t3]\n\t"
         "addq %[lo], %[t2]\n\t"
-        "mulx 24(%[aa]), %[lo], %[t4]\n\t"
+        "mulx %[a3], %[lo], %[t4]\n\t"
         "adcq %[lo], %[t3]\n\t"
         "adcq $0, %[t4]\n\t"
 
-        "movq 8(%[aa]), %[rdx]\n\t"
+        "movq %[a1], %[rdx]\n\t"
         "xorl %k[lo], %k[lo]\n\t"
-        "mulx 16(%[aa]), %[lo], %[hi]\n\t"
+        "mulx %[a2], %[lo], %[hi]\n\t"
         "adcxq %[lo], %[t3]\n\t"
         "adoxq %[hi], %[t4]\n\t"
-        "mulx 24(%[aa]), %[lo], %[t5]\n\t"
+        "mulx %[a3], %[lo], %[t5]\n\t"
         "adcxq %[lo], %[t4]\n\t"
         "movl $0, %k[lo]\n\t"
         "adcxq %[lo], %[t5]\n\t"
         "adoxq %[lo], %[t5]\n\t"
 
-        "movq 16(%[aa]), %[rdx]\n\t"
-        "mulx 24(%[aa]), %[lo], %[t6]\n\t"
+        "movq %[a2], %[rdx]\n\t"
+        "mulx %[a3], %[lo], %[t6]\n\t"
         "addq %[lo], %[t5]\n\t"
         "adcq $0, %[t6]\n\t"
 
@@ -539,18 +818,18 @@ ck_fe64_t ck_fe_sqr_bmi2(ck_fe64_t a) {
         "adcq %[t6], %[t6]\n\t"
         "setc %b[t7]\n\t"
 
-        "movq 0(%[aa]), %[rdx]\n\t"
+        "movq %[a0], %[rdx]\n\t"
         "mulx %[rdx], %[t0], %[hi]\n\t"
         "addq %[hi], %[t1]\n\t"
-        "movq 8(%[aa]), %[rdx]\n\t"
+        "movq %[a1], %[rdx]\n\t"
         "mulx %[rdx], %[lo], %[hi]\n\t"
         "adcq %[lo], %[t2]\n\t"
         "adcq %[hi], %[t3]\n\t"
-        "movq 16(%[aa]), %[rdx]\n\t"
+        "movq %[a2], %[rdx]\n\t"
         "mulx %[rdx], %[lo], %[hi]\n\t"
         "adcq %[lo], %[t4]\n\t"
         "adcq %[hi], %[t5]\n\t"
-        "movq 24(%[aa]), %[rdx]\n\t"
+        "movq %[a3], %[rdx]\n\t"
         "mulx %[rdx], %[lo], %[hi]\n\t"
         "adcq %[lo], %[t6]\n\t"
         "adcq %[hi], %[t7]\n\t"
@@ -584,18 +863,24 @@ ck_fe64_t ck_fe_sqr_bmi2(ck_fe64_t a) {
         "1:\n\t"
         : [t0]"=&r"(t0), [t1]"=&r"(t1), [t2]"=&r"(t2), [t3]"=&r"(t3),
           [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
-          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+d"(rdx)
-        : [aa]"r"(&aa), "m"(aa)
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a0]"rm"(a.v[0]), [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3])
         : "cc"
     );
     ck_fe64_t out = {{ t0, t1, t2, t3 }};
-    return ck_fe_norm_bmi2(out);
+    return do_norm ? ck_fe_norm_bmi2(out) : out;
 }
+
+static CK_INLINE __attribute__((target("bmi2,adx")))
+ck_fe64_t ck_fe_sqr_bmi2(ck_fe64_t a) { return ck_fe_sqr_core_bmi2(a, true); }
+static CK_INLINE __attribute__((target("bmi2,adx")))
+ck_fe64_t ck_fe_sqr_nr_bmi2(ck_fe64_t a) { return ck_fe_sqr_core_bmi2(a, false); }
 #endif
 
 #define ck_fe_mul    ck_fe_mul_base
 #define ck_fe_mul_nr ck_fe_mul_nr_base
 #define ck_fe_sqr    ck_fe_sqr_base
+#define ck_fe_sqr_nr ck_fe_sqr_nr_base
 
 #define CK_M62_MASK 0x3FFFFFFFFFFFFFFFULL
 #define CK_P_INV62  0x1838091DD2253531ULL
@@ -987,6 +1272,7 @@ static CK_INLINE int ck_fe_solinas_msb_sign_base(ck_fe64_t b_signed, ck_fe64_t a
 #define ck_fe_mul_nr_base      ck_fe_mul_nr
 #define ck_fe_mul_nr_mem_base(a, pb) ck_fe_mul_nr((a), *(pb))
 #define ck_fe_sqr_base         ck_fe_sqr
+#define ck_fe_sqr_nr_base      ck_fe_sqr
 #define ck_fe_inv_base         ck_fe_inv
 #endif
 
@@ -1941,11 +2227,75 @@ static void ck_emit_dp(
     }
 }
 
+#if !defined(__x86_64__)
+#  define CK_WALK_INV_USE_4WAY 1
+#else
+#  define CK_WALK_INV_USE_4WAY 0
+#endif
+
 #define CK_DEFINE_CPU_WALK_ENGINE(SFX, TARGET_ATTR) \
 static CK_INLINE TARGET_ATTR void ck_batch_inv_walk_nz_##SFX( \
     ck_fe64_t *out, const ck_fe64_t *in, uint32_t n, ck_fe64_t *pref \
 ) { \
     if (CK_UNLIKELY(n == 0u)) return; \
+    if (CK_WALK_INV_USE_4WAY && CK_LIKELY(n >= 8u)) { \
+        const uint32_t m = n & ~3u; \
+        ck_fe64_t acc0 = in[0], acc1 = in[1], acc2 = in[2], acc3 = in[3]; \
+        pref[0] = ck_fe_one(); pref[1] = ck_fe_one(); pref[2] = ck_fe_one(); pref[3] = ck_fe_one(); \
+        uint64_t any_z = (((acc0.v[0] | acc0.v[1] | acc0.v[2] | acc0.v[3]) == 0ULL) || \
+                          ((acc1.v[0] | acc1.v[1] | acc1.v[2] | acc1.v[3]) == 0ULL) || \
+                          ((acc2.v[0] | acc2.v[1] | acc2.v[2] | acc2.v[3]) == 0ULL) || \
+                          ((acc3.v[0] | acc3.v[1] | acc3.v[2] | acc3.v[3]) == 0ULL)) ? 1ULL : 0ULL; \
+        for (uint32_t i = 4u; i < m; i += 4u) { \
+            pref[i]      = acc0; \
+            pref[i + 1u] = acc1; \
+            pref[i + 2u] = acc2; \
+            pref[i + 3u] = acc3; \
+            uint64_t nz0 = in[i].v[0]      | in[i].v[1]      | in[i].v[2]      | in[i].v[3]; \
+            uint64_t nz1 = in[i + 1u].v[0] | in[i + 1u].v[1] | in[i + 1u].v[2] | in[i + 1u].v[3]; \
+            uint64_t nz2 = in[i + 2u].v[0] | in[i + 2u].v[1] | in[i + 2u].v[2] | in[i + 2u].v[3]; \
+            uint64_t nz3 = in[i + 3u].v[0] | in[i + 3u].v[1] | in[i + 3u].v[2] | in[i + 3u].v[3]; \
+            if (CK_UNLIKELY((nz0 == 0ULL) || (nz1 == 0ULL) || (nz2 == 0ULL) || (nz3 == 0ULL))) any_z = 1ULL; \
+            acc0 = ck_fe_mul_nr_mem_##SFX(acc0, &in[i]); \
+            acc1 = ck_fe_mul_nr_mem_##SFX(acc1, &in[i + 1u]); \
+            acc2 = ck_fe_mul_nr_mem_##SFX(acc2, &in[i + 2u]); \
+            acc3 = ck_fe_mul_nr_mem_##SFX(acc3, &in[i + 3u]); \
+        } \
+        for (uint32_t i = m; i < n; ++i) { \
+            pref[i] = acc0; \
+            uint64_t nz = in[i].v[0] | in[i].v[1] | in[i].v[2] | in[i].v[3]; \
+            if (CK_UNLIKELY(nz == 0ULL)) any_z = 1ULL; \
+            acc0 = ck_fe_mul_nr_mem_##SFX(acc0, &in[i]); \
+        } \
+        if (CK_LIKELY(any_z == 0ULL)) { \
+            ck_fe64_t p01 = ck_fe_mul_nr_##SFX(acc0, acc1); \
+            ck_fe64_t p23 = ck_fe_mul_nr_##SFX(acc2, acc3); \
+            ck_fe64_t tot = ck_fe_mul_nr_##SFX(p01, p23); \
+            ck_fe64_t inv_tot = ck_fe_inv_##SFX(tot); \
+            ck_fe64_t inv_01  = ck_fe_mul_nr_##SFX(inv_tot, p23); \
+            ck_fe64_t inv_23  = ck_fe_mul_nr_##SFX(inv_tot, p01); \
+            ck_fe64_t inv0    = ck_fe_mul_nr_##SFX(inv_01, acc1); \
+            ck_fe64_t inv1    = ck_fe_mul_nr_##SFX(inv_01, acc0); \
+            ck_fe64_t inv2    = ck_fe_mul_nr_##SFX(inv_23, acc3); \
+            ck_fe64_t inv3    = ck_fe_mul_nr_##SFX(inv_23, acc2); \
+            for (uint32_t i = n; i > m; --i) { \
+                uint32_t idx = i - 1u; \
+                out[idx] = ck_fe_mul_nr_mem_##SFX(inv0, &pref[idx]); \
+                inv0     = ck_fe_mul_nr_mem_##SFX(inv0, &in[idx]); \
+            } \
+            for (uint32_t i = m; i > 4u; i -= 4u) { \
+                uint32_t k = i - 4u; \
+                out[k]      = ck_fe_mul_nr_mem_##SFX(inv0, &pref[k]);      inv0 = ck_fe_mul_nr_mem_##SFX(inv0, &in[k]); \
+                out[k + 1u] = ck_fe_mul_nr_mem_##SFX(inv1, &pref[k + 1u]); inv1 = ck_fe_mul_nr_mem_##SFX(inv1, &in[k + 1u]); \
+                out[k + 2u] = ck_fe_mul_nr_mem_##SFX(inv2, &pref[k + 2u]); inv2 = ck_fe_mul_nr_mem_##SFX(inv2, &in[k + 2u]); \
+                out[k + 3u] = ck_fe_mul_nr_mem_##SFX(inv3, &pref[k + 3u]); inv3 = ck_fe_mul_nr_mem_##SFX(inv3, &in[k + 3u]); \
+            } \
+            out[0] = inv0; out[1] = inv1; out[2] = inv2; out[3] = inv3; \
+            return; \
+        } \
+        ck_batch_inv_scaled_##SFX(out, in, n, NULL, pref); \
+        return; \
+    } \
     ck_fe64_t acc = in[0]; \
     pref[0] = ck_fe_one(); \
     uint64_t any_z = ((acc.v[0] | acc.v[1] | acc.v[2] | acc.v[3]) == 0ULL) ? 1ULL : 0ULL; \
@@ -2050,7 +2400,7 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                     ck_prefetch_r(&ctx->j_x[j_b[i + 2u]]); \
                 } \
                 ck_fe64_t lam = ck_fe_mul_nr_mem_##SFX(ck_fe_sub_##SFX(ctx->j_y[j_idx], wy_b[i]), &inv_b[i]); \
-                ck_fe64_t rx  = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_##SFX(lam), wx_b[i]), ctx->j_x[j_idx]); \
+                ck_fe64_t rx  = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_nr_##SFX(lam), wx_b[i]), ctx->j_x[j_idx]); \
                 ck_fe64_t ry  = ck_fe_sub_##SFX(ck_fe_mul_nr_##SFX(lam, ck_fe_sub_##SFX(wx_b[i], rx)), wy_b[i]); \
 \
                 if (CK_LIKELY(j_idx < 512u)) task->stats.ord_steps++; \
@@ -2411,19 +2761,46 @@ static CK_INLINE TARGET_ATTR void ck_multi_root_batch_inv_scaled_##SFX( \
     uint32_t *act_bkt, \
     uint32_t *out_n_active \
 ) { \
+    ck_fe64_t sub_acc[WH_K_TOT][6]; \
     uint32_t n_act = 0u; \
     for (uint32_t b = 0u; b < WH_K_TOT; ++b) { \
         uint32_t s0 = bkt_off[b]; \
         uint32_t s1 = bkt_off[b + 1u]; \
-        if (s0 == s1) continue; \
-        ck_fe64_t acc = slot_dx[s0]; \
-        for (uint32_t s = s0 + 1u; s < s1; ++s) { \
-            slot_wt_pf[s] = acc; \
-            acc = ck_fe_mul_nr_mem_##SFX(acc, &slot_dx[s]); \
+        uint32_t cnt = s1 - s0; \
+        if (cnt == 0u) continue; \
+        if (cnt >= 8u) { \
+            uint32_t sm = s0 + (cnt & ~3u); \
+            ck_fe64_t a0 = slot_dx[s0], a1 = slot_dx[s0 + 1u], a2 = slot_dx[s0 + 2u], a3 = slot_dx[s0 + 3u]; \
+            slot_wt_pf[s0] = ck_fe_one(); slot_wt_pf[s0 + 1u] = ck_fe_one(); \
+            slot_wt_pf[s0 + 2u] = ck_fe_one(); slot_wt_pf[s0 + 3u] = ck_fe_one(); \
+            for (uint32_t s = s0 + 4u; s < sm; s += 4u) { \
+                slot_wt_pf[s]      = a0; a0 = ck_fe_mul_nr_mem_##SFX(a0, &slot_dx[s]); \
+                slot_wt_pf[s + 1u] = a1; a1 = ck_fe_mul_nr_mem_##SFX(a1, &slot_dx[s + 1u]); \
+                slot_wt_pf[s + 2u] = a2; a2 = ck_fe_mul_nr_mem_##SFX(a2, &slot_dx[s + 2u]); \
+                slot_wt_pf[s + 3u] = a3; a3 = ck_fe_mul_nr_mem_##SFX(a3, &slot_dx[s + 3u]); \
+            } \
+            for (uint32_t s = sm; s < s1; ++s) { \
+                slot_wt_pf[s] = a0; \
+                a0 = ck_fe_mul_nr_mem_##SFX(a0, &slot_dx[s]); \
+            } \
+            ck_fe64_t p01 = ck_fe_mul_nr_##SFX(a0, a1); \
+            ck_fe64_t p23 = ck_fe_mul_nr_##SFX(a2, a3); \
+            sub_acc[n_act][0] = a0;  sub_acc[n_act][1] = a1; \
+            sub_acc[n_act][2] = a2;  sub_acc[n_act][3] = a3; \
+            sub_acc[n_act][4] = p01; sub_acc[n_act][5] = p23; \
+            act_bkt[n_act]    = b; \
+            bkt_prod[n_act]   = ck_fe_mul_nr_##SFX(p01, p23); \
+            n_act++; \
+        } else { \
+            ck_fe64_t acc = slot_dx[s0]; \
+            for (uint32_t s = s0 + 1u; s < s1; ++s) { \
+                slot_wt_pf[s] = acc; \
+                acc = ck_fe_mul_nr_mem_##SFX(acc, &slot_dx[s]); \
+            } \
+            act_bkt[n_act]  = b; \
+            bkt_prod[n_act] = acc; \
+            n_act++; \
         } \
-        act_bkt[n_act]  = b; \
-        bkt_prod[n_act] = acc; \
-        n_act++; \
     } \
     *out_n_active = n_act; \
     if (n_act == 0u) return; \
@@ -2434,13 +2811,40 @@ static CK_INLINE TARGET_ATTR void ck_multi_root_batch_inv_scaled_##SFX( \
         uint32_t b  = act_bkt[r]; \
         uint32_t s0 = bkt_off[b]; \
         uint32_t s1 = bkt_off[b + 1u]; \
-        ck_fe64_t inv_acc = ck_fe_mul_nr_##SFX(bkt_inv[r], root_scale[b]); \
-        for (uint32_t k = s1; k > s0 + 1u; --k) { \
-            uint32_t s = k - 1u; \
-            slot_wt_pf[s] = ck_fe_mul_nr_mem_##SFX(inv_acc, &slot_wt_pf[s]); \
-            inv_acc       = ck_fe_mul_nr_mem_##SFX(inv_acc, &slot_dx[s]); \
+        uint32_t cnt = s1 - s0; \
+        ck_fe64_t inv_tot = ck_fe_mul_nr_##SFX(bkt_inv[r], root_scale[b]); \
+        if (cnt >= 8u) { \
+            uint32_t sm = s0 + (cnt & ~3u); \
+            ck_fe64_t inv_01 = ck_fe_mul_nr_##SFX(inv_tot, sub_acc[r][5]); \
+            ck_fe64_t inv_23 = ck_fe_mul_nr_##SFX(inv_tot, sub_acc[r][4]); \
+            ck_fe64_t inv0   = ck_fe_mul_nr_##SFX(inv_01, sub_acc[r][1]); \
+            ck_fe64_t inv1   = ck_fe_mul_nr_##SFX(inv_01, sub_acc[r][0]); \
+            ck_fe64_t inv2   = ck_fe_mul_nr_##SFX(inv_23, sub_acc[r][3]); \
+            ck_fe64_t inv3   = ck_fe_mul_nr_##SFX(inv_23, sub_acc[r][2]); \
+            for (uint32_t k = s1; k > sm; --k) { \
+                uint32_t s = k - 1u; \
+                slot_wt_pf[s] = ck_fe_mul_nr_mem_##SFX(inv0, &slot_wt_pf[s]); \
+                inv0          = ck_fe_mul_nr_mem_##SFX(inv0, &slot_dx[s]); \
+            } \
+            for (uint32_t k = sm; k > s0 + 4u; k -= 4u) { \
+                uint32_t s = k - 4u; \
+                slot_wt_pf[s]      = ck_fe_mul_nr_mem_##SFX(inv0, &slot_wt_pf[s]);      inv0 = ck_fe_mul_nr_mem_##SFX(inv0, &slot_dx[s]); \
+                slot_wt_pf[s + 1u] = ck_fe_mul_nr_mem_##SFX(inv1, &slot_wt_pf[s + 1u]); inv1 = ck_fe_mul_nr_mem_##SFX(inv1, &slot_dx[s + 1u]); \
+                slot_wt_pf[s + 2u] = ck_fe_mul_nr_mem_##SFX(inv2, &slot_wt_pf[s + 2u]); inv2 = ck_fe_mul_nr_mem_##SFX(inv2, &slot_dx[s + 2u]); \
+                slot_wt_pf[s + 3u] = ck_fe_mul_nr_mem_##SFX(inv3, &slot_wt_pf[s + 3u]); inv3 = ck_fe_mul_nr_mem_##SFX(inv3, &slot_dx[s + 3u]); \
+            } \
+            slot_wt_pf[s0]      = inv0; \
+            slot_wt_pf[s0 + 1u] = inv1; \
+            slot_wt_pf[s0 + 2u] = inv2; \
+            slot_wt_pf[s0 + 3u] = inv3; \
+        } else { \
+            for (uint32_t k = s1; k > s0 + 1u; --k) { \
+                uint32_t s = k - 1u; \
+                slot_wt_pf[s] = ck_fe_mul_nr_mem_##SFX(inv_tot, &slot_wt_pf[s]); \
+                inv_tot       = ck_fe_mul_nr_mem_##SFX(inv_tot, &slot_dx[s]); \
+            } \
+            slot_wt_pf[s0] = inv_tot; \
         } \
-        slot_wt_pf[s0] = inv_acc; \
     } \
 } \
 \
@@ -2653,7 +3057,7 @@ static TARGET_ATTR void *wh_bench_thread_##SFX(void *arg) { \
                 uint8_t j = w_next_j[k]; \
                 if (i == j) { \
                     ck_fe64_t lam_new = ck_fe_sub_##SFX(slot_wt[s], w->lam); \
-                    ck_fe64_t x_new   = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_##SFX(lam_new), w->x), T->jx[j]); \
+                    ck_fe64_t x_new   = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_nr_##SFX(lam_new), w->x), T->jx[j]); \
                     w->prev_x     = w->x; \
                     w->x          = x_new; \
                     w->lam        = lam_new; \
@@ -2673,7 +3077,7 @@ static TARGET_ATTR void *wh_bench_thread_##SFX(void *arg) { \
                     } else { \
                         lam_new = (eps > 0) ? ck_fe_sub_##SFX(prod, w->lam) : ck_fe_sub_##SFX(w->lam, prod); \
                     } \
-                    ck_fe64_t x_new = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_##SFX(lam_new), w->x), T->jx[j]); \
+                    ck_fe64_t x_new = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_nr_##SFX(lam_new), w->x), T->jx[j]); \
                     w->prev_x     = w->x; \
                     w->x          = x_new; \
                     w->lam        = lam_new; \

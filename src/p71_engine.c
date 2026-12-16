@@ -2716,6 +2716,461 @@ static p71_fe64_t fe64_inv(p71_fe64_t a) {
     return fe64_inv_inline(a);
 }
 
+#if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_norm_bmi2(p71_fe64_t r) {
+    if (__builtin_expect((r.v[3] & r.v[2] & r.v[1]) != ~0ULL || r.v[0] < 0xFFFFFFFEFFFFFC2FULL, 1)) {
+        return r;
+    }
+    p71_fe64_t out = {{ r.v[0] - 0xFFFFFFFEFFFFFC2FULL, 0ULL, 0ULL, 0ULL }};
+    return out;
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_add_bmi2(p71_fe64_t a, p71_fe64_t b) {
+    uint64_t r0 = a.v[0], r1 = a.v[1], r2 = a.v[2], r3 = a.v[3];
+    uint64_t c64 = P71_SECP_C64;
+    uint64_t k = 0ULL;
+    __asm__ (
+        "addq %[b0], %[r0]\n\t"
+        "adcq %[b1], %[r1]\n\t"
+        "adcq %[b2], %[r2]\n\t"
+        "adcq %[b3], %[r3]\n\t"
+        "cmovcq %[c64], %[k]\n\t"
+        "addq %[k], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "jnc 1f\n\t"
+        "addq %[c64], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "1:\n\t"
+        : [r0]"+&r"(r0), [r1]"+&r"(r1), [r2]"+&r"(r2), [r3]"+&r"(r3), [k]"+&r"(k)
+        : [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3]), [c64]"r"(c64)
+        : "cc"
+    );
+    p71_fe64_t out = {{ r0, r1, r2, r3 }};
+    return fe64_norm_bmi2(out);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_sub_bmi2(p71_fe64_t a, p71_fe64_t b) {
+    uint64_t r0 = a.v[0], r1 = a.v[1], r2 = a.v[2], r3 = a.v[3];
+    uint64_t c64 = P71_SECP_C64;
+    uint64_t k = 0ULL;
+    __asm__ (
+        "subq %[b0], %[r0]\n\t"
+        "sbbq %[b1], %[r1]\n\t"
+        "sbbq %[b2], %[r2]\n\t"
+        "sbbq %[b3], %[r3]\n\t"
+        "cmovcq %[c64], %[k]\n\t"
+        "subq %[k], %[r0]\n\t"
+        "sbbq $0, %[r1]\n\t"
+        "sbbq $0, %[r2]\n\t"
+        "sbbq $0, %[r3]\n\t"
+        "jnc 1f\n\t"
+        "subq %[c64], %[r0]\n\t"
+        "sbbq $0, %[r1]\n\t"
+        "sbbq $0, %[r2]\n\t"
+        "sbbq $0, %[r3]\n\t"
+        "1:\n\t"
+        : [r0]"+&r"(r0), [r1]"+&r"(r1), [r2]"+&r"(r2), [r3]"+&r"(r3), [k]"+&r"(k)
+        : [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3]), [c64]"r"(c64)
+        : "cc"
+    );
+    p71_fe64_t out = {{ r0, r1, r2, r3 }};
+    return fe64_norm_bmi2(out);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_mul_core_bmi2(p71_fe64_t a, p71_fe64_t b, bool do_norm) {
+    uint64_t t0, t1, t2, t3, t4, t5, t6, t7, lo, hi;
+    uint64_t rdx = a.v[0];
+    __asm__ (
+        "mulx %[b0], %[t0], %[t1]\n\t"
+        "mulx %[b1], %[lo], %[t2]\n\t"
+        "addq %[lo], %[t1]\n\t"
+        "mulx %[b2], %[lo], %[t3]\n\t"
+        "adcq %[lo], %[t2]\n\t"
+        "mulx %[b3], %[lo], %[t4]\n\t"
+        "adcq %[lo], %[t3]\n\t"
+        "adcq $0, %[t4]\n\t"
+
+        "movq %[a1], %[rdx]\n\t"
+        "xorl %k[t5], %k[t5]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t1]\n\t"
+        "adoxq %[hi], %[t2]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx %[b3], %[lo], %[t5]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[lo], %[t5]\n\t"
+
+        "movq %[a2], %[rdx]\n\t"
+        "xorl %k[t6], %k[t6]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "adoxq %[hi], %[t5]\n\t"
+        "mulx %[b3], %[lo], %[t6]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t6]\n\t"
+        "adoxq %[lo], %[t6]\n\t"
+
+        "movq %[a3], %[rdx]\n\t"
+        "xorl %k[t7], %k[t7]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "adoxq %[hi], %[t5]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[hi], %[t6]\n\t"
+        "mulx %[b3], %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t6]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+
+        "movabsq $0x1000003D1, %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx %[t4], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t0]\n\t"
+        "adoxq %[hi], %[t1]\n\t"
+        "mulx %[t5], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t1]\n\t"
+        "adoxq %[hi], %[t2]\n\t"
+        "mulx %[t6], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx %[t7], %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+        "mulx %[t7], %[lo], %[hi]\n\t"
+        "addq %[lo], %[t0]\n\t"
+        "adcq %[hi], %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "jnc 1f\n\t"
+        "addq %[rdx], %[t0]\n\t"
+        "adcq $0, %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "1:\n\t"
+        : [t0]"=&r"(t0), [t1]"=&r"(t1), [t2]"=&r"(t2), [t3]"=&r"(t3),
+          [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3]),
+          [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3])
+        : "cc"
+    );
+    p71_fe64_t out = {{ t0, t1, t2, t3 }};
+    return do_norm ? fe64_norm_bmi2(out) : out;
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_mul_bmi2(p71_fe64_t a, p71_fe64_t b) {
+    return fe64_mul_core_bmi2(a, b, true);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_mul_nr_bmi2(p71_fe64_t a, p71_fe64_t b) {
+    return fe64_mul_core_bmi2(a, b, false);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_mul_nr_mem_bmi2(p71_fe64_t a, const p71_fe64_t *pb) {
+    uint64_t t0, t1, t2, t3, t4, t5, t6, t7, lo, hi;
+    uint64_t rdx = a.v[0];
+    __asm__ (
+        "mulx (%[pb]),   %[t0], %[t1]\n\t"
+        "mulx 8(%[pb]),  %[lo], %[t2]\n\t"
+        "addq %[lo], %[t1]\n\t"
+        "mulx 16(%[pb]), %[lo], %[t3]\n\t"
+        "adcq %[lo], %[t2]\n\t"
+        "mulx 24(%[pb]), %[lo], %[t4]\n\t"
+        "adcq %[lo], %[t3]\n\t"
+        "adcq $0, %[t4]\n\t"
+
+        "movq %[a1], %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx (%[pb]),   %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t1]\n\t"
+        "adoxq %[hi], %[t2]\n\t"
+        "mulx 8(%[pb]),  %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx 16(%[pb]), %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx 24(%[pb]), %[lo], %[t5]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[lo], %[t5]\n\t"
+
+        "movq %[a2], %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx (%[pb]),   %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx 8(%[pb]),  %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx 16(%[pb]), %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "adoxq %[hi], %[t5]\n\t"
+        "mulx 24(%[pb]), %[lo], %[t6]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t6]\n\t"
+        "adoxq %[lo], %[t6]\n\t"
+
+        "movq %[a3], %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx (%[pb]),   %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx 8(%[pb]),  %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "adoxq %[hi], %[t5]\n\t"
+        "mulx 16(%[pb]), %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[hi], %[t6]\n\t"
+        "mulx 24(%[pb]), %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t6]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+
+        "movabsq $0x1000003D1, %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx %[t4], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t0]\n\t"
+        "adoxq %[hi], %[t1]\n\t"
+        "mulx %[t5], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t1]\n\t"
+        "adoxq %[hi], %[t2]\n\t"
+        "mulx %[t6], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx %[t7], %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+        "mulx %[t7], %[lo], %[hi]\n\t"
+        "addq %[lo], %[t0]\n\t"
+        "adcq %[hi], %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "jnc 1f\n\t"
+        "addq %[rdx], %[t0]\n\t"
+        "adcq $0, %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "1:\n\t"
+        : [t0]"=&r"(t0), [t1]"=&r"(t1), [t2]"=&r"(t2), [t3]"=&r"(t3),
+          [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3]), [pb]"r"(pb), "m"(*pb)
+        : "cc"
+    );
+    p71_fe64_t out = {{ t0, t1, t2, t3 }};
+    return out;
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_sqr_core_bmi2(p71_fe64_t a, bool do_norm) {
+    uint64_t t0, t1, t2, t3, t4, t5, t6, t7, lo, hi;
+    uint64_t rdx = a.v[0];
+    __asm__ (
+        "mulx %[a1], %[t1], %[t2]\n\t"
+        "mulx %[a2], %[lo], %[t3]\n\t"
+        "addq %[lo], %[t2]\n\t"
+        "mulx %[a3], %[lo], %[t4]\n\t"
+        "adcq %[lo], %[t3]\n\t"
+        "adcq $0, %[t4]\n\t"
+
+        "movq %[a1], %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx %[a2], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx %[a3], %[lo], %[t5]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[lo], %[t5]\n\t"
+
+        "movq %[a2], %[rdx]\n\t"
+        "mulx %[a3], %[lo], %[t6]\n\t"
+        "addq %[lo], %[t5]\n\t"
+        "adcq $0, %[t6]\n\t"
+
+        "xorl %k[t7], %k[t7]\n\t"
+        "addq %[t1], %[t1]\n\t"
+        "adcq %[t2], %[t2]\n\t"
+        "adcq %[t3], %[t3]\n\t"
+        "adcq %[t4], %[t4]\n\t"
+        "adcq %[t5], %[t5]\n\t"
+        "adcq %[t6], %[t6]\n\t"
+        "setc %b[t7]\n\t"
+
+        "movq %[a0], %[rdx]\n\t"
+        "mulx %[rdx], %[t0], %[hi]\n\t"
+        "addq %[hi], %[t1]\n\t"
+        "movq %[a1], %[rdx]\n\t"
+        "mulx %[rdx], %[lo], %[hi]\n\t"
+        "adcq %[lo], %[t2]\n\t"
+        "adcq %[hi], %[t3]\n\t"
+        "movq %[a2], %[rdx]\n\t"
+        "mulx %[rdx], %[lo], %[hi]\n\t"
+        "adcq %[lo], %[t4]\n\t"
+        "adcq %[hi], %[t5]\n\t"
+        "movq %[a3], %[rdx]\n\t"
+        "mulx %[rdx], %[lo], %[hi]\n\t"
+        "adcq %[lo], %[t6]\n\t"
+        "adcq %[hi], %[t7]\n\t"
+
+        "movabsq $0x1000003D1, %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx %[t4], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t0]\n\t"
+        "adoxq %[hi], %[t1]\n\t"
+        "mulx %[t5], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t1]\n\t"
+        "adoxq %[hi], %[t2]\n\t"
+        "mulx %[t6], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t2]\n\t"
+        "adoxq %[hi], %[t3]\n\t"
+        "mulx %[t7], %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+        "mulx %[t7], %[lo], %[hi]\n\t"
+        "addq %[lo], %[t0]\n\t"
+        "adcq %[hi], %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "jnc 1f\n\t"
+        "addq %[rdx], %[t0]\n\t"
+        "adcq $0, %[t1]\n\t"
+        "adcq $0, %[t2]\n\t"
+        "adcq $0, %[t3]\n\t"
+        "1:\n\t"
+        : [t0]"=&r"(t0), [t1]"=&r"(t1), [t2]"=&r"(t2), [t3]"=&r"(t3),
+          [t4]"=&r"(t4), [t5]"=&r"(t5), [t6]"=&r"(t6), [t7]"=&r"(t7),
+          [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a0]"rm"(a.v[0]), [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3])
+        : "cc"
+    );
+    p71_fe64_t out = {{ t0, t1, t2, t3 }};
+    return do_norm ? fe64_norm_bmi2(out) : out;
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_sqr_bmi2(p71_fe64_t a) {
+    return fe64_sqr_core_bmi2(a, true);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_sqr_nr_bmi2(p71_fe64_t a) {
+    return fe64_sqr_core_bmi2(a, false);
+}
+
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) uint32_t fe64_mul_sub_parity_bmi2(
+    p71_fe64_t a, p71_fe64_t b, p71_fe64_t py
+) {
+    uint64_t t3_hat, t4, w3_lo, q1, t7, lo, hi;
+    uint64_t rdx = a.v[0];
+    __asm__ (
+        "mulx %[b2], %[lo], %[t3]\n\t"
+        "mulx %[b3], %[lo], %[t4]\n\t"
+        "addq %[lo], %[t3]\n\t"
+        "adcq $0, %[t4]\n\t"
+
+        "movq %[a1], %[rdx]\n\t"
+        "xorl %k[t5], %k[t5]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adcxq %[hi], %[t3]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adoxq %[lo], %[t3]\n\t"
+        "adcxq %[hi], %[t4]\n\t"
+        "mulx %[b3], %[lo], %[hi]\n\t"
+        "adoxq %[lo], %[t4]\n\t"
+        "adcxq %[hi], %[t5]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adoxq %[lo], %[t5]\n\t"
+
+        "movq %[a2], %[rdx]\n\t"
+        "xorl %k[t6], %k[t6]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
+        "adcxq %[hi], %[t3]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adoxq %[lo], %[t3]\n\t"
+        "adcxq %[hi], %[t4]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adoxq %[lo], %[t4]\n\t"
+        "adcxq %[hi], %[t5]\n\t"
+        "mulx %[b3], %[lo], %[hi]\n\t"
+        "adoxq %[lo], %[t5]\n\t"
+        "adcxq %[hi], %[t6]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adoxq %[lo], %[t6]\n\t"
+
+        "movq %[a3], %[rdx]\n\t"
+        "xorl %k[lo], %k[lo]\n\t"
+        "mulx %[b0], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t3]\n\t"
+        "adoxq %[hi], %[t4]\n\t"
+        "mulx %[b1], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t4]\n\t"
+        "adoxq %[hi], %[t5]\n\t"
+        "mulx %[b2], %[lo], %[hi]\n\t"
+        "adcxq %[lo], %[t5]\n\t"
+        "adoxq %[hi], %[t6]\n\t"
+        "mulx %[b3], %[lo], %[t7]\n\t"
+        "adcxq %[lo], %[t6]\n\t"
+        "movl $0, %k[lo]\n\t"
+        "adcxq %[lo], %[t7]\n\t"
+        "adoxq %[lo], %[t7]\n\t"
+
+        "movabsq $0x1000003D1, %[rdx]\n\t"
+        "mulx %[t6], %[lo], %[t5]\n\t"
+        "mulx %[t7], %[lo], %[t6]\n\t"
+        "addq %[t3], %[t5]\n\t"
+        "adcq $0, %[t6]\n\t"
+        "addq %[lo], %[t5]\n\t"
+        "adcq $0, %[t6]\n\t"
+        : [t3]"=&r"(t3_hat), [t4]"=&r"(t4), [t5]"=&r"(w3_lo), [t6]"=&r"(q1),
+          [t7]"=&r"(t7), [lo]"=&r"(lo), [hi]"=&r"(hi), [rdx]"+&d"(rdx)
+        : [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3]),
+          [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3])
+        : "cc"
+    );
+    if (__builtin_expect(t3_hat <= UINT64_MAX - 8ULL &&
+                         w3_lo  <= UINT64_MAX - 16ULL &&
+                         (w3_lo + 12ULL < py.v[3] || w3_lo > py.v[3]), 1)) {
+        uint64_t r_odd = (a.v[0] & b.v[0]) ^ t4 ^ q1;
+        uint64_t lt_py = (w3_lo < py.v[3]) ? 1ULL : 0ULL;
+        return (uint32_t)((r_odd ^ py.v[0] ^ lt_py) & 1ULL);
+    }
+    p71_fe64_t full = fe64_sub_bmi2(fe64_mul_bmi2(a, b), py);
+    return (uint32_t)(full.v[0] & 1ULL);
+}
+#endif
+
 #if P71_HAS_X86_RUNTIME_SIMD
 static __attribute__((target("avx2,bmi,bmi2,adx"))) p71_fe64_t fe64_inv_bmi2(p71_fe64_t a) {
     return fe64_inv_inline(a);
@@ -2748,8 +3203,10 @@ static p71_fe64_t fe64_inv(p71_fe64_t a) {
 }
 #endif
 
+#define fe64_mul_nr_mem(a, pb) fe64_mul_nr((a), *(pb))
+
 /* 4-way ILP Montgomery batch inversion (supports out == pref aliasing) */
-#define P71_DEFINE_BATCH_INV(FN_NAME, ATTRS, INV_FN) \
+#define P71_DEFINE_BATCH_INV(FN_NAME, ATTRS, INV_FN, MUL_NR_FN, MUL_NR_MEM_FN) \
 ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zeros) { \
     if (n == 0u) return; \
     if (!has_zeros) { \
@@ -2758,12 +3215,12 @@ ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zer
             out[0] = fe64_one(); \
             for (size_t i = 1u; i < n; ++i) { \
                 out[i] = acc; \
-                acc = fe64_mul_nr(acc, in[i]); \
+                acc = MUL_NR_MEM_FN(acc, &in[i]); \
             } \
             p71_fe64_t inv_acc = INV_FN(acc); \
             for (size_t i = n - 1u; i > 0u; --i) { \
-                out[i] = fe64_mul_nr(inv_acc, out[i]); \
-                inv_acc = fe64_mul_nr(inv_acc, in[i]); \
+                out[i] = MUL_NR_MEM_FN(inv_acc, &out[i]); \
+                inv_acc = MUL_NR_MEM_FN(inv_acc, &in[i]); \
             } \
             out[0] = inv_acc; \
             return; \
@@ -2772,36 +3229,36 @@ ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zer
         p71_fe64_t acc0 = in[0], acc1 = in[1], acc2 = in[2], acc3 = in[3]; \
         out[0] = fe64_one(); out[1] = fe64_one(); out[2] = fe64_one(); out[3] = fe64_one(); \
         for (size_t i = 4u; i < m; i += 4u) { \
-            out[i]      = acc0; acc0 = fe64_mul_nr(acc0, in[i]); \
-            out[i + 1u] = acc1; acc1 = fe64_mul_nr(acc1, in[i + 1u]); \
-            out[i + 2u] = acc2; acc2 = fe64_mul_nr(acc2, in[i + 2u]); \
-            out[i + 3u] = acc3; acc3 = fe64_mul_nr(acc3, in[i + 3u]); \
+            out[i]      = acc0; acc0 = MUL_NR_MEM_FN(acc0, &in[i]); \
+            out[i + 1u] = acc1; acc1 = MUL_NR_MEM_FN(acc1, &in[i + 1u]); \
+            out[i + 2u] = acc2; acc2 = MUL_NR_MEM_FN(acc2, &in[i + 2u]); \
+            out[i + 3u] = acc3; acc3 = MUL_NR_MEM_FN(acc3, &in[i + 3u]); \
         } \
         for (size_t i = m; i < n; ++i) { \
             out[i] = acc0; \
-            acc0 = fe64_mul_nr(acc0, in[i]); \
+            acc0 = MUL_NR_MEM_FN(acc0, &in[i]); \
         } \
-        p71_fe64_t p01 = fe64_mul_nr(acc0, acc1); \
-        p71_fe64_t p23 = fe64_mul_nr(acc2, acc3); \
-        p71_fe64_t tot = fe64_mul_nr(p01, p23); \
+        p71_fe64_t p01 = MUL_NR_FN(acc0, acc1); \
+        p71_fe64_t p23 = MUL_NR_FN(acc2, acc3); \
+        p71_fe64_t tot = MUL_NR_FN(p01, p23); \
         p71_fe64_t inv_tot = INV_FN(tot); \
-        p71_fe64_t inv_01 = fe64_mul_nr(inv_tot, p23); \
-        p71_fe64_t inv_23 = fe64_mul_nr(inv_tot, p01); \
-        p71_fe64_t inv0 = fe64_mul_nr(inv_01, acc1); \
-        p71_fe64_t inv1 = fe64_mul_nr(inv_01, acc0); \
-        p71_fe64_t inv2 = fe64_mul_nr(inv_23, acc3); \
-        p71_fe64_t inv3 = fe64_mul_nr(inv_23, acc2); \
+        p71_fe64_t inv_01 = MUL_NR_FN(inv_tot, p23); \
+        p71_fe64_t inv_23 = MUL_NR_FN(inv_tot, p01); \
+        p71_fe64_t inv0 = MUL_NR_FN(inv_01, acc1); \
+        p71_fe64_t inv1 = MUL_NR_FN(inv_01, acc0); \
+        p71_fe64_t inv2 = MUL_NR_FN(inv_23, acc3); \
+        p71_fe64_t inv3 = MUL_NR_FN(inv_23, acc2); \
         for (size_t i = n; i > m; --i) { \
             size_t idx = i - 1u; \
-            out[idx] = fe64_mul_nr(inv0, out[idx]); \
-            inv0 = fe64_mul_nr(inv0, in[idx]); \
+            out[idx] = MUL_NR_MEM_FN(inv0, &out[idx]); \
+            inv0 = MUL_NR_MEM_FN(inv0, &in[idx]); \
         } \
         for (size_t i = m; i > 4u; i -= 4u) { \
             size_t k = i - 4u; \
-            out[k]      = fe64_mul_nr(inv0, out[k]);      inv0 = fe64_mul_nr(inv0, in[k]); \
-            out[k + 1u] = fe64_mul_nr(inv1, out[k + 1u]); inv1 = fe64_mul_nr(inv1, in[k + 1u]); \
-            out[k + 2u] = fe64_mul_nr(inv2, out[k + 2u]); inv2 = fe64_mul_nr(inv2, in[k + 2u]); \
-            out[k + 3u] = fe64_mul_nr(inv3, out[k + 3u]); inv3 = fe64_mul_nr(inv3, in[k + 3u]); \
+            out[k]      = MUL_NR_MEM_FN(inv0, &out[k]);      inv0 = MUL_NR_MEM_FN(inv0, &in[k]); \
+            out[k + 1u] = MUL_NR_MEM_FN(inv1, &out[k + 1u]); inv1 = MUL_NR_MEM_FN(inv1, &in[k + 1u]); \
+            out[k + 2u] = MUL_NR_MEM_FN(inv2, &out[k + 2u]); inv2 = MUL_NR_MEM_FN(inv2, &in[k + 2u]); \
+            out[k + 3u] = MUL_NR_MEM_FN(inv3, &out[k + 3u]); inv3 = MUL_NR_MEM_FN(inv3, &in[k + 3u]); \
         } \
         out[0] = inv0; out[1] = inv1; out[2] = inv2; out[3] = inv3; \
         return; \
@@ -2812,7 +3269,7 @@ ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zer
         out[i] = acc; \
         if (!fe64_is_zero_nr(in[i])) { \
             if (first_nz == (size_t)-1) { acc = in[i]; first_nz = i; } \
-            else { acc = fe64_mul_nr(acc, in[i]); } \
+            else { acc = MUL_NR_MEM_FN(acc, &in[i]); } \
         } \
     } \
     if (first_nz == (size_t)-1) { \
@@ -2827,15 +3284,15 @@ ATTRS void FN_NAME(p71_fe64_t *out, const p71_fe64_t *in, size_t n, bool has_zer
         } else if (i == first_nz) { \
             out[i] = inv_acc; \
         } else { \
-            out[i] = fe64_mul_nr(inv_acc, out[i]); \
-            inv_acc = fe64_mul_nr(inv_acc, in[i]); \
+            out[i] = MUL_NR_MEM_FN(inv_acc, &out[i]); \
+            inv_acc = MUL_NR_MEM_FN(inv_acc, &in[i]); \
         } \
     } \
 }
 
-P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace, static inline, fe64_inv)
+P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace, static inline, fe64_inv, fe64_mul_nr, fe64_mul_nr_mem)
 #if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
-P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace_bmi2, static inline __attribute__((target("avx2,bmi,bmi2,adx"))), fe64_inv_bmi2)
+P71_DEFINE_BATCH_INV(fe64_batch_inv_inplace_bmi2, static inline __attribute__((target("avx2,bmi,bmi2,adx"))), fe64_inv_bmi2, fe64_mul_nr_bmi2, fe64_mul_nr_mem_bmi2)
 #endif
 #undef P71_DEFINE_BATCH_INV
 
@@ -3152,15 +3609,19 @@ static void p71_checkpoint_save(const char *path, const char *h160_hex, const kn
  * ============================================================================ */
 
 #ifndef P71_FANOUT_M
-#define P71_FANOUT_M        1024u             /* 1024 pairs => 2048 keys + 1 center = 2049 keys/batch */
+#  if defined(__aarch64__)
+#    define P71_FANOUT_M    1024u             /* Apple Silicon 128 KiB L1D: 1024 pairs => 2049 keys/batch */
+#  else
+#    define P71_FANOUT_M    512u              /* x86_64 L1D/L2 sweet spot: 512 pairs => 1025 keys/batch */
+#  endif
 #endif
 _Static_assert((P71_FANOUT_M >= 2u) && ((P71_FANOUT_M & 1u) == 0u), "P71_FANOUT_M must be even >= 2");
 #define P71_BATCH_KEYS      (2u * P71_FANOUT_M + 1u)
-#define P71_CHUNK_BATCHES   64u               /* 64 * 2049 = 131,136 keys/work-steal chunk */
+#define P71_CHUNK_BATCHES   ((131072u + P71_BATCH_KEYS - 1u) / P71_BATCH_KEYS)
 #define P71_CHUNK_KEYS      ((uint64_t)P71_CHUNK_BATCHES * (uint64_t)P71_BATCH_KEYS)
 
 typedef struct {
-    p71_fe64_t x, y, neg_y;
+    p71_fe64_t x, y;
 } p71_gentry_t;
 
 typedef struct {
@@ -3303,9 +3764,9 @@ static inline void p71_unwind_pair_4pts(
     const p71_fe64_t iv1 = fe64_mul_nr(piv, fe64_sub(G0.x, P.x));
 
     const p71_fe64_t lp0 = fe64_mul_nr(fe64_sub(G0.y, P.y), iv0);
-    const p71_fe64_t lm0 = fe64_mul_nr(fe64_sub(G0.neg_y, P.y), iv0);
+    const p71_fe64_t lm0 = fe64_mul_nr(fe64_add(G0.y, P.y), iv0);
     const p71_fe64_t lp1 = fe64_mul_nr(fe64_sub(G1.y, P.y), iv1);
-    const p71_fe64_t lm1 = fe64_mul_nr(fe64_sub(G1.neg_y, P.y), iv1);
+    const p71_fe64_t lm1 = fe64_mul_nr(fe64_add(G1.y, P.y), iv1);
 
     const p71_fe64_t s0  = fe64_add(P.x, G0.x);
     const p71_fe64_t s1  = fe64_add(P.x, G1.x);
@@ -3317,9 +3778,9 @@ static inline void p71_unwind_pair_4pts(
 
     xs[0] = xp0; xs[1] = xm0; xs[2] = xp1; xs[3] = xm1;
     y_odds[0] = fe64_mul_sub_parity(lp0, fe64_sub(P.x, xp0), P.y);
-    y_odds[1] = fe64_mul_sub_parity(lm0, fe64_sub(P.x, xm0), P.y);
+    y_odds[1] = fe64_mul_sub_parity(lm0, fe64_sub(xm0, P.x), P.y);
     y_odds[2] = fe64_mul_sub_parity(lp1, fe64_sub(P.x, xp1), P.y);
-    y_odds[3] = fe64_mul_sub_parity(lm1, fe64_sub(P.x, xm1), P.y);
+    y_odds[3] = fe64_mul_sub_parity(lm1, fe64_sub(xm1, P.x), P.y);
     const int64_t d0 = (int64_t)(j + 1u);
     const int64_t d1 = (int64_t)(j + 2u);
     deltas[0] = d0; deltas[1] = -d0; deltas[2] = d1; deltas[3] = -d1;
@@ -3423,20 +3884,61 @@ static inline __attribute__((target("avx2,bmi,bmi2,adx"))) void p71_check_8pts_a
     p71_record_mask_matches(ctx, mask, 8u, center_key, deltas);
 }
 
-#define P71_EVAL_PAIRS_8(CHECK8_FN, CHECK4_FN) do { \
+#if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
+static inline __attribute__((target("avx2,bmi,bmi2,adx"))) void p71_unwind_pair_4pts_bmi2(
+    const p71_ctx_t *ctx,
+    p71_aff64_t P,
+    const p71_fe64_t *pair_inv,
+    size_t c,
+    p71_fe64_t xs[4],
+    uint32_t y_odds[4],
+    int64_t deltas[4]
+) {
+    const size_t j = 2u * c;
+    const p71_gentry_t G0 = ctx->G_tbl[j];
+    const p71_gentry_t G1 = ctx->G_tbl[j + 1u];
+    const p71_fe64_t piv = pair_inv[c];
+    const p71_fe64_t iv0 = fe64_mul_nr_bmi2(piv, fe64_sub_bmi2(G1.x, P.x));
+    const p71_fe64_t iv1 = fe64_mul_nr_bmi2(piv, fe64_sub_bmi2(G0.x, P.x));
+
+    const p71_fe64_t lp0 = fe64_mul_nr_bmi2(fe64_sub_bmi2(G0.y, P.y), iv0);
+    const p71_fe64_t lm0 = fe64_mul_nr_bmi2(fe64_add_bmi2(G0.y, P.y), iv0);
+    const p71_fe64_t lp1 = fe64_mul_nr_bmi2(fe64_sub_bmi2(G1.y, P.y), iv1);
+    const p71_fe64_t lm1 = fe64_mul_nr_bmi2(fe64_add_bmi2(G1.y, P.y), iv1);
+
+    const p71_fe64_t s0  = fe64_add_bmi2(P.x, G0.x);
+    const p71_fe64_t s1  = fe64_add_bmi2(P.x, G1.x);
+
+    const p71_fe64_t xp0 = fe64_sub_bmi2(fe64_sqr_nr_bmi2(lp0), s0);
+    const p71_fe64_t xm0 = fe64_sub_bmi2(fe64_sqr_nr_bmi2(lm0), s0);
+    const p71_fe64_t xp1 = fe64_sub_bmi2(fe64_sqr_nr_bmi2(lp1), s1);
+    const p71_fe64_t xm1 = fe64_sub_bmi2(fe64_sqr_nr_bmi2(lm1), s1);
+
+    xs[0] = xp0; xs[1] = xm0; xs[2] = xp1; xs[3] = xm1;
+    y_odds[0] = fe64_mul_sub_parity_bmi2(lp0, fe64_sub_bmi2(P.x, xp0), P.y);
+    y_odds[1] = fe64_mul_sub_parity_bmi2(lm0, fe64_sub_bmi2(xm0, P.x), P.y);
+    y_odds[2] = fe64_mul_sub_parity_bmi2(lp1, fe64_sub_bmi2(P.x, xp1), P.y);
+    y_odds[3] = fe64_mul_sub_parity_bmi2(lm1, fe64_sub_bmi2(xm1, P.x), P.y);
+    const int64_t d0 = (int64_t)(j + 1u);
+    const int64_t d1 = (int64_t)(j + 2u);
+    deltas[0] = d0; deltas[1] = -d0; deltas[2] = d1; deltas[3] = -d1;
+}
+#endif
+
+#define P71_EVAL_PAIRS_8(UNWIND_FN, CHECK8_FN, CHECK4_FN) do { \
     for (size_t c = 0u; c + 1u < P71_FANOUT_M / 2u; c += 2u) { \
         p71_fe64_t xs[8]; \
         uint32_t y_odds[8]; \
         int64_t deltas[8]; \
-        p71_unwind_pair_4pts(ctx, P, pair_inv, c, xs, y_odds, deltas); \
-        p71_unwind_pair_4pts(ctx, P, pair_inv, c + 1u, xs + 4u, y_odds + 4u, deltas + 4u); \
+        UNWIND_FN(ctx, P, pair_inv, c, xs, y_odds, deltas); \
+        UNWIND_FN(ctx, P, pair_inv, c + 1u, xs + 4u, y_odds + 4u, deltas + 4u); \
         CHECK8_FN(ctx, xs, y_odds, &center_key, deltas); \
     } \
     if ((P71_FANOUT_M / 2u) & 1u) { \
         p71_fe64_t xs[4]; \
         uint32_t y_odds[4]; \
         int64_t deltas[4]; \
-        p71_unwind_pair_4pts(ctx, P, pair_inv, P71_FANOUT_M / 2u - 1u, xs, y_odds, deltas); \
+        UNWIND_FN(ctx, P, pair_inv, P71_FANOUT_M / 2u - 1u, xs, y_odds, deltas); \
         CHECK4_FN(ctx, xs, y_odds, &center_key, deltas); \
     } \
 } while (0)
@@ -3452,8 +3954,8 @@ static inline __attribute__((target("avx2,bmi,bmi2,adx"))) void p71_check_8pts_a
     } \
 } while (0)
 
-/* Scan exact [chunk_start, chunk_start + n_keys - 1] via 2049-key symmetric fan-out batches */
-#define P71_DEFINE_SCAN_SUBRANGE(FN_NAME, ATTRS, BATCH_INV_FN, SINGLE_PT_FN, EVAL_PAIRS_EXPR) \
+/* Scan exact [chunk_start, chunk_start + n_keys - 1] via symmetric fan-out batches */
+#define P71_DEFINE_SCAN_SUBRANGE(FN_NAME, ATTRS, SUB_FN, MUL_FN, MUL_NR_FN, SQR_FN, SQR_NR_FN, BATCH_INV_FN, SINGLE_PT_FN, EVAL_PAIRS_EXPR) \
 ATTRS uint64_t FN_NAME( \
     p71_ctx_t *ctx, \
     const kng_fe256_t *chunk_start, \
@@ -3484,8 +3986,8 @@ ATTRS uint64_t FN_NAME( \
                 nz_zeros = P71_FANOUT_M / 2u + 1u; \
             } else { \
                 for (size_t c = 0u; c < P71_FANOUT_M / 2u; ++c) { \
-                    const p71_fe64_t diff = fe64_sub(P.x, ctx->pair_pre[c].mid_x); \
-                    const p71_fe64_t pdx  = fe64_sub(fe64_sqr_nr(diff), ctx->pair_pre[c].half_diff_sq); \
+                    const p71_fe64_t diff = SUB_FN(P.x, ctx->pair_pre[c].mid_x); \
+                    const p71_fe64_t pdx  = SUB_FN(SQR_NR_FN(diff), ctx->pair_pre[c].half_diff_sq); \
                     if (__builtin_expect(fe64_is_zero_nr(pdx), 0)) { \
                         pair_dx[c] = fe64_zero(); \
                         nz_zeros++; \
@@ -3497,21 +3999,21 @@ ATTRS uint64_t FN_NAME( \
                     pair_dx[P71_FANOUT_M / 2u] = fe64_zero(); \
                     nz_zeros++; \
                 } else { \
-                    pair_dx[P71_FANOUT_M / 2u] = fe64_sub(ctx->step_batch.x, P.x); \
+                    pair_dx[P71_FANOUT_M / 2u] = SUB_FN(ctx->step_batch.x, P.x); \
                 } \
             } \
             BATCH_INV_FN(pair_inv, pair_dx, (size_t)P71_FANOUT_M / 2u + 1u, nz_zeros != 0u); \
             if (__builtin_expect(nz_zeros == 0u, 1)) { \
                 EVAL_PAIRS_EXPR; \
-                const p71_fe64_t lam_s = fe64_mul_nr(fe64_sub(ctx->step_batch.y, P.y), pair_inv[P71_FANOUT_M / 2u]); \
-                const p71_fe64_t nx    = fe64_sub(fe64_sub(fe64_sqr(lam_s), P.x), ctx->step_batch.x); \
-                const p71_fe64_t ny    = fe64_sub(fe64_mul(lam_s, fe64_sub(P.x, nx)), P.y); \
+                const p71_fe64_t lam_s = MUL_NR_FN(SUB_FN(ctx->step_batch.y, P.y), pair_inv[P71_FANOUT_M / 2u]); \
+                const p71_fe64_t nx    = SUB_FN(SUB_FN(SQR_FN(lam_s), P.x), ctx->step_batch.x); \
+                const p71_fe64_t ny    = SUB_FN(MUL_FN(lam_s, SUB_FN(P.x, nx)), P.y); \
                 P.x = nx; P.y = ny; P.inf = 0u; \
             } else { \
                 for (size_t j = 0u; j < P71_FANOUT_M; ++j) { \
                     const p71_gentry_t ge = ctx->G_tbl[j]; \
                     p71_aff64_t G0     = { ge.x, ge.y, 0u }; \
-                    p71_aff64_t neg_G0 = { ge.x, ge.neg_y, 0u }; \
+                    p71_aff64_t neg_G0 = { ge.x, fe64_neg(ge.y), 0u }; \
                     p71_aff64_t cp = aff64_add(P, G0); \
                     p71_aff64_t cm = aff64_add(P, neg_G0); \
                     kng_fe256_t kp, km, dj; \
@@ -3544,21 +4046,23 @@ ATTRS uint64_t FN_NAME( \
     return checked; \
 }
 
-P71_DEFINE_SCAN_SUBRANGE(p71_scan_subrange, static, fe64_batch_inv_inplace, p71_check_single_pt, P71_EVAL_PAIRS_4())
+P71_DEFINE_SCAN_SUBRANGE(p71_scan_subrange, static, fe64_sub, fe64_mul, fe64_mul_nr, fe64_sqr, fe64_sqr_nr, fe64_batch_inv_inplace, p71_check_single_pt, P71_EVAL_PAIRS_4())
 #if P71_HAS_X86_RUNTIME_SIMD && defined(__SIZEOF_INT128__)
 P71_DEFINE_SCAN_SUBRANGE(
     p71_scan_subrange_x86_avx2,
     static __attribute__((target("avx2,bmi,bmi2,adx"))),
+    fe64_sub_bmi2, fe64_mul_bmi2, fe64_mul_nr_bmi2, fe64_sqr_nr_bmi2, fe64_sqr_nr_bmi2,
     fe64_batch_inv_inplace_bmi2,
     p71_check_single_pt,
-    P71_EVAL_PAIRS_8(p71_check_8pts_avx2, p71_check_4pts)
+    P71_EVAL_PAIRS_8(p71_unwind_pair_4pts_bmi2, p71_check_8pts_avx2, p71_check_4pts)
 )
 P71_DEFINE_SCAN_SUBRANGE(
     p71_scan_subrange_x86_shani_avx2,
     static __attribute__((target("avx2,bmi,bmi2,adx,sha,sse4.1,ssse3"))),
+    fe64_sub_bmi2, fe64_mul_bmi2, fe64_mul_nr_bmi2, fe64_sqr_nr_bmi2, fe64_sqr_nr_bmi2,
     fe64_batch_inv_inplace_bmi2,
     p71_check_single_pt_shani,
-    P71_EVAL_PAIRS_8(p71_check_8pts_shani_avx2, p71_check_4pts_shani)
+    P71_EVAL_PAIRS_8(p71_unwind_pair_4pts_bmi2, p71_check_8pts_shani_avx2, p71_check_4pts_shani)
 )
 #endif
 #undef P71_DEFINE_SCAN_SUBRANGE
@@ -3787,9 +4291,8 @@ bool p71_scan_cpu(const p71_config_t *cfg, p71_result_t *out) {
             p71_fe64_t iz3 = fe64_mul(iz2, invs[j]);
             p71_aff64_t a = { fe64_mul(jpts[j].x, iz2), fe64_mul(jpts[j].y, iz3), 0u };
             if (j < P71_FANOUT_M) {
-                ctx->G_tbl[j].x     = a.x;
-                ctx->G_tbl[j].y     = a.y;
-                ctx->G_tbl[j].neg_y = fe64_neg(a.y);
+                ctx->G_tbl[j].x = a.x;
+                ctx->G_tbl[j].y = a.y;
             } else {
                 ctx->step_batch = a;
             }

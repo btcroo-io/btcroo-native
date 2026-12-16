@@ -51,6 +51,9 @@ docker run --rm \
         act["sm_100"] = "k_walk_batch_sm61<512>"
         act["sm_120"] = "k_walk_batch_sm61<512>"
         extra["sm_89:onchip_512_0_3"] = "k_walk_m1_onchip<512,1,0,3,0>"
+        extra["sm_61:p71_fanout"]     = "k_p71_scan_fanout(sm_61)"
+        extra["sm_75:p71_fanout"]     = "k_p71_scan_fanout(sm_75)"
+        extra["sm_89:p71_fanout"]     = "k_p71_scan_fanout(sm_89)"
         cur_key = ""; want_entry = 0
       }
       /Compiling entry function/ {
@@ -69,6 +72,8 @@ docker run --rm \
           if (cur_sm != "" && act[cur_sm] == cur_k) cur_key = cur_sm
         } else if ($0 ~ /_Z16k_walk_m1_onchipILj512ELj1ELj0ELj3E(Lj0)?E/ && cur_sm == "sm_89") {
           cur_key = "sm_89:onchip_512_0_3"
+        } else if ($0 ~ /_Z17k_p71_scan_fanout/ && (cur_sm == "sm_61" || cur_sm == "sm_75" || cur_sm == "sm_89")) {
+          cur_key = cur_sm ":p71_fanout"
         }
         if (cur_key != "") {
           want_entry = 1
@@ -76,7 +81,7 @@ docker run --rm \
         }
         next
       }
-      want_entry == 1 && /Function properties for _Z(17k_walk_batch_sm61|15k_walk_batch_m4|12k_walk_batch|16k_walk_m1_onchip)/ {
+      want_entry == 1 && /Function properties for _Z(17k_walk_batch_sm61|15k_walk_batch_m4|12k_walk_batch|16k_walk_m1_onchip|17k_p71_scan_fanout)/ {
         want_entry = 2
         next
       }
@@ -114,23 +119,23 @@ docker run --rm \
           printf "[ptxas] %-6s ACTIVE %-28s regs=%3d spills=%d B / %d B\n", sm, act[sm], rg[sm], sp_st[sm], sp_ld[sm]
           if (sp_st[sm] != 0 || sp_ld[sm] != 0) bad++
         }
-        split("sm_89:onchip_512_0_3", exs, " ")
-        for (i = 1; i <= 1; i++) {
+        n_ex = split("sm_89:onchip_512_0_3 sm_61:p71_fanout sm_75:p71_fanout sm_89:p71_fanout", exs, " ")
+        for (i = 1; i <= n_ex; i++) {
           ek = exs[i]
           if (!seen[ek]) {
-            printf "[ptxas] FAIL: missing onchip kernel for %s\n", ek
+            printf "[ptxas] FAIL: missing extra kernel for %s\n", ek
             bad++
             continue
           }
           count++
-          printf "[ptxas] %-6s ONCHIP %-28s regs=%3d spills=%d B / %d B\n", substr(ek, 1, 5), extra[ek], rg[ek], sp_st[ek], sp_ld[ek]
+          printf "[ptxas] %-6s EXTRA  %-28s regs=%3d spills=%d B / %d B\n", substr(ek, 1, 5), extra[ek], rg[ek], sp_st[ek], sp_ld[ek]
           if (sp_st[ek] != 0 || sp_ld[ek] != 0) bad++
         }
-        if (count != 10 || bad != 0) {
+        if (count != 13 || bad != 0) {
           printf "[ptxas] FAIL: count=%d bad=%d\n", count, bad
           exit 1
         }
-        print "[ptxas] PASS: 10/10 active + promoted onchip kernels have 0 B / 0 B register spills."
+        print "[ptxas] PASS: 13/13 P140 + P71 CUDA kernels have 0 B / 0 B register spills."
       }
     '\'' /tmp/ptxas_fatbin.log
 
