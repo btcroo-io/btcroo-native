@@ -165,14 +165,16 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             const uint32_t _esc_att  = kng_hot_esc_att((P_HOT).w);                                 \
             const uint32_t _l3_in    = kng_hot_lo7((P_HOT).w);                                     \
                                                                                                    \
-            Fe256 _jx_jt = ld_jump_jx(_jt);                                                        \
-            Fe256 _jy_jt = ld_jump_jy(_jt);                                                        \
-            Fe256 _da    = fe_sub_walk_dev(_jx_jt, ld_jump_jx(_it));                               \
-            Fe256 _db    = _jy_jt;                                                                 \
-            fe_neg_cond_walk_nz(_db, _step_neg);                                                   \
-            _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                            \
-            Fe256 _num     = fe_add_lazy_wh(fe_mul_walk((P_WY), _da), _db);                        \
+            Fe256 _num = fe_mul_walk((P_WY), fe_sub_walk_dev(ld_jump_jx(_jt), ld_jump_jx(_it)));   \
+            asm volatile("" ::: "memory");                                                         \
+            {                                                                                      \
+                Fe256 _db = ld_jump_jy(_jt);                                                       \
+                fe_neg_cond_walk_nz(_db, _step_neg);                                               \
+                _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                        \
+                _num = fe_add_lazy_wh(_num, _db);                                                  \
+            }                                                                                      \
             Fe256 _q       = fe_mul_walk(_num, _inv_b);                                            \
+            asm volatile("" ::: "memory");                                                         \
             Fe256 _lam_cur = fe_add_wh_norm((P_WY), _q);                                           \
             if (__builtin_expect(!fe_is_zero_dev(_lam_cur), 1)) {                                  \
                 fe_neg_cond_walk_nz(_lam_cur, _step_neg ^ 1u);                                     \
@@ -180,10 +182,11 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
             Fe256 _lam2   = fe_sqr_walk(_lam_cur);                                                 \
             (P_WY)        = _lam_cur;                                                              \
+            Fe256 _jx_jt  = ld_jump_jx(_jt);                                                       \
             Fe256 _rx     = fe_sub2_norm(_lam2, (P_WX), _jx_jt);                                   \
             Fe256 _dx_prv = fe_sub_walk_dev(_rx, _jx_jt);                                          \
             int _sgn      = fe_limb7_msb_sign_walk_dev(                                            \
-                _jy_jt, _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);                        \
+                ld_jump_jy(_jt), _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);               \
                                                                                                    \
             if (__builtin_expect(_sgn == 0, 0)) {                                                  \
                 loc_ovf++;                                                                         \
@@ -435,7 +438,9 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             Fe256 _inv_b;                                                                          \
             if (__builtin_expect(_s + 1u < b_th, 1)) {                                             \
                 Fe256 _inv_next = fe_mul_walk(inv_all, _dx);                                       \
+                asm volatile("" ::: "memory");                                                     \
                 _inv_b          = fe_mul_walk(inv_all, _p);                                        \
+                asm volatile("" ::: "memory");                                                     \
                 inv_all         = _inv_next;                                                       \
             } else {                                                                               \
                 _inv_b          = inv_all;                                                         \
@@ -451,14 +456,16 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                 const uint32_t _esc_att  = kng_hot_esc_att(_hot.w);                                \
                 const uint32_t _l3_in    = kng_hot_lo7(_hot.w);                                    \
                                                                                                    \
-                Fe256 _jx_jt = ld_jump_jx(_jt);                                                    \
-                Fe256 _jy_jt = ld_jump_jy(_jt);                                                    \
-                Fe256 _da    = fe_sub_walk_dev(_jx_jt, ld_jump_jx(_it));                           \
-                Fe256 _db    = _jy_jt;                                                             \
-                fe_neg_cond_walk_nz(_db, _step_neg);                                               \
-                _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                        \
-                Fe256 _num     = fe_add_lazy_wh(fe_mul_walk(_wlam, _da), _db);                     \
+                Fe256 _num = fe_mul_walk(_wlam, fe_sub_walk_dev(ld_jump_jx(_jt), ld_jump_jx(_it)));\
+                asm volatile("" ::: "memory");                                                     \
+                {                                                                                  \
+                    Fe256 _db = ld_jump_jy(_jt);                                                   \
+                    fe_neg_cond_walk_nz(_db, _step_neg);                                           \
+                    _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                    \
+                    _num = fe_add_lazy_wh(_num, _db);                                              \
+                }                                                                                  \
                 Fe256 _q       = fe_mul_walk(_num, _inv_b);                                        \
+                asm volatile("" ::: "memory");                                                     \
                 Fe256 _lam_cur = fe_add_wh_norm(_wlam, _q);                                        \
                 if (__builtin_expect(!fe_is_zero_dev(_lam_cur), 1)) {                              \
                     fe_neg_cond_walk_nz(_lam_cur, _step_neg ^ 1u);                                 \
@@ -466,10 +473,11 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
                 Fe256 _lam2   = fe_sqr_walk(_lam_cur);                                             \
                 store_pts_wt_ptr(_cur_wy, _lam_cur);                                               \
+                Fe256 _jx_jt  = ld_jump_jx(_jt);                                                   \
                 _rx           = fe_sub2_norm(_lam2, _wx, _jx_jt);                                  \
                 Fe256 _dx_prv = fe_sub_walk_dev(_rx, _jx_jt);                                      \
                 int _sgn      = fe_limb7_msb_sign_walk_dev(                                        \
-                    _jy_jt, _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);                    \
+                    ld_jump_jy(_jt), _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);           \
                                                                                                    \
                 if (__builtin_expect(_sgn == 0, 0)) {                                              \
                     loc_ovf++;                                                                     \
