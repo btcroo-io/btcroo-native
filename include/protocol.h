@@ -15,7 +15,7 @@ extern "C" {
  * ============================================================================ */
 
 #define KNG_PUZZLE_ID                   "puzzle-140"
-#define KNG_EPOCH                       "p140-v3"
+#define KNG_EPOCH                       "p140-v4"
 #define KNG_NEXT_PUZZLE_ID              "puzzle-145"
 #define KNG_PUZZLE_ADDR                 "1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo"
 #define KNG_DEMO_BTC_ADDRESS            "bc1q5l2ur80xdry7774esfmp5vwswx7z2qsaulnhpu"
@@ -23,7 +23,7 @@ extern "C" {
 #define KNG_SCHEDULE_FILENAME           "sched_xiii_bal_7200_nb128.k13"
 
 #ifndef KNG_NATIVE_CLIENT_VERSION
-#define KNG_NATIVE_CLIENT_VERSION       "0.3.12"
+#define KNG_NATIVE_CLIENT_VERSION       "0.4.0"
 #endif
 #define KNG_VERSION_CHECK_INTERVAL_SEC  3600u
 #define KNG_UPDATE_NOTICE_INTERVAL_SEC  1800u
@@ -47,11 +47,13 @@ extern "C" {
 #define KNG_MICRO_DP_NATIVE_HI          0u
 #define KNG_MICRO_DP_NATIVE_LO          0x10000000u
 
-/* Universal Jump Parameters (k_shift = 0, exact 128-bit delta_L) */
+/* Universal Jump Parameters (p140-v4 Wormhole V2: 16 main + 4 esc + 32 brent, k_shift = 0) */
 #define KNG_MODULUS_L                   7200u
-#define KNG_JUMP_COUNT                  512u
-#define KNG_ESCAPE_COUNT                64u
+#define KNG_JUMP_COUNT                  16u
+#define KNG_ESCAPE_COUNT                4u
 #define KNG_BRENT_COUNT                 32u
+#define KNG_HOT_JUMP_TOT                (KNG_JUMP_COUNT + KNG_ESCAPE_COUNT)
+#define KNG_LUT_TOT                     (KNG_HOT_JUMP_TOT + KNG_BRENT_COUNT)
 #define KNG_GWIN_ENTRIES                (24u * 256u)
 #define KNG_UNIVERSAL_JUMP_MAX_MULT_HEX "56cb485f6f831c85a824a127"
 #define KNG_UNIVERSAL_JUMP_MAX_MULT_HI  0x0000000056cb485fULL
@@ -71,6 +73,7 @@ extern "C" {
 
 #define KNG_PTS_WX                      0u
 #define KNG_PTS_WY                      2u
+#define KNG_PTS_WLAM                    2u
 #define KNG_PTS_WZ                      4u
 #define KNG_PTS_PREF                    6u
 
@@ -223,30 +226,77 @@ typedef struct {
 #  define KNG_HD
 #endif
 
-/* Canonical Min-X META_FLAGS bit-packing helpers (exact WebGPU/CUDA ABI) */
-KNG_HD static inline uint32_t kng_pack_flags(
+/* p140-v4 Wormhole V2 META_FLAGS bit-packing (exact CUDA/CPU/WebGPU/WASM ABI):
+ *   bits [0..2]   (3b): mode (0=NORM, 1=CANON_FIND, 2=CANON_SEEK, 3=DEAD, 4=CANON_ESC)
+ *   bit  [3]      (1b): step_neg (0 => y^+ = -(J_y[i_cur] + lam*(x - J_x[i_cur])), 1 => +(...))
+ *   bit  [4]      (1b): eps_neg (cumulative scalar/species negation relative to spawn (a0, s0))
+ *   bits [5..9]   (5b): a0 + 16 (species in {-9,-3,-1,0,1,3,9})
+ *   bits [10..11] (2b): esc_att (0..3 consecutive 2-cycle escape counter)
+ *   bits [12..17] (6b): i_cur (0..51 jump index that produced (wx, wlam))
+ *   bits [18..23] (6b): j_next (0..51 pre-selected next jump index)
+ *   bit  [30]     (1b): needs_proj (1 while spawned point is unprojected Jacobian)
+ */
+KNG_HD static inline uint32_t kng_pack_flags_wh(
     uint32_t mode,
-    uint32_t esc2,
+    uint32_t step_neg,
     uint32_t eps_neg,
     int32_t  a0,
-    uint32_t p1,
+    uint32_t esc_att,
+    uint32_t i_cur,
+    uint32_t j_next,
     uint32_t needs_proj
 ) {
     uint32_t a_enc = (uint32_t)(a0 + 16) & 0x1fu;
     return (mode & 0x7u)
-         | ((esc2 & 0x1u) << 3u)
+         | ((step_neg & 0x1u) << 3u)
          | ((eps_neg & 0x1u) << 4u)
          | (a_enc << 5u)
-         | ((p1 & 0xfffffu) << 10u)
+         | ((esc_att & 0x3u) << 10u)
+         | ((i_cur & 0x3fu) << 12u)
+         | ((j_next & 0x3fu) << 18u)
          | ((needs_proj & 0x1u) << 30u);
 }
 
+KNG_HD static inline uint32_t kng_dead_flags(void) {
+    return kng_pack_flags_wh(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u, 0u, 0u);
+}
+
 KNG_HD static inline uint32_t kng_flag_mode(uint32_t f)       { return f & 0x7u; }
-KNG_HD static inline uint32_t kng_flag_esc2(uint32_t f)       { return (f >> 3u) & 0x1u; }
+KNG_HD static inline uint32_t kng_flag_step_neg(uint32_t f)   { return (f >> 3u) & 0x1u; }
 KNG_HD static inline uint32_t kng_flag_eps_neg(uint32_t f)    { return (f >> 4u) & 0x1u; }
 KNG_HD static inline int32_t  kng_flag_a0(uint32_t f)         { return (int32_t)((f >> 5u) & 0x1fu) - 16; }
-KNG_HD static inline uint32_t kng_flag_p1(uint32_t f)         { return (f >> 10u) & 0xfffffu; }
+KNG_HD static inline uint32_t kng_flag_esc_att(uint32_t f)    { return (f >> 10u) & 0x3u; }
+KNG_HD static inline uint32_t kng_flag_i_cur(uint32_t f)      { return (f >> 12u) & 0x3fu; }
+KNG_HD static inline uint32_t kng_flag_j_next(uint32_t f)     { return (f >> 18u) & 0x3fu; }
 KNG_HD static inline uint32_t kng_flag_needs_proj(uint32_t f) { return (f >> 30u) & 0x1u; }
+
+KNG_HD static inline uint32_t kng_wh_main_j(uint32_t x2, uint32_t x3) {
+    return (x2 ^ (x3 * 0x9e3779b9u)) & (KNG_JUMP_COUNT - 1u);
+}
+
+KNG_HD static inline uint32_t kng_wh_esc_j(uint32_t x0, uint32_t x1, uint32_t esc_att) {
+    return KNG_JUMP_COUNT + (((x0 ^ (x1 * 0x9e3779b9u)) + esc_att) & (KNG_ESCAPE_COUNT - 1u));
+}
+
+KNG_HD static inline uint32_t kng_wh_brent_j(uint32_t x0, uint32_t x1, uint32_t reentry) {
+    return KNG_HOT_JUMP_TOT + (((x0 ^ (x1 * 0x2545f491u)) + reentry) & (KNG_BRENT_COUNT - 1u));
+}
+
+KNG_HD static inline uint64_t kng_wh_state64(uint32_t x0, uint32_t x1, uint32_t j_next, uint32_t esc_att) {
+    return (((uint64_t)x1) << 32)
+         | (uint64_t)(x0 & ~0x1ffu)
+         | ((uint64_t)(esc_att & 0x3u) << 7)
+         | (uint64_t)(j_next & 0x7fu);
+}
+
+/* Exact MSB quotient canonicalization predicate: y <= (p - 1)/2 = 0x7FFFFFFF...FFFFFFFF_7FFFFE17 */
+KNG_HD static inline bool kng_fe_le_half_p(const kng_fe256_t *y) {
+    if (y->d[7] != 0x7fffffffu) return y->d[7] < 0x7fffffffu;
+    for (int i = 6; i >= 1; --i) {
+        if (y->d[i] != 0xffffffffu) return true;
+    }
+    return y->d[0] <= 0x7ffffe17u;
+}
 
 KNG_HD static inline bool kng_is_thresh_hit(const kng_fe256_t *x, uint32_t hi, uint32_t lo) {
     return (x->d[5] < hi) || (x->d[5] == hi && x->d[4] < lo);
@@ -297,6 +347,63 @@ bool kng_verify_dp_invariant(
     const kng_fe256_t *x,
     const kng_s192_t *s,
     int32_t a_cur
+);
+void kng_wh_load_jump(
+    const uint32_t *lut,
+    uint32_t j,
+    kng_fe256_t *out_jx,
+    kng_fe256_t *out_jy,
+    kng_u128_t *out_jm
+);
+bool kng_wh_bootstrap_affine(
+    const uint32_t *lut,
+    const kng_fe256_t *x_in,
+    const kng_fe256_t *y_in,
+    kng_fe256_t *out_wx,
+    kng_fe256_t *out_wlam,
+    uint32_t *out_eps_neg,
+    uint32_t *out_i_cur,
+    uint32_t *out_j_next
+);
+bool kng_wh_reconstruct_y_plus(
+    const uint32_t *lut,
+    const kng_fe256_t *wx,
+    const kng_fe256_t *wlam,
+    uint32_t i_cur,
+    uint32_t step_neg,
+    kng_fe256_t *out_y_plus
+);
+bool kng_verify_wh_state_invariant(
+    const uint32_t *lut,
+    const kng_affine_t species_pts[4],
+    const kng_fe256_t *wx,
+    const kng_fe256_t *wlam,
+    const kng_s192_t *s0,
+    const kng_u128_t *dl,
+    uint32_t flags,
+    uint32_t L
+);
+void kng_wh_ref_step_rare(
+    uint32_t *io_mode,
+    uint32_t *io_j_next,
+    uint32_t *r0, uint32_t *r1, uint32_t *r2, uint32_t *r3,
+    uint32_t *r4, uint32_t *r5, uint32_t *r6, uint32_t *r7, uint32_t *r8,
+    uint32_t cur_x0, uint32_t cur_x1, uint32_t esc_att,
+    bool do_rare, uint64_t max_trail_ticks
+);
+void kng_wh_ref_step_one(
+    kng_fe256_t *io_wx,
+    kng_fe256_t *io_wlam,
+    kng_u128_t *io_dl,
+    uint32_t *io_flags,
+    uint32_t *r0, uint32_t *r1, uint32_t *r2, uint32_t *r3,
+    uint32_t *r4, uint32_t *r5, uint32_t *r6, uint32_t *r7, uint32_t *r8,
+    const uint32_t *lut,
+    bool do_rare,
+    uint64_t max_trail_ticks,
+    kng_fe256_t *out_dp_x,
+    kng_u128_t *out_dp_dl,
+    uint32_t *out_dp_eps_neg
 );
 
 /* Jump Table & Schedule Builder API (src/jump_table.c) */

@@ -43,9 +43,9 @@ static double bench_monotonic_ms(void) {
 
 /* ============================================================================
  * Bit-Exact Cross-Engine Parity & Safety Verification Harness
- *   1. Puzzle #140 Jump LUT (512/64/32) + Species + K13B Schedule parity
+ *   1. Puzzle #140 Jump LUT (16/4/32 Wormhole V2) + Species + K13B Schedule parity
  *   2. Exact 19 BIP-173 / BIP-350 / Base58Check Bitcoin address test vectors
- *   3. Exact CPU Reference Canonical Min-X Walk (100% curve invariant + merge)
+ *   3. Exact CPU Reference Wormhole V2 Canonical Min-X Walk (100% curve invariant + merge)
  *   4. Atomic checkpoint.bin save/reload + CRC32C bit-flip + epoch mismatch
  *   5. Safety Watchdog PI Thermal Governor + 0-RPM Fan + Fail-Safe + TDR tuner
  * ============================================================================ */
@@ -98,43 +98,43 @@ static int test_lut_and_k13b(const char *k13_path, bool dump_json) {
     }
     kng_free_tables(&emb_tables);
 
-    kng_fe256_t j0_x, j511_x, e0_x, e63_x, b0_x, b31_x;
-    memcpy(j0_x.d,   tables.lut_words + 0u,             32);
-    memcpy(j511_x.d, tables.lut_words + 511u * 8u,      32);
-    memcpy(e0_x.d,   tables.lut_words + 10240u,         32);
-    memcpy(e63_x.d,  tables.lut_words + 10240u + 63u*8u, 32);
-    memcpy(b0_x.d,   tables.lut_words + 11520u,         32);
-    memcpy(b31_x.d,  tables.lut_words + 11520u + 31u*8u, 32);
+    kng_fe256_t j0_x, j15_x, e0_x, e3_x, b0_x, b31_x;
+    memcpy(j0_x.d,  tables.lut_words + 0u,             32);
+    memcpy(j15_x.d, tables.lut_words + 15u * 8u,       32);
+    memcpy(e0_x.d,  tables.lut_words + 10240u,         32);
+    memcpy(e3_x.d,  tables.lut_words + 10240u + 3u*8u, 32);
+    memcpy(b0_x.d,  tables.lut_words + 11520u,         32);
+    memcpy(b31_x.d, tables.lut_words + 11520u + 31u*8u, 32);
 
-    char j0_h[65], j511_h[65], e0_h[65], e63_h[65], b0_h[65], b31_h[65];
+    char j0_h[65], j15_h[65], e0_h[65], e3_h[65], b0_h[65], b31_h[65];
     char q0_h[65], q3_h[65], q9_h[65];
-    char j0_m[33], j511_m[33], e0_m[33], b31_m[33];
+    char j0_m[33], j15_m[33], e0_m[33], b31_m[33];
     kng_fe_to_hex(j0_h, &j0_x);
-    kng_fe_to_hex(j511_h, &j511_x);
+    kng_fe_to_hex(j15_h, &j15_x);
     kng_fe_to_hex(e0_h, &e0_x);
-    kng_fe_to_hex(e63_h, &e63_x);
+    kng_fe_to_hex(e3_h, &e3_x);
     kng_fe_to_hex(b0_h, &b0_x);
     kng_fe_to_hex(b31_h, &b31_x);
     kng_fe_to_hex(q0_h, &tables.species_pts[1].x);
     kng_fe_to_hex(q3_h, &tables.species_pts[2].x);
     kng_fe_to_hex(q9_h, &tables.species_pts[3].x);
-    u128_words_to_hex(j0_m,   tables.lut_words + 8192u);
-    u128_words_to_hex(j511_m, tables.lut_words + 8192u + 511u * 4u);
-    u128_words_to_hex(e0_m,   tables.lut_words + 11264u);
-    u128_words_to_hex(b31_m,  tables.lut_words + 12032u + 31u * 4u);
+    u128_words_to_hex(j0_m,  tables.lut_words + 8192u);
+    u128_words_to_hex(j15_m, tables.lut_words + 8192u + 15u * 4u);
+    u128_words_to_hex(e0_m,  tables.lut_words + 11264u);
+    u128_words_to_hex(b31_m, tables.lut_words + 12032u + 31u * 4u);
 
     if (dump_json) {
         printf(
             "{\"lutWords\":%zu,\"schedWords\":%zu,\"fromK13b\":%s,"
             "\"lutSha256\":\"%s\",\"schedSha256\":\"%s\","
-            "\"j0X\":\"%s\",\"j511X\":\"%s\",\"e0X\":\"%s\",\"e63X\":\"%s\","
+            "\"j0X\":\"%s\",\"j15X\":\"%s\",\"e0X\":\"%s\",\"e3X\":\"%s\","
             "\"b0X\":\"%s\",\"b31X\":\"%s\",\"q0X\":\"%s\",\"q3X\":\"%s\",\"q9X\":\"%s\","
-            "\"j0Mult\":\"%s\",\"j511Mult\":\"%s\",\"e0Mult\":\"%s\",\"b31Mult\":\"%s\"}\n",
+            "\"j0Mult\":\"%s\",\"j15Mult\":\"%s\",\"e0Mult\":\"%s\",\"b31Mult\":\"%s\"}\n",
             tables.lut_word_count, tables.sched_word_count,
             tables.meta.from_k13b ? "true" : "false",
             lut_sha, sched_sha,
-            j0_h, j511_h, e0_h, e63_h, b0_h, b31_h, q0_h, q3_h, q9_h,
-            j0_m, j511_m, e0_m, b31_m
+            j0_h, j15_h, e0_h, e3_h, b0_h, b31_h, q0_h, q3_h, q9_h,
+            j0_m, j15_m, e0_m, b31_m
         );
     } else {
         printf("[PASS] Test 1: Puzzle #140 LUT (%zu words) & Schedule (%zu words, k13b=%d)\n",
@@ -142,7 +142,7 @@ static int test_lut_and_k13b(const char *k13_path, bool dump_json) {
         printf("       LUT   SHA-256: %s\n", lut_sha);
         printf("       Sched SHA-256: %s\n", sched_sha);
         printf("       J[0].x       : %s (mult=0x%s)\n", j0_h, j0_m);
-        printf("       J[511].x     : %s (mult=0x%s)\n", j511_h, j511_m);
+        printf("       J[15].x      : %s (mult=0x%s)\n", j15_h, j15_m);
         printf("       Q0.x         : %s\n", q0_h);
     }
 
@@ -215,13 +215,12 @@ static int test_btc_vectors(void) {
 /* ==================== Test 3: CPU Reference Canonical Min-X Walk & Curve Invariant ==================== */
 
 typedef struct {
-    kng_fe256_t wx, wy;
+    kng_fe256_t wx, wy; /* wy stores Wormhole V2 implicit slope wlam */
     kng_s192_t  s0;
     kng_u128_t  delta_l;
     uint32_t    flags;
-    uint64_t    tort_s, tort_f;
-    uint32_t    blam, bpow_exp, cy_steps, reentry;
-    uint64_t    trl, prev_cmin, batch;
+    uint32_t    r0, r1, r2, r3, r4, r5, r6, r7, r8;
+    uint64_t    batch;
 } cpu_walker_t;
 
 static uint64_t ref_splitmix64(uint64_t *s) {
@@ -234,6 +233,7 @@ static uint64_t ref_splitmix64(uint64_t *s) {
 
 static void cpu_walker_init_at(
     cpu_walker_t *w,
+    const uint32_t *lut,
     const kng_affine_t species_pts[4],
     int32_t a0,
     int64_t s0_val,
@@ -265,21 +265,55 @@ static void cpu_walker_init_at(
         kng_affine_add(&pt, &a_pt, &sp);
     }
 
-    uint32_t eps_neg = pt.y.d[0] & 1u;
-    if (eps_neg) kng_fe_neg(&pt.y, &pt.y);
+    uint32_t eps_neg = 0u, i_cur = 0u, j_next = 0u;
+    (void)kng_wh_bootstrap_affine(lut, &pt.x, &pt.y, &w->wx, &w->wy, &eps_neg, &i_cur, &j_next);
 
-    w->wx = pt.x;
-    w->wy = pt.y;
-    uint32_t rand_p1 = (uint32_t)(ref_splitmix64(rng) & 0xfffffu);
-    w->flags     = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, rand_p1, 0u);
-    w->tort_s    = ((uint64_t)w->wx.d[1] << 32) | w->wx.d[0];
-    w->tort_f    = w->tort_s;
-    w->blam      = (uint32_t)(ref_splitmix64(rng) & 15u);
-    w->bpow_exp  = 1u + (uint32_t)(ref_splitmix64(rng) % 11u);
-    w->prev_cmin = ref_splitmix64(rng);
-    w->reentry   = (uint32_t)(ref_splitmix64(rng) & 31u);
-    w->trl       = ref_splitmix64(rng) & 0xffffULL;
-    w->batch     = batch_phase;
+    uint64_t st64   = kng_wh_state64(w->wx.d[0], w->wx.d[1], j_next, 0u);
+    uint32_t blam   = (uint32_t)(ref_splitmix64(rng) & 15u);
+    uint32_t bpow   = 1u + (uint32_t)(ref_splitmix64(rng) % 9u);
+    uint32_t reent  = (uint32_t)(ref_splitmix64(rng) & 31u);
+    uint64_t hist   = ref_splitmix64(rng) & 0x7fffffffffffffffULL;
+    uint64_t trl    = ref_splitmix64(rng) & 0xffffULL;
+
+    w->flags = kng_pack_flags_wh(KNG_MODE_NORM, 1u, eps_neg, a0, 0u, i_cur, j_next, 0u);
+    w->r0    = (uint32_t)st64;
+    w->r1    = (uint32_t)(st64 >> 32);
+    w->r2    = w->r0;
+    w->r3    = w->r1;
+    w->r4    = (blam & 0xffffu) | ((reent & 31u) << 16u) | ((bpow & 31u) << 27u);
+    w->r5    = (uint32_t)trl;
+    w->r6    = (uint32_t)(trl >> 32);
+    w->r7    = (uint32_t)hist;
+    w->r8    = (uint32_t)(hist >> 32);
+    w->batch = batch_phase;
+}
+
+static bool cpu_walker_step_ex(
+    cpu_walker_t *w,
+    const uint32_t *lut,
+    uint32_t L,
+    const kng_affine_t species_pts[4],
+    bool verify_every_step,
+    kng_fe256_t *out_dp_x,
+    kng_u128_t *out_dp_dl,
+    uint32_t *out_dp_eps
+) {
+    bool do_rare = ((w->batch & 15ULL) == 0ULL);
+    w->batch++;
+
+    kng_wh_ref_step_one(
+        &w->wx, &w->wy, &w->delta_l, &w->flags,
+        &w->r0, &w->r1, &w->r2, &w->r3, &w->r4, &w->r5, &w->r6, &w->r7, &w->r8,
+        lut, do_rare, 0ULL, out_dp_x, out_dp_dl, out_dp_eps);
+    if (kng_flag_mode(w->flags) == KNG_MODE_DEAD) return false;
+
+    if (verify_every_step) {
+        if (!kng_verify_wh_state_invariant(
+                lut, species_pts, &w->wx, &w->wy, &w->s0, &w->delta_l, w->flags, L)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool cpu_walker_step(
@@ -289,133 +323,7 @@ static bool cpu_walker_step(
     const kng_affine_t species_pts[4],
     bool verify_every_step
 ) {
-    bool do_rare = ((w->batch & 15ULL) == 0ULL);
-    w->batch++;
-
-    uint32_t mode    = kng_flag_mode(w->flags);
-    uint32_t esc2    = kng_flag_esc2(w->flags);
-    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
-    int32_t  a0      = kng_flag_a0(w->flags);
-    uint32_t p1_old  = kng_flag_p1(w->flags);
-    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
-
-    kng_affine_t jp;
-    jp.inf = 0u;
-    kng_u128_t jmult;
-
-    if (mode == KNG_MODE_CANON_ESC) {
-        uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + w->reentry) & 31u;
-        memcpy(jp.x.d,  lut + 11520u + j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 11776u + j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 12032u + j_idx * 4u, 16);
-    } else if (esc2 != 0u) {
-        uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
-        memcpy(jp.x.d,  lut + 10240u + j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 10752u + j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 11264u + j_idx * 4u, 16);
-    } else {
-        uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
-        memcpy(jp.x.d,  lut + 0u    + j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 4096u + j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 8192u + j_idx * 4u, 16);
-    }
-
-    kng_affine_t cur = { w->wx, w->wy, 0u }, nxt;
-    kng_affine_add(&nxt, &cur, &jp);
-    if (nxt.inf) return false;
-
-    kng_u128_add(&w->delta_l, &w->delta_l, &jmult);
-    if ((nxt.y.d[0] & 1u) != 0u) {
-        kng_fe_neg(&nxt.y, &nxt.y);
-        eps_neg ^= 1u;
-        kng_u128_neg(&w->delta_l, &w->delta_l);
-    }
-    w->wx = nxt.x;
-    w->wy = nxt.y;
-
-    if (verify_every_step) {
-        kng_s192_t s_cur;
-        kng_s192_reconstruct(&s_cur, &w->s0, eps_neg, &w->delta_l, L);
-        int32_t a_cur = eps_neg ? -a0 : a0;
-        if (!kng_verify_dp_invariant(species_pts, &w->wx, &s_cur, a_cur)) {
-            return false;
-        }
-        if ((w->wy.d[0] & 1u) != 0u) return false;
-    }
-
-    uint64_t cur64  = ((uint64_t)w->wx.d[1] << 32) | w->wx.d[0];
-    uint32_t cur_lo = w->wx.d[0] & 0xfffffu;
-
-    if (mode == KNG_MODE_CANON_ESC) {
-        w->flags    = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, cur_lo, 0u);
-        w->tort_s   = cur64;
-        w->tort_f   = cur64;
-        w->blam     = 0u;
-        w->bpow_exp = 1u;
-        if (do_rare) w->trl++;
-        return true;
-    }
-
-    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
-    if (esc2 != 0u) {
-        next_esc2 = 0u;
-        next_p1   = cur_lo;
-    } else {
-        uint32_t old_lo = old_x0 & 0xfffffu;
-        bool cur_lt_old = (w->wx.d[1] < old_x1) || (w->wx.d[1] == old_x1 && w->wx.d[0] < old_x0);
-        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
-        next_esc2 = trig_2 ? 1u : 0u;
-        next_p1   = old_lo;
-    }
-
-    uint32_t next_mode = mode;
-    if (mode == KNG_MODE_CANON_FIND) {
-        w->cy_steps++;
-        if (next_esc2 == 0u) {
-            if (cur64 < w->tort_f) w->tort_f = cur64;
-            if (cur64 == w->tort_s) {
-                if (w->tort_f == w->prev_cmin) w->reentry = (w->reentry + 1u) & 31u;
-                else { w->reentry = 0u; w->prev_cmin = w->tort_f; }
-                if (cur64 == w->tort_f) next_mode = KNG_MODE_CANON_ESC;
-                else { next_mode = KNG_MODE_CANON_SEEK; w->cy_steps = 0u; }
-            } else if (w->cy_steps >= 512u) {
-                next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-                w->blam = 0u; w->bpow_exp = 1u;
-            }
-        } else if (w->cy_steps >= 512u) {
-            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-            w->blam = 0u; w->bpow_exp = 1u;
-        }
-        if (do_rare) w->trl++;
-    } else if (mode == KNG_MODE_CANON_SEEK) {
-        w->cy_steps++;
-        if (next_esc2 == 0u && cur64 == w->tort_f) {
-            next_mode = KNG_MODE_CANON_ESC;
-        } else if (w->cy_steps >= 512u) {
-            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-            w->blam = 0u; w->bpow_exp = 1u;
-        }
-        if (do_rare) w->trl++;
-    } else {
-        if (do_rare) {
-            w->trl++;
-            w->blam++;
-            if (next_esc2 == 0u && (cur64 == w->tort_f || cur64 == w->tort_s)) {
-                next_mode = KNG_MODE_CANON_FIND;
-                w->tort_s = cur64; w->tort_f = cur64; w->cy_steps = 0u;
-            } else {
-                if ((w->trl & 7ULL) == 0ULL && next_esc2 == 0u) w->tort_f = cur64;
-                if (w->blam >= (1u << w->bpow_exp)) {
-                    if (next_esc2 == 0u) w->tort_s = cur64;
-                    w->bpow_exp = (w->bpow_exp >= 12u) ? 1u : (w->bpow_exp + 1u);
-                    w->blam = 0u;
-                }
-            }
-        }
-    }
-
-    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
-    return true;
+    return cpu_walker_step_ex(w, lut, L, species_pts, verify_every_step, NULL, NULL, NULL);
 }
 
 static int test_canonical_minx_and_curve_invariant(void) {
@@ -452,7 +360,7 @@ static int test_canonical_minx_and_curve_invariant(void) {
     for (int sp_i = 0; sp_i < 7; ++sp_i) {
         cpu_walker_t w;
         int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0x7FFFFFFFULL) - 0x3FFFFFFFLL;
-        cpu_walker_init_at(&w, tables.species_pts, species_list[sp_i], s0, (uint64_t)sp_i, &rng);
+        cpu_walker_init_at(&w, tables.lut_words, tables.species_pts, species_list[sp_i], s0, (uint64_t)sp_i, &rng);
         for (int step = 0; step < 128; ++step) {
             if (!cpu_walker_step(&w, tables.lut_words, syn.modulus_L, tables.species_pts, true)) {
                 fprintf(stderr, "[FAIL] Curve invariant violated for species=%d at step=%d\n",
@@ -469,26 +377,27 @@ static int test_canonical_minx_and_curve_invariant(void) {
         int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0xFFFFFFFFULL);
         int32_t sp = species_list[trial % 7];
         cpu_walker_t wa, wb;
-        cpu_walker_init_at(&wa, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
-        cpu_walker_init_at(&wb, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
+        cpu_walker_init_at(&wa, tables.lut_words, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
+        cpu_walker_init_at(&wb, tables.lut_words, tables.species_pts, sp, s0, ref_splitmix64(&rng) & 15ULL, &rng);
 
-        kng_fe256_t dpa, dpb;
+        kng_fe256_t dpa, dpb, rx_a, rx_b;
+        kng_u128_t dla, dlb;
+        uint32_t ea = 0u, eb = 0u;
         bool hit_a = false, hit_b = false;
-        /* Synthetic DP predicate: (x.d[5] & 0xFF) == 0 (L_DP = 256) */
-        for (int s = 0; s < 4096 && !hit_a; ++s) {
-            if (!cpu_walker_step(&wa, tables.lut_words, syn.modulus_L, tables.species_pts, false)) break;
-            if ((wa.wx.d[5] & 0xFFu) == 0u) { dpa = wa.wx; hit_a = true; }
+        /* Synthetic DP predicate: (rx.d[5] & 0xFF) == 0 (L_DP = 256) */
+        for (int s = 0; s < 16384 && !hit_a; ++s) {
+            if (!cpu_walker_step_ex(&wa, tables.lut_words, syn.modulus_L, tables.species_pts, false, &rx_a, &dla, &ea)) break;
+            if ((rx_a.d[5] & 0xFFu) == 0u) { dpa = rx_a; hit_a = true; }
         }
-        for (int s = 0; s < 4096 && !hit_b; ++s) {
-            if (!cpu_walker_step(&wb, tables.lut_words, syn.modulus_L, tables.species_pts, false)) break;
-            if ((wb.wx.d[5] & 0xFFu) == 0u) { dpb = wb.wx; hit_b = true; }
+        for (int s = 0; s < 16384 && !hit_b; ++s) {
+            if (!cpu_walker_step_ex(&wb, tables.lut_words, syn.modulus_L, tables.species_pts, false, &rx_b, &dlb, &eb)) break;
+            if ((rx_b.d[5] & 0xFFu) == 0u) { dpb = rx_b; hit_b = true; }
         }
         if (hit_a && hit_b && kng_fe_eq(&dpa, &dpb)) {
             /* Also check exact curve invariant on both merged DP records! */
             kng_s192_t sa, sb;
-            uint32_t ea = kng_flag_eps_neg(wa.flags), eb = kng_flag_eps_neg(wb.flags);
-            kng_s192_reconstruct(&sa, &wa.s0, ea, &wa.delta_l, syn.modulus_L);
-            kng_s192_reconstruct(&sb, &wb.s0, eb, &wb.delta_l, syn.modulus_L);
+            kng_s192_reconstruct(&sa, &wa.s0, ea, &dla, syn.modulus_L);
+            kng_s192_reconstruct(&sb, &wb.s0, eb, &dlb, syn.modulus_L);
             if (!kng_verify_dp_invariant(tables.species_pts, &dpa, &sa, ea ? -sp : sp) ||
                 !kng_verify_dp_invariant(tables.species_pts, &dpb, &sb, eb ? -sp : sp)) {
                 fprintf(stderr, "[FAIL] Merged DP failed secp256k1 invariant on trial %d\n", trial);
@@ -1112,6 +1021,44 @@ static void cuda_ref_fe_mul(kng_fe256_t *out, const kng_fe256_t *a, const kng_fe
     cuda_ref_fe_norm(out, &tmp);
 }
 
+static inline uint32_t ref_umulhi32(uint32_t a, uint32_t b) {
+    return (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32);
+}
+
+/* Exact host mirror of CUDA/WebGPU 1-layer 20-IMAD carry-free 32-bit Limb-7 Solinas MSB sign oracle */
+static int cuda_ref_limb7_msb_sign(
+    const kng_fe256_t *b_signed,
+    const kng_fe256_t *a,
+    const kng_fe256_t *b,
+    uint32_t *out_fallbacks
+) {
+    const uint32_t a0 = a->d[0], a1 = a->d[1], a2 = a->d[2], a3 = a->d[3];
+    const uint32_t a4 = a->d[4], a5 = a->d[5], a6 = a->d[6], a7 = a->d[7];
+    const uint32_t b0 = b->d[0], b1 = b->d[1], b2 = b->d[2], b3 = b->d[3];
+    const uint32_t b4 = b->d[4], b5 = b->d[5], b6 = b->d[6], b7 = b->d[7];
+
+    uint32_t w7 = b_signed->d[7]
+                + a0 * b7 + a1 * b6 + a2 * b5 + a3 * b4
+                + a4 * b3 + a5 * b2 + a6 * b1 + a7 * b0
+                + ref_umulhi32(a0, b6) + ref_umulhi32(a1, b5) + ref_umulhi32(a2, b4)
+                + ref_umulhi32(a3, b3) + ref_umulhi32(a4, b2) + ref_umulhi32(a5, b1)
+                + ref_umulhi32(a6, b0) + ref_umulhi32(a6, b7) + ref_umulhi32(a7, b6);
+    const uint32_t p77_lo = a7 * b7;
+    const uint32_t p77_hi = ref_umulhi32(a7, b7);
+    w7 += p77_lo + p77_hi * 977u + ref_umulhi32(p77_lo, 977u);
+
+    if (((w7 + 2048u) & 0x7FFFFFFFu) <= 2048u) {
+        if (out_fallbacks) (*out_fallbacks)++;
+        kng_fe256_t ab, u, y;
+        cuda_ref_fe_mul(&ab, a, b);
+        kng_fe_add(&u, b_signed, &ab);
+        kng_fe_neg(&y, &u);
+        if (kng_fe_is_zero(&y)) return 0;
+        return kng_fe_le_half_p(&y) ? 1 : -1;
+    }
+    return (w7 >= 0x80000000u) ? 1 : -1;
+}
+
 static int test_cuda_fe_reduce_parity(void) {
     static const char *EDGES[6] = {
         "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1154,8 +1101,57 @@ static int test_cuda_fe_reduce_parity(void) {
         }
         checked++;
     }
-    printf("[PASS] Test 6: %d/%d CUDA 32-bit limb mul+reduce512+norm vectors bit-exact vs 64-bit host\n",
-           checked, checked);
+    /* Also verify 100,000 random + adversarial boundary triples of the 20-IMAD Limb-7 MSB Sign Oracle */
+    uint32_t l7_fb = 0u;
+    for (int i = 0; i < 100000; ++i) {
+        kng_fe256_t bs, a, b, a_norm, b_norm, ab, u, y;
+        for (int w = 0; w < 8; ++w) {
+            bs.d[w] = (uint32_t)ref_splitmix64(&rng);
+            a.d[w]  = (uint32_t)ref_splitmix64(&rng);
+            b.d[w]  = (uint32_t)ref_splitmix64(&rng);
+        }
+        cuda_ref_fe_norm(&bs, &bs);
+        if (i < 64) {
+            /* Adversarial boundary cases: unnormalized [p, 2^256-1] operands & y near 0 / HALF_P */
+            if ((i & 3) == 0) {
+                for (int w = 2; w < 8; ++w) a.d[w] = 0xffffffffu;
+                a.d[1] = 0xffffffffu;
+                a.d[0] = 0xfffffc2fu + (uint32_t)i;
+            } else if ((i & 3) == 1) {
+                /* Force y_raw in {0, 1, HALF_P, HALF_P + 1, p - 1} */
+                cuda_ref_fe_norm(&a_norm, &a);
+                cuda_ref_fe_norm(&b_norm, &b);
+                kng_fe_mul(&ab, &a_norm, &b_norm);
+                kng_fe256_t target_y;
+                kng_fe_zero(&target_y);
+                if (i < 16) target_y.d[0] = 0u;
+                else if (i < 32) target_y.d[0] = 1u;
+                else {
+                    target_y.d[0] = 0x7ffffe17u + (uint32_t)(i & 1);
+                    for (int w = 1; w < 7; ++w) target_y.d[w] = 0xffffffffu;
+                    target_y.d[7] = 0x7fffffffu;
+                }
+                kng_fe_neg(&u, &target_y);
+                kng_fe_sub(&bs, &u, &ab);
+            }
+        }
+        a_norm = a;
+        b_norm = b;
+        cuda_ref_fe_norm(&a_norm, &a_norm);
+        cuda_ref_fe_norm(&b_norm, &b_norm);
+        kng_fe_mul(&ab, &a_norm, &b_norm);
+        kng_fe_add(&u, &bs, &ab);
+        kng_fe_neg(&y, &u);
+        int exp_sgn = kng_fe_is_zero(&y) ? 0 : (kng_fe_le_half_p(&y) ? 1 : -1);
+        int got_sgn = cuda_ref_limb7_msb_sign(&bs, &a, &b, &l7_fb);
+        if (got_sgn != exp_sgn) {
+            fprintf(stderr, "[FAIL] Limb-7 20-IMAD MSB sign oracle mismatch #%d (got=%d exp=%d)\n",
+                    i, got_sgn, exp_sgn);
+            return 1;
+        }
+    }
+    printf("[PASS] Test 6: %d/%d CUDA 32-bit mul+reduce512 & 100000/100000 Limb-7 20-IMAD MSB sign vectors bit-exact (cold_fb=%u)\n",
+           checked, checked, l7_fb);
     return 0;
 }
 
@@ -2065,7 +2061,7 @@ static int test_vault_blinded_targets(void) {
     for (int i = 0; i < 7; ++i) {
         cpu_walker_t w;
         int64_t s0 = (int64_t)(ref_splitmix64(&rng) & 0xFFFFFFULL) * 7200LL;
-        cpu_walker_init_at(&w, tbl_a.species_pts, sp_list[i], s0, (uint64_t)i, &rng);
+        cpu_walker_init_at(&w, tbl_a.lut_words, tbl_a.species_pts, sp_list[i], s0, (uint64_t)i, &rng);
         for (int step = 0; step < 64; ++step) {
             if (!cpu_walker_step(&w, tbl_a.lut_words, syn.modulus_L, tbl_a.species_pts, true)) {
                 fprintf(stderr, "[FAIL] Test 11: blinded walk invariant failed (sp=%d step=%d)\n",
@@ -2452,20 +2448,22 @@ static void bench_spawn_walker_from_sched(
 
     memset(w, 0, sizeof(*w));
     i64_to_s192(&w->s0, U);
-    uint32_t eps_neg = pt.y.d[0] & 1u;
-    if (eps_neg) kng_fe_neg(&pt.y, &pt.y);
-    w->wx = pt.x;
-    w->wy = pt.y;
-    uint32_t rand_p1 = bench_rng32(rng) & 0xfffffu;
-    w->flags     = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, rand_p1, 0u);
-    w->tort_s    = ((uint64_t)w->wx.d[1] << 32) | (uint64_t)w->wx.d[0];
-    w->tort_f    = w->tort_s;
-    w->blam      = bench_rng32(rng) & 15u;
-    w->bpow_exp  = 1u + (bench_rng32(rng) % 11u);
-    w->prev_cmin = ref_splitmix64(rng);
-    w->reentry   = 0u;
-    w->trl       = 0ULL;
-    w->batch     = ref_splitmix64(rng) & 7ULL;
+    uint32_t eps_neg = 0u, i_cur = 0u, j_next = 0u;
+    (void)kng_wh_bootstrap_affine(lut, &pt.x, &pt.y, &w->wx, &w->wy, &eps_neg, &i_cur, &j_next);
+    uint64_t st64 = kng_wh_state64(w->wx.d[0], w->wx.d[1], j_next, 0u);
+    uint32_t blam = bench_rng32(rng) & 15u;
+    uint32_t bpow = 1u + (bench_rng32(rng) % 9u);
+    w->flags = kng_pack_flags_wh(KNG_MODE_NORM, 1u, eps_neg, a0, 0u, i_cur, j_next, 0u);
+    w->r0    = (uint32_t)st64;
+    w->r1    = (uint32_t)(st64 >> 32);
+    w->r2    = w->r0;
+    w->r3    = w->r1;
+    w->r4    = (blam & 0xffffu) | ((bpow & 31u) << 27u);
+    w->r5    = 0u;
+    w->r6    = 0u;
+    w->r7    = 0u;
+    w->r8    = 0u;
+    w->batch = ref_splitmix64(rng) & 7ULL;
 }
 
 typedef struct {
@@ -2509,102 +2507,6 @@ static void bench_batch_inv_inplace(
             kng_fe_mul(&inv_acc, &inv_acc, &in[i]);
         }
     }
-}
-
-static void bench_finish_walker_step(
-    cpu_walker_t *w,
-    const kng_affine_t *nxt,
-    const kng_u128_t *jmult
-) {
-    bool do_rare = ((w->batch & 7ULL) == 0ULL);
-    w->batch++;
-
-    uint32_t mode    = kng_flag_mode(w->flags);
-    uint32_t esc2    = kng_flag_esc2(w->flags);
-    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
-    int32_t  a0      = kng_flag_a0(w->flags);
-    uint32_t p1_old  = kng_flag_p1(w->flags);
-    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
-
-    kng_fe256_t ny = nxt->y;
-    kng_u128_add(&w->delta_l, &w->delta_l, jmult);
-    if ((ny.d[0] & 1u) != 0u) {
-        kng_fe_neg(&ny, &ny);
-        eps_neg ^= 1u;
-        kng_u128_neg(&w->delta_l, &w->delta_l);
-    }
-    w->wx = nxt->x;
-    w->wy = ny;
-
-    uint64_t cur64  = ((uint64_t)w->wx.d[1] << 32) | (uint64_t)w->wx.d[0];
-    uint32_t cur_lo = w->wx.d[0] & 0xfffffu;
-
-    if (mode == KNG_MODE_CANON_ESC) {
-        w->flags    = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, cur_lo, 0u);
-        w->tort_s   = cur64;
-        w->tort_f   = cur64;
-        w->blam     = 0u;
-        w->bpow_exp = 1u;
-        if (do_rare) w->trl++;
-        return;
-    }
-
-    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
-    if (esc2 != 0u) {
-        next_esc2 = 0u;
-        next_p1   = cur_lo;
-    } else {
-        uint32_t old_lo = old_x0 & 0xfffffu;
-        bool cur_lt_old = (w->wx.d[1] < old_x1) || (w->wx.d[1] == old_x1 && w->wx.d[0] < old_x0);
-        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
-        next_esc2 = trig_2 ? 1u : 0u;
-        next_p1   = old_lo;
-    }
-
-    uint32_t next_mode = mode;
-    if (mode == KNG_MODE_CANON_FIND) {
-        w->cy_steps++;
-        if (next_esc2 == 0u) {
-            if (cur64 < w->tort_f) w->tort_f = cur64;
-            if (cur64 == w->tort_s) {
-                if (w->tort_f == w->prev_cmin) w->reentry = (w->reentry + 1u) & 31u;
-                else { w->reentry = 0u; w->prev_cmin = w->tort_f; }
-                if (cur64 == w->tort_f) next_mode = KNG_MODE_CANON_ESC;
-                else { next_mode = KNG_MODE_CANON_SEEK; w->cy_steps = 0u; }
-            } else if (w->cy_steps >= 512u) {
-                next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-                w->blam = 0u; w->bpow_exp = 1u;
-            }
-        } else if (w->cy_steps >= 512u) {
-            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-            w->blam = 0u; w->bpow_exp = 1u;
-        }
-        if (do_rare) w->trl++;
-    } else if (mode == KNG_MODE_CANON_SEEK) {
-        w->cy_steps++;
-        if (next_esc2 == 0u && cur64 == w->tort_f) {
-            next_mode = KNG_MODE_CANON_ESC;
-        } else if (w->cy_steps >= 512u) {
-            next_mode = KNG_MODE_NORM; w->tort_s = cur64; w->tort_f = cur64;
-            w->blam = 0u; w->bpow_exp = 1u;
-        }
-        if (do_rare) w->trl++;
-    } else if (do_rare) {
-        w->trl++;
-        w->blam++;
-        if (next_esc2 == 0u && (cur64 == w->tort_f || cur64 == w->tort_s)) {
-            next_mode = KNG_MODE_CANON_FIND;
-            w->tort_s = cur64; w->tort_f = cur64; w->cy_steps = 0u;
-        } else {
-            if ((w->trl & 7ULL) == 0ULL && next_esc2 == 0u) w->tort_f = cur64;
-            if (w->blam >= (1u << w->bpow_exp)) {
-                if (next_esc2 == 0u) w->tort_s = cur64;
-                w->bpow_exp = (w->bpow_exp >= 12u) ? 1u : (w->bpow_exp + 1u);
-                w->blam = 0u;
-            }
-        }
-    }
-    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
 }
 
 static int cmp_u64_asc(const void *a, const void *b) {
@@ -2731,31 +2633,12 @@ static bool run_bench_regime(
             if (!slots[s].active) continue;
             for (uint32_t c = 0u; c < BENCH_COHORTS; ++c) {
                 const cpu_walker_t *w = &slots[s].walkers[c];
-                uint32_t mode = kng_flag_mode(w->flags);
-                uint32_t esc2 = kng_flag_esc2(w->flags);
+                uint32_t jt = kng_flag_j_next(w->flags);
                 kng_affine_t jp;
                 jp.inf = 0u;
-                kng_u128_t jmult;
-                if (mode == KNG_MODE_CANON_ESC) {
-                    uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + w->reentry) & 31u;
-                    memcpy(jp.x.d,  lut + 11520u + (size_t)j_idx * 8u, 32);
-                    memcpy(jp.y.d,  lut + 11776u + (size_t)j_idx * 8u, 32);
-                    memcpy(jmult.w, lut + 12032u + (size_t)j_idx * 4u, 16);
-                } else if (esc2 != 0u) {
-                    uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
-                    memcpy(jp.x.d,  lut + 10240u + (size_t)j_idx * 8u, 32);
-                    memcpy(jp.y.d,  lut + 10752u + (size_t)j_idx * 8u, 32);
-                    memcpy(jmult.w, lut + 11264u + (size_t)j_idx * 4u, 16);
-                } else {
-                    uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
-                    memcpy(jp.x.d,  lut + 0u     + (size_t)j_idx * 8u, 32);
-                    memcpy(jp.y.d,  lut + 4096u  + (size_t)j_idx * 8u, 32);
-                    memcpy(jmult.w, lut + 8192u  + (size_t)j_idx * 4u, 16);
-                }
+                kng_wh_load_jump(lut, jt, &jp.x, &jp.y, &jm_arr[nw]);
                 jp_arr[nw] = jp;
-                jm_arr[nw] = jmult;
-                kng_fe_sub(&dx_arr[nw], &jp.x, &w->wx);
-                kng_fe_sub(&dy_arr[nw], &jp.y, &w->wy);
+                kng_fe_sub(&dx_arr[nw], &w->wx, &jp.x);
                 w_slot_idx[nw] = s;
                 w_coh_idx[nw]  = c;
                 nw++;
@@ -2771,50 +2654,63 @@ static bool run_bench_regime(
             if (!ts->active) continue;
 
             cpu_walker_t *w = &ts->walkers[c];
-            kng_affine_t nxt;
-            if (kng_fe_is_zero(&dx_arr[i])) {
-                kng_affine_t cur = { w->wx, w->wy, 0u };
-                kng_affine_add(&nxt, &cur, &jp_arr[i]);
-            } else {
-                kng_fe256_t lam, x3, y3, t;
-                kng_fe_mul(&lam, &dy_arr[i], &inv_arr[i]);
-                kng_fe_sqr(&x3, &lam);
-                kng_fe_sub(&x3, &x3, &w->wx);
-                kng_fe_sub(&x3, &x3, &jp_arr[i].x);
-                kng_fe_sub(&t, &w->wx, &x3);
-                kng_fe_mul(&y3, &lam, &t);
-                kng_fe_sub(&y3, &y3, &w->wy);
-                nxt.x = x3;
-                nxt.y = y3;
-                nxt.inf = 0u;
-            }
-
             ts->steps++;
-            if (nxt.inf) {
+            if (kng_fe_is_zero(&dx_arr[i])) {
                 double tau = (double)ts->steps / base_puz->expected_ops;
                 uint32_t stg = kng_stage_for_tau(tables, tau);
                 bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
                 continue;
             }
 
-            bench_finish_walker_step(w, &nxt, &jm_arr[i]);
+            uint32_t flags    = w->flags;
+            uint32_t mode     = kng_flag_mode(flags);
+            uint32_t step_neg = kng_flag_step_neg(flags);
+            uint32_t old_eps  = kng_flag_eps_neg(flags);
+            int32_t  a0       = kng_flag_a0(flags);
+            uint32_t esc_att  = kng_flag_esc_att(flags);
+            uint32_t it       = kng_flag_i_cur(flags);
+            uint32_t jt       = kng_flag_j_next(flags);
+            kng_fe256_t old_wx = w->wx, wlam = w->wy;
+            kng_u128_t  old_dl = w->delta_l;
 
-            if (w->trl >= max_trail_ticks) {
+            kng_fe256_t jx_it, jy_it, da, db, num, q, lam_cur, lam2, rx, dx_prev, prod, u, y_raw;
+            kng_wh_load_jump(lut, it, &jx_it, &jy_it, NULL);
+            kng_fe_sub(&da, &jp_arr[i].x, &jx_it);
+            if (step_neg != 0u) kng_fe_sub(&db, &jy_it, &jp_arr[i].y);
+            else                kng_fe_add(&db, &jy_it, &jp_arr[i].y);
+            kng_fe_mul(&num, &wlam, &da);
+            kng_fe_add(&num, &num, &db);
+            kng_fe_mul(&q, &num, &inv_arr[i]);
+            kng_fe_add(&lam_cur, &wlam, &q);
+            if (step_neg == 0u && !kng_fe_is_zero(&lam_cur)) kng_fe_neg(&lam_cur, &lam_cur);
+
+            kng_fe_sqr(&lam2, &lam_cur);
+            kng_fe_sub(&rx, &lam2, &old_wx);
+            kng_fe_sub(&rx, &rx, &jp_arr[i].x);
+
+            kng_fe_sub(&dx_prev, &rx, &jp_arr[i].x);
+            kng_fe_mul(&prod, &lam_cur, &dx_prev);
+            kng_fe_add(&u, &jp_arr[i].y, &prod);
+            kng_fe_neg(&y_raw, &u);
+            if (kng_fe_is_zero(&y_raw)) {
                 double tau = (double)ts->steps / base_puz->expected_ops;
                 uint32_t stg = kng_stage_for_tau(tables, tau);
                 bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
                 continue;
             }
+            uint32_t raw_neg = kng_fe_le_half_p(&y_raw) ? 0u : 1u;
 
-            if (kng_is_thresh_hit(&w->wx, base_puz->dp_thresh_hi, base_puz->dp_thresh_lo)) {
-                uint32_t eps_neg = kng_flag_eps_neg(w->flags);
-                int32_t  a0      = kng_flag_a0(w->flags);
-                int32_t  a_c     = eps_neg ? -a0 : a0;
+            kng_u128_t dl_step;
+            kng_u128_add(&dl_step, &old_dl, &jm_arr[i]);
+            uint32_t eps_step = old_eps ^ raw_neg;
+            if (raw_neg != 0u) kng_u128_neg(&dl_step, &dl_step);
+
+            if (kng_is_thresh_hit(&rx, base_puz->dp_thresh_hi, base_puz->dp_thresh_lo)) {
+                int32_t a_c = eps_step ? -a0 : a0;
                 kng_s192_t s_192;
-                kng_s192_reconstruct(&s_192, &w->s0, eps_neg, &w->delta_l, base_puz->modulus_L);
+                kng_s192_reconstruct(&s_192, &w->s0, eps_step, &dl_step, base_puz->modulus_L);
                 int64_t s_c = 0;
                 if (s192_to_i64_checked(&s_192, &s_c)) {
-                    /* Quotient canonicalization matching pool_client.c */
                     if (a_c < 0 || (a_c == 0 && s_c < 0)) {
                         a_c = -a_c;
                         s_c = -s_c;
@@ -2824,7 +2720,7 @@ static bool run_bench_regime(
                     ts->dps_collected++;
                     bool solved = false;
                     if (!bench_dp_table_insert_and_check(
-                            &ts->dp_table, &w->wx, a_true, s_true,
+                            &ts->dp_table, &rx, a_true, s_true,
                             base_puz->bit_width, &ts->q_target, ts->k_secret, &solved)) {
                         ok = false;
                         break;
@@ -2842,7 +2738,47 @@ static bool run_bench_regime(
                 double tau = (double)ts->steps / base_puz->expected_ops;
                 uint32_t stg = kng_stage_for_tau(tables, tau);
                 bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
+                continue;
             }
+
+            bool do_rare = ((w->batch & 7ULL) == 0ULL);
+            w->batch++;
+            uint32_t jc = kng_wh_main_j(rx.d[2], rx.d[3]);
+            uint32_t next_mode = mode;
+            uint32_t step_neg_out, eps_out, esc_att_out, i_cur_out, j_next_out;
+            if (mode == KNG_MODE_CANON_ESC) {
+                w->wx = rx; w->wy = lam_cur; w->delta_l = dl_step;
+                eps_out = eps_step; i_cur_out = jt; step_neg_out = raw_neg;
+                esc_att_out = 0u; j_next_out = jc;
+            } else if (raw_neg == 1u && jc == jt) {
+                if (jt < KNG_JUMP_COUNT && kng_fe_cmp(&old_wx, &rx) < 0) {
+                    w->wx = old_wx; w->wy = lam_cur; w->delta_l = old_dl;
+                    eps_out = old_eps; i_cur_out = jt; step_neg_out = 1u;
+                    esc_att_out = 1u; j_next_out = kng_wh_esc_j(old_wx.d[0], old_wx.d[1], 0u);
+                } else {
+                    w->wx = rx; w->wy = lam_cur; w->delta_l = dl_step;
+                    eps_out = eps_step; i_cur_out = jt; step_neg_out = 1u;
+                    j_next_out = kng_wh_esc_j(rx.d[0], rx.d[1], esc_att);
+                    esc_att_out = (esc_att + 1u) & 3u;
+                }
+            } else {
+                w->wx = rx; w->wy = lam_cur; w->delta_l = dl_step;
+                eps_out = eps_step; i_cur_out = jt; step_neg_out = raw_neg;
+                esc_att_out = 0u; j_next_out = jc;
+            }
+            if (mode != KNG_MODE_NORM || do_rare) {
+                kng_wh_ref_step_rare(
+                    &next_mode, &j_next_out,
+                    &w->r0, &w->r1, &w->r2, &w->r3, &w->r4, &w->r5, &w->r6, &w->r7, &w->r8,
+                    w->wx.d[0], w->wx.d[1], esc_att_out, do_rare, max_trail_ticks);
+            }
+            if (next_mode == KNG_MODE_DEAD) {
+                double tau = (double)ts->steps / base_puz->expected_ops;
+                uint32_t stg = kng_stage_for_tau(tables, tau);
+                bench_spawn_walker_from_sched(w, tables, ts->cohort_sp[c], stg, &ts->rng);
+                continue;
+            }
+            w->flags = kng_pack_flags_wh(next_mode, step_neg_out, eps_out, a0, esc_att_out, i_cur_out, j_next_out, 0u);
         }
         if (!ok) break;
     }
@@ -3495,12 +3431,12 @@ static int test_blackwell_karatsuba_parity(void) {
     return 0;
 }
 
-/* ==================== Test 13: Small-b Shot-Noise Hub Calibration & p140-v3 Parity ==================== */
+/* ==================== Test 13: Small-b Shot-Noise Hub Calibration & p140-v4 Parity ==================== */
 
 static int test_small_b_hub_calibration_and_p140_parity(const char *k13_path) {
     /* (a) Bit-exact Puzzle #140 (b=140, n_bits=139) LUT & Schedule SHA-256 parity */
     static const char EXPECTED_P140_LUT_SHA[65] =
-        "ff653f34d626a5678ab53d6034bf8c51d8946d7251286a5fadeca0512a78eb7c";
+        "32ae17a9a04b458cdf7e7d6f0fe15c48c6678e93e59c6abd6a35805c94436bd0";
     static const char EXPECTED_P140_SCHED_SHA[65] =
         "546f0cf9ad5c96a7b6bbebedead3c3e1e783b5360e3081d8a2fa3a36f113ae43";
 
@@ -3592,7 +3528,7 @@ static int test_small_b_hub_calibration_and_p140_parity(const char *k13_path) {
         }
     }
 
-    printf("[PASS] Test 13: Small-b Shot-Noise Hub Calibration (p140-v3 SHA-256 bit-exact; b=32/36/40 H_T=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ")\n",
+    printf("[PASS] Test 13: Small-b Shot-Noise Hub Calibration (p140-v4 SHA-256 bit-exact; b=32/36/40 H_T=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ")\n",
            ht_vals[0], ht_vals[1], ht_vals[2]);
     return 0;
 }

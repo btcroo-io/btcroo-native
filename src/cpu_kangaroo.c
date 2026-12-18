@@ -32,9 +32,9 @@
  *
  * 1. Pool-Exact `kng_cpu_backend_vtable()` (`--backend cpu` / `--cpu`):
  *    - 4x64-bit Solinas secp256k1 field arithmetic (ARM64 inline asm + x86_64 u128)
- *    - SafeGCD62 modular inversion + 4-way ILP Montgomery batch inversion (B = 64)
- *    - 100% bit-exact Design XIII (`p140-v3`) trajectory, checkpoint round-trip,
- *      and Full + Micro DP verification (`--backend cpu --gpu-verify`).
+ *    - SafeGCD62 modular inversion + 4-way ILP Montgomery batch inversion (B = 320)
+ *    - 100% bit-exact Wormhole V2 (`p140-v4`) implicit-lambda trajectory, Two-Layer Kronecker-6
+ *      Solinas MSB sign oracle, 0-M min-x bounce, checkpoint round-trip, and Full + Micro DP verification.
  *
  * 2. Standalone SOTA Wormhole Implicit-y Engine (`--wormhole-bench`):
  *    - Multi-Root Unordered-Pair Single-Inversion Implicit-y Translation (`c_M = 5.218181`, `W_XIII = 0.905390`):
@@ -1130,107 +1130,77 @@ CK_DEFINE_FE_INV(bmi2, __attribute__((target("bmi2,adx"))))
 #endif
 #define ck_fe_inv ck_fe_inv_base
 
-/* Exact 8-u64mul Solinas MSB Sign Oracle (Theorem 2, 0.50 M-equiv + 2^-26 fallback) */
+/* Exact Two-Layer Kronecker-Filtration 6-u64mul Solinas MSB Sign Oracle
+ * (FLT-Short / Spectral Height Filtration: 6 u64 muls Layer 1 + 3 u64 muls ~0.156% Layer 2 = 0.37528 M-equiv,
+ *  -24.94% vs 8-u64mul 0.50000 M-equiv, 0 false signs across F_p^3). */
 #define CK_DEFINE_SOLINAS_MSB_SIGN(SFX, TARGET_ATTR) \
 static CK_INLINE TARGET_ATTR int ck_fe_solinas_msb_sign_##SFX( \
-    ck_fe64_t b_signed, ck_fe64_t a, ck_fe64_t b, uint64_t *fb_cnt \
+    ck_fe64_t b_signed, ck_fe64_t a, ck_fe64_t b, \
+    uint64_t *muls_cnt, uint64_t *l2_cnt, uint64_t *fb_cnt \
 ) { \
     static const ck_fe64_t HALF_P = {{ \
-        0x7FFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL, \
+        0xFFFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL, \
         0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL \
     }}; \
-    ck_u128_t p02 = (ck_u128_t)a.v[0] * b.v[2]; \
-    ck_u128_t p11 = (ck_u128_t)a.v[1] * b.v[1]; \
-    ck_u128_t p20 = (ck_u128_t)a.v[2] * b.v[0]; \
-    ck_u128_t lo_uv2 = (ck_u128_t)(uint64_t)p02 + (ck_u128_t)(uint64_t)p11 + (ck_u128_t)(uint64_t)p20; \
-    uint64_t c_uv2 = (uint64_t)((p02 >> 64) + (p11 >> 64) + (p20 >> 64) + (lo_uv2 >> 64)); \
-    uint64_t s_uv3 = a.v[0] * b.v[3] + a.v[1] * b.v[2] + a.v[2] * b.v[1] + a.v[3] * b.v[0]; \
-    ck_u128_t p33 = (ck_u128_t)a.v[3] * b.v[3]; \
-    uint64_t p33_lo = (uint64_t)p33, p33_hi = (uint64_t)(p33 >> 64); \
-    ck_u128_t csol_lo = (ck_u128_t)p33_lo * CK_SECP_C64; \
-    uint64_t csol_hi = p33_hi * CK_SECP_C64; \
-    uint64_t w3_mod = b_signed.v[3] + c_uv2 + s_uv3 + (uint64_t)(csol_lo >> 64) + csol_hi; \
-    const uint64_t ERR = (1ULL << 36); \
+    const uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3]; \
+    const uint64_t b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3]; \
+    const uint64_t bs3 = b_signed.v[3]; \
+    if (muls_cnt) (*muls_cnt) += 6ULL; \
+    const uint64_t pa = (a0 >> 52) | ((a1 >> 52) << 26) | ((a2 >> 52) << 52); \
+    const uint64_t pb = (b0 >> 52) | ((b1 >> 52) << 26) | ((b2 >> 52) << 52); \
+    const ck_u128_t pk = (ck_u128_t)pa * pb; \
+    const uint64_t pk_lo = (uint64_t)pk; \
+    const uint64_t pk_hi = (uint64_t)(pk >> 64); \
+    const uint64_t c2_hat = (pk_lo >> 52) | ((pk_hi & 0x3FFFULL) << 12); \
+    const uint64_t c1_carry = (pk_lo >> 50) & 3ULL; \
+    const uint64_t c_uv2_lo = c2_hat << 40; \
+    const uint64_t s_uv3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0; \
+    const ck_u128_t p33 = (ck_u128_t)a3 * b3; \
+    const uint64_t p33_lo = (uint64_t)p33, p33_hi = (uint64_t)(p33 >> 64); \
+    const ck_u128_t csol_lo = ((ck_u128_t)p33_lo << 32) \
+                            + ((ck_u128_t)p33_lo << 10) \
+                            - ((ck_u128_t)p33_lo << 5) \
+                            - ((ck_u128_t)p33_lo << 4) \
+                            + (ck_u128_t)p33_lo; \
+    const uint64_t csol_hi = (p33_hi << 32) + (p33_hi << 10) - (p33_hi << 5) - (p33_hi << 4) + p33_hi; \
+    const uint64_t c_uv6 = (uint64_t)(csol_lo >> 64) + csol_hi; \
+    const uint64_t w3_l1 = bs3 + c1_carry + c_uv2_lo + s_uv3 + c_uv6; \
+    const uint64_t err_uv2 = (a0 >> 12) + (b2 >> 12) \
+                           + (a1 >> 12) + (b1 >> 12) \
+                           + (a2 >> 12) + (b0 >> 12) \
+                           + 16ULL; \
+    const uint64_t neg_slack = (1ULL << 36); \
+    const uint64_t pos_slack = err_uv2 + (1ULL << 36); \
     const uint64_t HALF_W3 = (1ULL << 63); \
-    if (CK_UNLIKELY(w3_mod < ERR || w3_mod > (UINT64_MAX - ERR) || \
-                    (w3_mod >= (HALF_W3 - ERR) && w3_mod <= (HALF_W3 + ERR)))) { \
-        if (fb_cnt) (*fb_cnt)++; \
-        ck_fe64_t ab = ck_fe_mul_##SFX(a, b); \
-        ck_fe64_t u  = ck_fe_add_##SFX(b_signed, ab); \
-        ck_fe64_t y  = ck_fe_neg_##SFX(u); \
-        if (ck_fe_is_zero(y)) return 0; \
-        return (ck_fe_cmp(y, HALF_P) <= 0) ? 1 : -1; \
+    if (CK_UNLIKELY(w3_l1 < neg_slack || w3_l1 > (UINT64_MAX - pos_slack) || \
+                    (w3_l1 >= (HALF_W3 - pos_slack) && w3_l1 <= (HALF_W3 + neg_slack)))) { \
+        if (muls_cnt) (*muls_cnt) += 3ULL; \
+        if (l2_cnt) (*l2_cnt)++; \
+        const ck_u128_t p02 = (ck_u128_t)a0 * b2; \
+        const ck_u128_t p11 = (ck_u128_t)a1 * b1; \
+        const ck_u128_t p20 = (ck_u128_t)a2 * b0; \
+        const ck_u128_t lo_uv2 = (ck_u128_t)(uint64_t)p02 + (ck_u128_t)(uint64_t)p11 + (ck_u128_t)(uint64_t)p20; \
+        const uint64_t c_uv2 = (uint64_t)((p02 >> 64) + (p11 >> 64) + (p20 >> 64) + (lo_uv2 >> 64)); \
+        const uint64_t w3_l2 = bs3 + c_uv2 + s_uv3 + c_uv6; \
+        const uint64_t err_l2 = (1ULL << 36); \
+        if (CK_UNLIKELY(w3_l2 < err_l2 || w3_l2 > (UINT64_MAX - err_l2) || \
+                        (w3_l2 >= (HALF_W3 - err_l2) && w3_l2 <= (HALF_W3 + err_l2)))) { \
+            if (muls_cnt) (*muls_cnt) += 16ULL; \
+            if (fb_cnt) (*fb_cnt)++; \
+            ck_fe64_t ab = ck_fe_mul_##SFX(a, b); \
+            ck_fe64_t u  = ck_fe_add_##SFX(b_signed, ab); \
+            ck_fe64_t y  = ck_fe_neg_##SFX(u); \
+            if (ck_fe_is_zero(y)) return 0; \
+            return (ck_fe_cmp(y, HALF_P) <= 0) ? 1 : -1; \
+        } \
+        return (w3_l2 >= HALF_W3) ? 1 : -1; \
     } \
-    return (w3_mod >= HALF_W3) ? 1 : -1; \
+    return (w3_l1 >= HALF_W3) ? 1 : -1; \
 }
 
 CK_DEFINE_SOLINAS_MSB_SIGN(base, )
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-/* BMI2 mulx Solinas MSB sign oracle (rdx marked +&d so a.v[0] never aliases post-clobber). */
-static CK_INLINE __attribute__((target("bmi2,adx")))
-int ck_fe_solinas_msb_sign_bmi2(
-    ck_fe64_t b_signed, ck_fe64_t a, ck_fe64_t b, uint64_t *fb_cnt
-) {
-    static const ck_fe64_t HALF_P = {{
-        0x7FFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL,
-        0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
-    }};
-    uint64_t lo, hi, acc_lo, c_uv2, s_uv3, w3_mod;
-    uint64_t rdx = a.v[0];
-    __asm__ (
-        "mulx %[b2], %[acc_lo], %[c_uv2]\n\t"
-        "movq %[a1], %[rdx]\n\t"
-        "mulx %[b1], %[lo], %[hi]\n\t"
-        "addq %[lo], %[acc_lo]\n\t"
-        "adcq %[hi], %[c_uv2]\n\t"
-        "movq %[a2], %[rdx]\n\t"
-        "mulx %[b0], %[lo], %[hi]\n\t"
-        "addq %[lo], %[acc_lo]\n\t"
-        "adcq %[hi], %[c_uv2]\n\t"
-
-        "movq %[a3], %[rdx]\n\t"
-        "mulx %[b3], %[lo], %[hi]\n\t"
-        "movq %[c64], %[rdx]\n\t"
-        "mulx %[lo], %[lo], %[acc_lo]\n\t"
-        "imulq %[rdx], %[hi]\n\t"
-        "leaq (%[hi], %[acc_lo]), %[w3_mod]\n\t"
-
-        "movq %[a0], %[s_uv3]\n\t"
-        "imulq %[b3], %[s_uv3]\n\t"
-        "movq %[a1], %[lo]\n\t"
-        "imulq %[b2], %[lo]\n\t"
-        "addq %[lo], %[s_uv3]\n\t"
-        "movq %[a2], %[lo]\n\t"
-        "imulq %[b1], %[lo]\n\t"
-        "addq %[lo], %[s_uv3]\n\t"
-        "movq %[a3], %[lo]\n\t"
-        "imulq %[b0], %[lo]\n\t"
-        "addq %[lo], %[s_uv3]\n\t"
-
-        "addq %[c_uv2], %[w3_mod]\n\t"
-        "addq %[s_uv3], %[w3_mod]\n\t"
-        "addq %[bs3], %[w3_mod]\n\t"
-        : [lo]"=&r"(lo), [hi]"=&r"(hi), [acc_lo]"=&r"(acc_lo),
-          [c_uv2]"=&r"(c_uv2), [s_uv3]"=&r"(s_uv3), [w3_mod]"=&r"(w3_mod),
-          [rdx]"+&d"(rdx)
-        : [a0]"rm"(a.v[0]), [a1]"rm"(a.v[1]), [a2]"rm"(a.v[2]), [a3]"rm"(a.v[3]),
-          [b0]"rm"(b.v[0]), [b1]"rm"(b.v[1]), [b2]"rm"(b.v[2]), [b3]"rm"(b.v[3]),
-          [bs3]"rm"(b_signed.v[3]), [c64]"r"(CK_SECP_C64)
-        : "cc"
-    );
-    const uint64_t ERR = (1ULL << 36);
-    const uint64_t HALF_W3 = (1ULL << 63);
-    if (CK_UNLIKELY(w3_mod < ERR || w3_mod > (UINT64_MAX - ERR) ||
-                    (w3_mod >= (HALF_W3 - ERR) && w3_mod <= (HALF_W3 + ERR)))) {
-        if (fb_cnt) (*fb_cnt)++;
-        ck_fe64_t ab = ck_fe_mul_bmi2(a, b);
-        ck_fe64_t u  = ck_fe_add_bmi2(b_signed, ab);
-        ck_fe64_t y  = ck_fe_neg_bmi2(u);
-        if (ck_fe_is_zero(y)) return 0;
-        return (ck_fe_cmp(y, HALF_P) <= 0) ? 1 : -1;
-    }
-    return (w3_mod >= HALF_W3) ? 1 : -1;
-}
+CK_DEFINE_SOLINAS_MSB_SIGN(bmi2, __attribute__((target("bmi2,adx"))))
 #endif
 #else
 static CK_INLINE ck_fe64_t ck_fe_norm(ck_fe64_t r) { return r; }
@@ -1253,12 +1223,16 @@ static CK_INLINE ck_fe64_t ck_fe_sqr(ck_fe64_t a) { return ck_fe_mul(a, a); }
 static ck_fe64_t ck_fe_inv(ck_fe64_t a) {
     kng_fe256_t ka, kr; ck_fe_to_u32x8(ka.d, a); kng_fe_inv(&kr, &ka); return ck_fe_from_u32x8(kr.d);
 }
-static CK_INLINE int ck_fe_solinas_msb_sign_base(ck_fe64_t b_signed, ck_fe64_t a, ck_fe64_t b, uint64_t *fb_cnt) {
+static CK_INLINE int ck_fe_solinas_msb_sign_base(
+    ck_fe64_t b_signed, ck_fe64_t a, ck_fe64_t b,
+    uint64_t *muls_cnt, uint64_t *l2_cnt, uint64_t *fb_cnt
+) {
     static const ck_fe64_t HALF_P = {{
-        0x7FFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL,
+        0xFFFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL,
         0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
     }};
-    (void)fb_cnt;
+    (void)l2_cnt; (void)fb_cnt;
+    if (muls_cnt) (*muls_cnt) += 16ULL;
     ck_fe64_t y = ck_fe_neg(ck_fe_add(b_signed, ck_fe_mul(a, b)));
     if (ck_fe_is_zero(y)) return 0;
     return (ck_fe_cmp(y, HALF_P) <= 0) ? 1 : -1;
@@ -1443,10 +1417,12 @@ typedef struct {
     size_t              sched_words;
     kng_affine_t        species_pts[4];
 
-    ck_fe64_t           j_x[608];
-    ck_fe64_t           j_y[608];
-    kng_u128_t          j_m[608];
-    uint64_t            j_m64[608][2];
+    ck_fe64_t           j_x[KNG_LUT_TOT];
+    ck_fe64_t           j_y[KNG_LUT_TOT];
+    kng_u128_t          j_m[KNG_LUT_TOT];
+    uint64_t            j_m64[KNG_LUT_TOT][2];
+    uint32_t            k_br_mask;
+    uint64_t            max_trail_ticks;
 
     uint32_t           *pts;
     uint32_t           *meta;
@@ -1629,24 +1605,30 @@ static void ck_spawn_one(ck_cpu_ctx_t *ctx, uint32_t idx, uint32_t stage, uint64
     ctx->meta[(size_t)KNG_META_RNG_LO * stride + idx] = rlo;
     ctx->meta[(size_t)KNG_META_RNG_HI * stride + idx] = rhi;
     if (aff.inf) {
-        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_dead_flags();
         return;
     }
 
-    uint32_t eps_neg = aff.y.d[0] & 1u;
-    if (eps_neg != 0u) kng_fe_neg(&aff.y, &aff.y);
+    kng_fe256_t wx_fe, wlam_fe;
+    uint32_t eps_neg = 0u, i_cur = 0u, j_next = 0u;
+    if (!kng_wh_bootstrap_affine(ctx->lut, &aff.x, &aff.y, &wx_fe, &wlam_fe, &eps_neg, &i_cur, &j_next)) {
+        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_dead_flags();
+        return;
+    }
 
-    ck_store_pt(ctx->pts, KNG_PTS_WX, stride, idx, ck_fe_from_u32x8(aff.x.d));
-    ck_store_pt(ctx->pts, KNG_PTS_WY, stride, idx, ck_fe_from_u32x8(aff.y.d));
+    ck_store_pt(ctx->pts, KNG_PTS_WX,   stride, idx, ck_fe_from_u32x8(wx_fe.d));
+    ck_store_pt(ctx->pts, KNG_PTS_WLAM, stride, idx, ck_fe_from_u32x8(wlam_fe.d));
     for (int i = 0; i < 6; ++i) ctx->meta[(size_t)(KNG_META_S0_0 + (uint32_t)i) * stride + idx] = U.w[i];
     for (int i = 0; i < 4; ++i) ctx->meta[(size_t)(KNG_META_DL0  + (uint32_t)i) * stride + idx] = 0u;
 
-    uint32_t x0 = aff.x.d[0], x1 = aff.x.d[1];
-    ctx->meta[(size_t)KNG_META_FLAGS  * stride + idx] = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, x0 & 0xfffffu, 0u);
-    ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx] = x0;
-    ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx] = x1;
-    ctx->meta[(size_t)KNG_META_RARE_2 * stride + idx] = x0;
-    ctx->meta[(size_t)KNG_META_RARE_3 * stride + idx] = x1;
+    uint64_t st64 = kng_wh_state64(wx_fe.d[0], wx_fe.d[1], j_next, 0u);
+    uint32_t st_lo = (uint32_t)st64, st_hi = (uint32_t)(st64 >> 32);
+    ctx->meta[(size_t)KNG_META_FLAGS  * stride + idx] =
+        kng_pack_flags_wh(KNG_MODE_NORM, 1u, eps_neg, a0, 0u, i_cur, j_next, 0u);
+    ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx] = st_lo;
+    ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx] = st_hi;
+    ctx->meta[(size_t)KNG_META_RARE_2 * stride + idx] = st_lo;
+    ctx->meta[(size_t)KNG_META_RARE_3 * stride + idx] = st_hi;
     ctx->meta[(size_t)KNG_META_RARE_4 * stride + idx] = 1u << 27u;
     ctx->meta[(size_t)KNG_META_RARE_5 * stride + idx] = 0u;
     ctx->meta[(size_t)KNG_META_RARE_6 * stride + idx] = 0u;
@@ -1784,28 +1766,25 @@ static void *cpu_vt_create(
     memcpy(ctx->lut,   tables->lut_words,   ctx->lut_words   * sizeof(uint32_t));
     memcpy(ctx->sched, tables->sched_words, ctx->sched_words * sizeof(uint32_t));
 
-    for (uint32_t k = 0u; k < 512u; ++k) {
-        ctx->j_x[k] = ck_fe_from_u32x8(ctx->lut + (size_t)k * 8u);
-        ctx->j_y[k] = ck_fe_from_u32x8(ctx->lut + 4096u + (size_t)k * 8u);
-        memcpy(ctx->j_m[k].w, ctx->lut + 8192u + (size_t)k * 4u, 16);
+    for (uint32_t j = 0u; j < KNG_LUT_TOT; ++j) {
+        kng_fe256_t jx_fe, jy_fe;
+        kng_wh_load_jump(ctx->lut, j, &jx_fe, &jy_fe, &ctx->j_m[j]);
+        ctx->j_x[j] = ck_fe_from_u32x8(jx_fe.d);
+        ctx->j_y[j] = ck_fe_from_u32x8(jy_fe.d);
+        ctx->j_m64[j][0] = ((uint64_t)ctx->j_m[j].w[1] << 32) | (uint64_t)ctx->j_m[j].w[0];
+        ctx->j_m64[j][1] = ((uint64_t)ctx->j_m[j].w[3] << 32) | (uint64_t)ctx->j_m[j].w[2];
     }
-    for (uint32_t e = 0u; e < 64u; ++e) {
-        ctx->j_x[512u + e] = ck_fe_from_u32x8(ctx->lut + 10240u + (size_t)e * 8u);
-        ctx->j_y[512u + e] = ck_fe_from_u32x8(ctx->lut + 10752u + (size_t)e * 8u);
-        memcpy(ctx->j_m[512u + e].w, ctx->lut + 11264u + (size_t)e * 4u, 16);
-    }
-    for (uint32_t br = 0u; br < 32u; ++br) {
-        ctx->j_x[576u + br] = ck_fe_from_u32x8(ctx->lut + 11520u + (size_t)br * 8u);
-        ctx->j_y[576u + br] = ck_fe_from_u32x8(ctx->lut + 11776u + (size_t)br * 8u);
-        memcpy(ctx->j_m[576u + br].w, ctx->lut + 12032u + (size_t)br * 4u, 16);
-    }
-    for (uint32_t k = 0u; k < 608u; ++k) {
-        ctx->j_m64[k][0] = ((uint64_t)ctx->j_m[k].w[1] << 32) | (uint64_t)ctx->j_m[k].w[0];
-        ctx->j_m64[k][1] = ((uint64_t)ctx->j_m[k].w[3] << 32) | (uint64_t)ctx->j_m[k].w[2];
+    {
+        uint32_t k_br = (ctx->puzzle.bit_width - 1u <= 48u) ? 8u : 16u;
+        double max_steps = 24.0 * pow(2.0, ctx->puzzle.dp_shift);
+        uint64_t max_ticks = (uint64_t)ceil(max_steps / (double)k_br);
+        if (max_ticks < 1ULL) max_ticks = 1ULL;
+        ctx->k_br_mask       = k_br - 1u;
+        ctx->max_trail_ticks = max_ticks;
     }
 
     uint64_t seed = opts->rng_seed ? opts->rng_seed : 0x243f6a8885a308d3ULL;
-    uint32_t dead_flags = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+    uint32_t dead_flags = kng_dead_flags();
     for (uint32_t idx = 0u; idx < nw; ++idx) {
         uint64_t z = seed + ((uint64_t)(idx + 1u) * 0x9e3779b97f4a7c15ULL);
         z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -1947,7 +1926,7 @@ static bool cpu_vt_upload_range(
 static bool cpu_vt_mark_dead(void *raw, uint32_t w_off, uint32_t w_cnt) {
     ck_cpu_ctx_t *ctx = (ck_cpu_ctx_t *)raw;
     if (!ctx || w_off > ctx->num_walkers || w_cnt > ctx->num_walkers - w_off) return false;
-    uint32_t dead = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+    uint32_t dead = kng_dead_flags();
     for (uint32_t i = 0u; i < w_cnt; ++i) {
         ctx->meta[(size_t)KNG_META_FLAGS * ctx->num_walkers + w_off + i] = dead;
     }
@@ -2089,23 +2068,29 @@ static void ck_spawn_commit_one(
     ctx->meta[(size_t)KNG_META_RNG_LO * stride + idx] = rlo;
     ctx->meta[(size_t)KNG_META_RNG_HI * stride + idx] = rhi;
     if (aff.inf) {
-        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
+        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_dead_flags();
         return;
     }
-    uint32_t eps_neg = aff.y.d[0] & 1u;
-    if (eps_neg != 0u) kng_fe_neg(&aff.y, &aff.y);
+    kng_fe256_t wx_fe, wlam_fe;
+    uint32_t eps_neg = 0u, i_cur = 0u, j_next = 0u;
+    if (!kng_wh_bootstrap_affine(ctx->lut, &aff.x, &aff.y, &wx_fe, &wlam_fe, &eps_neg, &i_cur, &j_next)) {
+        ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = kng_dead_flags();
+        return;
+    }
 
-    ck_store_pt(ctx->pts, KNG_PTS_WX, stride, idx, ck_fe_from_u32x8(aff.x.d));
-    ck_store_pt(ctx->pts, KNG_PTS_WY, stride, idx, ck_fe_from_u32x8(aff.y.d));
+    ck_store_pt(ctx->pts, KNG_PTS_WX,   stride, idx, ck_fe_from_u32x8(wx_fe.d));
+    ck_store_pt(ctx->pts, KNG_PTS_WLAM, stride, idx, ck_fe_from_u32x8(wlam_fe.d));
     for (int i = 0; i < 6; ++i) ctx->meta[(size_t)(KNG_META_S0_0 + (uint32_t)i) * stride + idx] = U.w[i];
     for (int i = 0; i < 4; ++i) ctx->meta[(size_t)(KNG_META_DL0  + (uint32_t)i) * stride + idx] = 0u;
 
-    uint32_t x0 = aff.x.d[0], x1 = aff.x.d[1];
-    ctx->meta[(size_t)KNG_META_FLAGS  * stride + idx] = kng_pack_flags(KNG_MODE_NORM, 0u, eps_neg, a0, x0 & 0xfffffu, 0u);
-    ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx] = x0;
-    ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx] = x1;
-    ctx->meta[(size_t)KNG_META_RARE_2 * stride + idx] = x0;
-    ctx->meta[(size_t)KNG_META_RARE_3 * stride + idx] = x1;
+    uint64_t st64 = kng_wh_state64(wx_fe.d[0], wx_fe.d[1], j_next, 0u);
+    uint32_t st_lo = (uint32_t)st64, st_hi = (uint32_t)(st64 >> 32);
+    ctx->meta[(size_t)KNG_META_FLAGS  * stride + idx] =
+        kng_pack_flags_wh(KNG_MODE_NORM, 1u, eps_neg, a0, 0u, i_cur, j_next, 0u);
+    ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx] = st_lo;
+    ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx] = st_hi;
+    ctx->meta[(size_t)KNG_META_RARE_2 * stride + idx] = st_lo;
+    ctx->meta[(size_t)KNG_META_RARE_3 * stride + idx] = st_hi;
     ctx->meta[(size_t)KNG_META_RARE_4 * stride + idx] = 1u << 27u;
     ctx->meta[(size_t)KNG_META_RARE_5 * stride + idx] = 0u;
     ctx->meta[(size_t)KNG_META_RARE_6 * stride + idx] = 0u;
@@ -2211,7 +2196,7 @@ static void ck_emit_dp(
 
     kng_dp_record_t rec;
     memset(&rec, 0, sizeof(rec));
-    uint64_t approx_steps = trl_ticks * 16ULL;
+    uint64_t approx_steps = (trl_ticks * ((uint64_t)ctx->k_br_mask + 1ULL)) + 1ULL;
     ck_fe_to_u32x8(rec.x.d, ck_fe_norm(rx));
     rec.s         = s_cur;
     rec.a_cur     = eps_neg ? -a0 : a0;
@@ -2322,19 +2307,21 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
     const uint32_t stride = ctx->num_walkers; \
     const uint32_t any_dp_hi = (ctx->enable_micro_dp && ctx->puzzle.micro_dp_hi > ctx->puzzle.dp_thresh_hi) \
                              ? ctx->puzzle.micro_dp_hi : ctx->puzzle.dp_thresh_hi; \
+    const uint64_t k_br_mask64 = (uint64_t)ctx->k_br_mask; \
+    const uint64_t max_trl     = ctx->max_trail_ticks; \
 \
-    ck_fe64_t wx_b[CK_CPU_BATCH], wy_b[CK_CPU_BATCH]; \
+    ck_fe64_t wx_b[CK_CPU_BATCH], wlam_b[CK_CPU_BATCH]; \
     ck_fe64_t dx_b[CK_CPU_BATCH], inv_b[CK_CPU_BATCH], pref_b[CK_CPU_BATCH]; \
     uint64_t  dl_lo_b[CK_CPU_BATCH], dl_hi_b[CK_CPU_BATCH]; \
-    uint32_t  flags_b[CK_CPU_BATCH], j_b[CK_CPU_BATCH]; \
+    uint32_t  flags_b[CK_CPU_BATCH]; \
     uint8_t   alive_b[CK_CPU_BATCH]; \
 \
     for (uint32_t base = task->w_begin; base < task->w_end; base += CK_CPU_BATCH) { \
         uint32_t cnt = (task->w_end - base < CK_CPU_BATCH) ? (task->w_end - base) : CK_CPU_BATCH; \
         for (uint32_t i = 0u; i < cnt; ++i) { \
             uint32_t idx = base + i; \
-            wx_b[i]    = ck_load_pt(ctx->pts, KNG_PTS_WX, stride, idx); \
-            wy_b[i]    = ck_load_pt(ctx->pts, KNG_PTS_WY, stride, idx); \
+            wx_b[i]    = ck_load_pt(ctx->pts, KNG_PTS_WX,   stride, idx); \
+            wlam_b[i]  = ck_load_pt(ctx->pts, KNG_PTS_WLAM, stride, idx); \
             flags_b[i] = ctx->meta[(size_t)KNG_META_FLAGS * stride + idx]; \
             dl_lo_b[i] = ((uint64_t)ctx->meta[(size_t)KNG_META_DL1 * stride + idx] << 32) \
                        | (uint64_t)ctx->meta[(size_t)KNG_META_DL0 * stride + idx]; \
@@ -2343,7 +2330,7 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
         } \
 \
         for (uint32_t step = 0u; step < task->steps_per_dispatch; ++step) { \
-            const bool do_rare = (((task->batch_base + (uint64_t)step) & 15ULL) == 0ULL); \
+            const bool do_rare = (((task->batch_base + (uint64_t)step) & k_br_mask64) == 0ULL); \
 \
             for (uint32_t i = 0u; i < cnt; ++i) { \
                 uint32_t flags = flags_b[i]; \
@@ -2351,27 +2338,11 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                 if (CK_UNLIKELY(mode == KNG_MODE_DEAD)) { \
                     alive_b[i] = 0u; \
                     dx_b[i]    = ck_fe_one(); \
-                    j_b[i]     = 0u; \
                     continue; \
                 } \
                 alive_b[i] = 1u; \
-                uint32_t esc2 = kng_flag_esc2(flags); \
-                uint32_t x0   = (uint32_t)wx_b[i].v[0]; \
-                uint32_t x1   = (uint32_t)(wx_b[i].v[0] >> 32); \
-                uint32_t x2   = (uint32_t)wx_b[i].v[1]; \
-                uint32_t x3   = (uint32_t)(wx_b[i].v[1] >> 32); \
-                uint32_t j_idx; \
-                if (CK_UNLIKELY(mode == KNG_MODE_CANON_ESC)) { \
-                    uint32_t r4 = ctx->meta[(size_t)KNG_META_RARE_4 * stride + (base + i)]; \
-                    uint32_t reentry = (r4 >> 16u) & 31u; \
-                    j_idx = 576u + (((x0 ^ (x1 * 0x2545f491u)) + reentry) & 31u); \
-                } else if (CK_UNLIKELY(esc2 != 0u)) { \
-                    j_idx = 512u + ((x0 ^ (x1 * 0x9e3779b9u)) & 63u); \
-                } else { \
-                    j_idx = (x2 ^ (x3 * 0x9e3779b9u)) & 511u; \
-                } \
-                j_b[i]  = j_idx; \
-                dx_b[i] = ck_fe_sub_##SFX(ctx->j_x[j_idx], wx_b[i]); \
+                uint32_t jt = kng_flag_j_next(flags); \
+                dx_b[i] = ck_fe_sub_##SFX(wx_b[i], ctx->j_x[jt]); \
             } \
 \
             ck_batch_inv_walk_nz_##SFX(inv_b, dx_b, cnt, pref_b); \
@@ -2380,48 +2351,57 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                 if (CK_UNLIKELY(!alive_b[i])) continue; \
                 uint32_t idx = base + i; \
                 if (CK_UNLIKELY(ck_fe_is_zero(dx_b[i]))) { \
-                    flags_b[i] = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u); \
+                    flags_b[i] = kng_dead_flags(); \
                     task->stats.ovf_respawns++; \
                     continue; \
                 } \
 \
-                uint32_t j_idx  = j_b[i]; \
-                uint32_t flags  = flags_b[i]; \
-                uint32_t mode   = kng_flag_mode(flags); \
-                uint32_t esc2   = kng_flag_esc2(flags); \
-                uint32_t eps    = kng_flag_eps_neg(flags); \
-                int32_t  a0     = kng_flag_a0(flags); \
-                uint32_t p1_old = kng_flag_p1(flags); \
-                uint64_t old64  = wx_b[i].v[0]; \
-                uint32_t old_x0 = (uint32_t)old64; \
+                uint32_t flags    = flags_b[i]; \
+                uint32_t mode     = kng_flag_mode(flags); \
+                uint32_t step_neg = kng_flag_step_neg(flags); \
+                uint32_t old_eps  = kng_flag_eps_neg(flags); \
+                int32_t  a0       = kng_flag_a0(flags); \
+                uint32_t esc_att  = kng_flag_esc_att(flags); \
+                uint32_t it       = kng_flag_i_cur(flags); \
+                uint32_t jt       = kng_flag_j_next(flags); \
+                ck_fe64_t old_wx  = wx_b[i]; \
+                ck_fe64_t wlam    = wlam_b[i]; \
 \
-                if (i + 2u < cnt) { \
-                    ck_prefetch_r(&ctx->j_y[j_b[i + 2u]]); \
-                    ck_prefetch_r(&ctx->j_x[j_b[i + 2u]]); \
+                ck_fe64_t da = ck_fe_sub_##SFX(ctx->j_x[jt], ctx->j_x[it]); \
+                ck_fe64_t db = (step_neg != 0u) \
+                    ? ck_fe_sub_##SFX(ctx->j_y[it], ctx->j_y[jt]) \
+                    : ck_fe_add_##SFX(ctx->j_y[it], ctx->j_y[jt]); \
+                ck_fe64_t num = ck_fe_add_##SFX(ck_fe_mul_nr_##SFX(wlam, da), db); \
+                ck_fe64_t q   = ck_fe_mul_nr_mem_##SFX(num, &inv_b[i]); \
+                ck_fe64_t lam_cur = ck_fe_add_##SFX(wlam, q); \
+                if (step_neg == 0u && !ck_fe_is_zero(lam_cur)) { \
+                    lam_cur = ck_fe_neg_nz_norm_##SFX(lam_cur); \
                 } \
-                ck_fe64_t lam = ck_fe_mul_nr_mem_##SFX(ck_fe_sub_##SFX(ctx->j_y[j_idx], wy_b[i]), &inv_b[i]); \
-                ck_fe64_t rx  = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_nr_##SFX(lam), wx_b[i]), ctx->j_x[j_idx]); \
-                ck_fe64_t ry  = ck_fe_sub_##SFX(ck_fe_mul_nr_##SFX(lam, ck_fe_sub_##SFX(wx_b[i], rx)), wy_b[i]); \
+                ck_fe64_t rx = ck_fe_sub_##SFX(ck_fe_sub_##SFX(ck_fe_sqr_nr_##SFX(lam_cur), old_wx), ctx->j_x[jt]); \
 \
-                if (CK_LIKELY(j_idx < 512u)) task->stats.ord_steps++; \
-                else if (j_idx < 576u)       task->stats.esc_steps++; \
-                else                         task->stats.brent_steps++; \
+                ck_fe64_t dx_prev = ck_fe_sub_##SFX(rx, ctx->j_x[jt]); \
+                int sgn = ck_fe_solinas_msb_sign_##SFX(ctx->j_y[jt], lam_cur, dx_prev, NULL, NULL, NULL); \
+                if (CK_UNLIKELY(sgn == 0)) { \
+                    flags_b[i] = kng_dead_flags(); \
+                    task->stats.ovf_respawns++; \
+                    continue; \
+                } \
+                uint32_t raw_neg = (sgn < 0) ? 1u : 0u; \
 \
-                uint64_t jmlo = ctx->j_m64[j_idx][0]; \
-                uint64_t jmhi = ctx->j_m64[j_idx][1]; \
-                uint64_t dlo  = dl_lo_b[i] + jmlo; \
-                uint64_t dhi  = dl_hi_b[i] + jmhi + ((dlo < jmlo) ? 1ULL : 0ULL); \
+                if (CK_LIKELY(jt < KNG_JUMP_COUNT)) task->stats.ord_steps++; \
+                else if (jt < KNG_HOT_JUMP_TOT)     task->stats.esc_steps++; \
+                else                                task->stats.brent_steps++; \
 \
-                if ((ry.v[0] & 1ULL) != 0ULL) { \
-                    ry = ck_fe_neg_nz_norm_##SFX(ry); \
-                    eps ^= 1u; \
+                uint64_t old_dlo = dl_lo_b[i], old_dhi = dl_hi_b[i]; \
+                uint64_t jmlo = ctx->j_m64[jt][0]; \
+                uint64_t jmhi = ctx->j_m64[jt][1]; \
+                uint64_t dlo  = old_dlo + jmlo; \
+                uint64_t dhi  = old_dhi + jmhi + ((dlo < jmlo) ? 1ULL : 0ULL); \
+                uint32_t eps_step = old_eps ^ raw_neg; \
+                if (raw_neg != 0u) { \
                     dlo = ~dlo + 1ULL; \
                     dhi = ~dhi + ((dlo == 0ULL) ? 1ULL : 0ULL); \
                 } \
-                dl_lo_b[i] = dlo; \
-                dl_hi_b[i] = dhi; \
-                wx_b[i] = rx; \
-                wy_b[i] = ry; \
 \
                 if (CK_UNLIKELY((uint32_t)(rx.v[2] >> 32) <= any_dp_hi)) { \
                     kng_fe256_t rx_fe; \
@@ -2430,29 +2410,69 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                                      | (uint64_t)ctx->meta[(size_t)KNG_META_RARE_5 * stride + idx]); \
                     kng_u128_t dl_tmp = {{ (uint32_t)dlo, (uint32_t)(dlo >> 32), (uint32_t)dhi, (uint32_t)(dhi >> 32) }}; \
                     if (kng_is_thresh_hit(&rx_fe, ctx->puzzle.dp_thresh_hi, ctx->puzzle.dp_thresh_lo)) { \
-                        ck_emit_dp(ctx, idx, rx, eps, a0, &dl_tmp, trl_now, 0u, task); \
-                        flags_b[i] = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u); \
+                        ck_emit_dp(ctx, idx, rx, eps_step, a0, &dl_tmp, trl_now, 0u, task); \
+                        wx_b[i]    = rx; \
+                        wlam_b[i]  = lam_cur; \
+                        dl_lo_b[i] = dlo; \
+                        dl_hi_b[i] = dhi; \
+                        flags_b[i] = kng_dead_flags(); \
                         continue; \
                     } else if (ctx->enable_micro_dp && \
                                kng_is_thresh_hit(&rx_fe, ctx->puzzle.micro_dp_hi, ctx->puzzle.micro_dp_lo)) { \
-                        ck_emit_dp(ctx, idx, rx, eps, a0, &dl_tmp, trl_now, 1u, task); \
+                        ck_emit_dp(ctx, idx, rx, eps_step, a0, &dl_tmp, trl_now, 1u, task); \
                     } \
                 } \
 \
-                uint64_t cur64  = rx.v[0]; \
-                uint32_t cur_x0 = (uint32_t)cur64; \
-                uint32_t cur_x1 = (uint32_t)(cur64 >> 32); \
-                uint32_t cur_lo = cur_x0 & 0xfffffu; \
+                uint32_t rx2 = (uint32_t)rx.v[1]; \
+                uint32_t rx3 = (uint32_t)(rx.v[1] >> 32); \
+                uint32_t jc  = kng_wh_main_j(rx2, rx3); \
+                uint32_t next_mode = mode; \
+                uint32_t step_neg_out, eps_out, esc_att_out, i_cur_out, j_next_out; \
 \
-                uint32_t next_esc2 = 0u, next_p1 = cur_lo; \
-                if (CK_LIKELY(mode != KNG_MODE_CANON_ESC && esc2 == 0u)) { \
-                    uint32_t old_lo = old_x0 & 0xfffffu; \
-                    bool trig_2     = ((cur_lo == p1_old) && (cur64 < old64)) || (cur_lo == old_lo); \
-                    next_esc2 = trig_2 ? 1u : 0u; \
-                    next_p1   = old_lo; \
+                if (CK_UNLIKELY(mode == KNG_MODE_CANON_ESC)) { \
+                    wx_b[i]      = rx; \
+                    wlam_b[i]    = lam_cur; \
+                    dl_lo_b[i]   = dlo; \
+                    dl_hi_b[i]   = dhi; \
+                    eps_out      = eps_step; \
+                    i_cur_out    = jt; \
+                    step_neg_out = raw_neg; \
+                    esc_att_out  = 0u; \
+                    j_next_out   = jc; \
+                } else if (CK_UNLIKELY(raw_neg == 1u && jc == jt)) { \
+                    if (jt < KNG_JUMP_COUNT && ck_fe_cmp(old_wx, rx) < 0) { \
+                        wx_b[i]      = old_wx; \
+                        wlam_b[i]    = lam_cur; \
+                        dl_lo_b[i]   = old_dlo; \
+                        dl_hi_b[i]   = old_dhi; \
+                        eps_out      = old_eps; \
+                        i_cur_out    = jt; \
+                        step_neg_out = 1u; \
+                        esc_att_out  = 1u; \
+                        j_next_out   = kng_wh_esc_j((uint32_t)old_wx.v[0], (uint32_t)(old_wx.v[0] >> 32), 0u); \
+                    } else { \
+                        wx_b[i]      = rx; \
+                        wlam_b[i]    = lam_cur; \
+                        dl_lo_b[i]   = dlo; \
+                        dl_hi_b[i]   = dhi; \
+                        eps_out      = eps_step; \
+                        i_cur_out    = jt; \
+                        step_neg_out = 1u; \
+                        j_next_out   = kng_wh_esc_j((uint32_t)rx.v[0], (uint32_t)(rx.v[0] >> 32), esc_att); \
+                        esc_att_out  = (esc_att + 1u) & 3u; \
+                    } \
+                } else { \
+                    wx_b[i]      = rx; \
+                    wlam_b[i]    = lam_cur; \
+                    dl_lo_b[i]   = dlo; \
+                    dl_hi_b[i]   = dhi; \
+                    eps_out      = eps_step; \
+                    i_cur_out    = jt; \
+                    step_neg_out = raw_neg; \
+                    esc_att_out  = 0u; \
+                    j_next_out   = jc; \
                 } \
 \
-                uint32_t next_mode = mode; \
                 if (CK_UNLIKELY(mode != KNG_MODE_NORM || do_rare)) { \
                     uint32_t r0 = ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx]; \
                     uint32_t r1 = ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx]; \
@@ -2463,85 +2483,12 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                     uint32_t r6 = ctx->meta[(size_t)KNG_META_RARE_6 * stride + idx]; \
                     uint32_t r7 = ctx->meta[(size_t)KNG_META_RARE_7 * stride + idx]; \
                     uint32_t r8 = ctx->meta[(size_t)KNG_META_RARE_8 * stride + idx]; \
-\
-                    if (mode == KNG_MODE_CANON_ESC) { \
-                        if (do_rare) { \
-                            uint64_t trl = (((uint64_t)r6 << 32) | r5) + 1ULL; \
-                            r5 = (uint32_t)trl; r6 = (uint32_t)(trl >> 32); \
-                        } \
-                        uint32_t reentry = (r4 >> 16u) & 31u; \
-                        r0 = cur_x0; r1 = cur_x1; r2 = cur_x0; r3 = cur_x1; \
-                        r4 = (reentry << 16u) | (1u << 27u); \
-                        next_mode = KNG_MODE_NORM; \
-                    } else if (mode == KNG_MODE_CANON_FIND) { \
-                        uint32_t cy_steps = (r4 & 0xffffu) + 1u; \
-                        uint32_t reentry  = (r4 >> 16u) & 31u; \
-                        uint64_t tort_s = ((uint64_t)r1 << 32) | r0; \
-                        uint64_t tort_f = ((uint64_t)r3 << 32) | r2; \
-                        bool reset_norm = false; \
-                        if (next_esc2 == 0u) { \
-                            if (cur64 < tort_f) { tort_f = cur64; r2 = cur_x0; r3 = cur_x1; } \
-                            if (cur64 == tort_s) { \
-                                uint64_t prev_cmin = ((uint64_t)r8 << 32) | r7; \
-                                if (tort_f == prev_cmin) reentry = (reentry + 1u) & 31u; \
-                                else { reentry = 0u; r7 = (uint32_t)tort_f; r8 = (uint32_t)(tort_f >> 32); } \
-                                if (cur64 == tort_f) next_mode = KNG_MODE_CANON_ESC; \
-                                else { next_mode = KNG_MODE_CANON_SEEK; cy_steps = 0u; } \
-                                r4 = (cy_steps & 0xffffu) | (reentry << 16u); \
-                            } else if (cy_steps >= 512u) { reset_norm = true; } \
-                            else { r4 = (cy_steps & 0xffffu) | (reentry << 16u); } \
-                        } else if (cy_steps >= 512u) { reset_norm = true; } \
-                        else { r4 = (cy_steps & 0xffffu) | (reentry << 16u); } \
-                        if (reset_norm) { \
-                            next_mode = KNG_MODE_NORM; \
-                            r0 = cur_x0; r1 = cur_x1; r2 = cur_x0; r3 = cur_x1; \
-                            r4 = (reentry << 16u) | (1u << 27u); \
-                        } \
-                        if (do_rare) { \
-                            uint64_t trl = (((uint64_t)r6 << 32) | r5) + 1ULL; \
-                            r5 = (uint32_t)trl; r6 = (uint32_t)(trl >> 32); \
-                        } \
-                    } else if (mode == KNG_MODE_CANON_SEEK) { \
-                        uint32_t cy_steps = (r4 & 0xffffu) + 1u; \
-                        uint32_t reentry  = (r4 >> 16u) & 31u; \
-                        uint64_t tort_f = ((uint64_t)r3 << 32) | r2; \
-                        if (next_esc2 == 0u && cur64 == tort_f) { \
-                            next_mode = KNG_MODE_CANON_ESC; \
-                            r4 = (cy_steps & 0xffffu) | (reentry << 16u); \
-                        } else if (cy_steps >= 512u) { \
-                            next_mode = KNG_MODE_NORM; \
-                            r0 = cur_x0; r1 = cur_x1; r2 = cur_x0; r3 = cur_x1; \
-                            r4 = (reentry << 16u) | (1u << 27u); \
-                        } else { \
-                            r4 = (cy_steps & 0xffffu) | (reentry << 16u); \
-                        } \
-                        if (do_rare) { \
-                            uint64_t trl = (((uint64_t)r6 << 32) | r5) + 1ULL; \
-                            r5 = (uint32_t)trl; r6 = (uint32_t)(trl >> 32); \
-                        } \
-                    } else { \
-                        uint64_t trl = (((uint64_t)r6 << 32) | r5) + 1ULL; \
-                        r5 = (uint32_t)trl; r6 = (uint32_t)(trl >> 32); \
-                        uint64_t tort_s = ((uint64_t)r1 << 32) | r0; \
-                        uint64_t tort_f = ((uint64_t)r3 << 32) | r2; \
-                        uint32_t blam     = (r4 & 0xffffu) + 1u; \
-                        uint32_t reentry  = (r4 >> 16u) & 31u; \
-                        uint32_t bpow_exp = (r4 >> 27u) & 31u; \
-                        if (next_esc2 == 0u && (cur64 == tort_f || cur64 == tort_s)) { \
-                            next_mode = KNG_MODE_CANON_FIND; \
-                            r0 = cur_x0; r1 = cur_x1; r2 = cur_x0; r3 = cur_x1; \
-                            r4 = (reentry << 16u); \
-                        } else { \
-                            if ((trl & 7ULL) == 0ULL && next_esc2 == 0u) { r2 = cur_x0; r3 = cur_x1; } \
-                            if (blam >= (1u << bpow_exp)) { \
-                                if (next_esc2 == 0u) { r0 = cur_x0; r1 = cur_x1; } \
-                                bpow_exp = (bpow_exp >= 12u) ? 1u : (bpow_exp + 1u); \
-                                blam = 0u; \
-                            } \
-                            r4 = (blam & 0xffffu) | (reentry << 16u) | ((bpow_exp & 31u) << 27u); \
-                        } \
-                    } \
-\
+                    uint32_t cur_x0 = (uint32_t)wx_b[i].v[0]; \
+                    uint32_t cur_x1 = (uint32_t)(wx_b[i].v[0] >> 32); \
+                    kng_wh_ref_step_rare( \
+                        &next_mode, &j_next_out, \
+                        &r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, &r8, \
+                        cur_x0, cur_x1, esc_att_out, do_rare, max_trl); \
                     ctx->meta[(size_t)KNG_META_RARE_0 * stride + idx] = r0; \
                     ctx->meta[(size_t)KNG_META_RARE_1 * stride + idx] = r1; \
                     ctx->meta[(size_t)KNG_META_RARE_2 * stride + idx] = r2; \
@@ -2551,16 +2498,21 @@ static TARGET_ATTR void ck_walk_range_##SFX(ck_slice_task_t *task) { \
                     ctx->meta[(size_t)KNG_META_RARE_6 * stride + idx] = r6; \
                     ctx->meta[(size_t)KNG_META_RARE_7 * stride + idx] = r7; \
                     ctx->meta[(size_t)KNG_META_RARE_8 * stride + idx] = r8; \
+                    if (CK_UNLIKELY(next_mode == KNG_MODE_DEAD)) { \
+                        task->stats.ovf_respawns++; \
+                    } \
                 } \
 \
-                flags_b[i] = kng_pack_flags(next_mode, next_esc2, eps, a0, next_p1, 0u); \
+                flags_b[i] = (next_mode == KNG_MODE_DEAD) \
+                    ? kng_dead_flags() \
+                    : kng_pack_flags_wh(next_mode, step_neg_out, eps_out, a0, esc_att_out, i_cur_out, j_next_out, 0u); \
             } \
         } \
 \
         for (uint32_t i = 0u; i < cnt; ++i) { \
             uint32_t idx = base + i; \
-            ck_store_pt(ctx->pts, KNG_PTS_WX, stride, idx, wx_b[i]); \
-            ck_store_pt(ctx->pts, KNG_PTS_WY, stride, idx, wy_b[i]); \
+            ck_store_pt(ctx->pts, KNG_PTS_WX,   stride, idx, wx_b[i]); \
+            ck_store_pt(ctx->pts, KNG_PTS_WLAM, stride, idx, wlam_b[i]); \
             ctx->meta[(size_t)KNG_META_FLAGS * stride + idx] = flags_b[i]; \
             ctx->meta[(size_t)KNG_META_DL0   * stride + idx] = (uint32_t)dl_lo_b[i]; \
             ctx->meta[(size_t)KNG_META_DL1   * stride + idx] = (uint32_t)(dl_lo_b[i] >> 32); \
@@ -2679,7 +2631,7 @@ const kng_gpu_vtable_t *kng_cpu_backend_vtable(void) {
 #define WH_K_OFF      ((WH_M_TOT * (WH_M_TOT - 1u)) / 2u) /* 190 unordered off-diagonal jump pairs */
 #define WH_K_TOT      (WH_K_OFF + WH_M_TOT)             /* 210 unordered + diagonal scale buckets */
 #define WH_NW_THREAD  6144u
-#define WH_JUNC_TH    60500u /* Convex optimum r* = 65536 / 60500 = 1.08324 (W_XIII = 0.905390, c_M = 5.218181) */
+#define WH_JUNC_TH    61730u /* Convex optimum r* = 65536 / 61730 = 1.06166 (W_XIII = 0.885320, c_M = 5.102508) */
 
 typedef struct {
     ck_fe64_t x;
@@ -2710,9 +2662,10 @@ typedef struct {
     uint32_t           tid;
     double             deadline_ms;
     uint64_t           steps_done;
-    uint64_t           muls_u64;    /* counted 64x64 muls (16 = 1.00 M, 12.8 = 1.00 S, 8 = sign oracle) */
+    uint64_t           muls_u64;    /* counted 64x64 muls (16 = 1.00 M, 12.8 = 1.00 S, 6+3 = Kronecker sign oracle) */
     uint64_t           bounces_0m;
     uint64_t           runs_3m80;
+    uint64_t           l2_evals;
     uint64_t           fallbacks;
     bool               verify_ok;
 } wh_bench_worker_t;
@@ -2721,7 +2674,7 @@ static void wh_init_fallback_one(
     const wh_tables_t *T, const kng_affine_t *G, uint64_t s0_orig, uint32_t k, wh_walker_t *w
 ) {
     static const ck_fe64_t HALF_P = {{
-        0x7FFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL,
+        0xFFFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL,
         0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL
     }};
     uint64_t s0 = s0_orig;
@@ -2852,7 +2805,7 @@ static CK_NOINLINE TARGET_ATTR void wh_init_batched_##SFX( \
     wh_walker_t *W, const wh_tables_t *T, const kng_affine_t *G, uint32_t tid \
 ) { \
     static const ck_fe64_t HALF_P = {{ \
-        0x7FFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL, \
+        0xFFFFFFFF7FFFFE17ULL, 0xFFFFFFFFFFFFFFFFULL, \
         0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL \
     }}; \
     uint64_t s_cur = 0x100000ULL + (uint64_t)tid * 1000003ULL; \
@@ -2988,8 +2941,8 @@ static TARGET_ATTR void *wh_bench_thread_##SFX(void *arg) { \
                 } else { \
                     ck_fe64_t dx_prev = ck_fe_sub_##SFX(w->x, T->jx[i]); \
                     ck_fe64_t b_sig   = (w->prev_eps == 0u) ? T->jy[i] : T->neg_jy[i]; \
-                    int eps = ck_fe_solinas_msb_sign_##SFX(b_sig, w->lam, dx_prev, &warg->fallbacks); \
-                    warg->muls_u64 += 8ULL; \
+                    int eps = ck_fe_solinas_msb_sign_##SFX( \
+                        b_sig, w->lam, dx_prev, &warg->muls_u64, &warg->l2_evals, &warg->fallbacks); \
                     if (eps < 0) w->scalar = 0ULL - w->scalar; \
                     else         eps = 1; \
 \
@@ -3219,7 +3172,7 @@ int kng_run_wormhole_cpu_bench(uint32_t bench_seconds, uint32_t n_threads) {
         }
     }
 
-    printf("=== BTCroo Puzzle #140 Wormhole Implicit-y + Unordered Multi-Root + 8-u64mul Sign-Oracle CPU Benchmark (%us, %u threads) ===\n",
+    printf("=== BTCroo Puzzle #140 Wormhole Implicit-y + Unordered Multi-Root + Two-Layer Kronecker-6 Sign-Oracle CPU Benchmark (%us, %u threads) ===\n",
            bench_seconds, nt);
     fflush(stdout);
 
@@ -3252,13 +3205,14 @@ int kng_run_wormhole_cpu_bench(uint32_t bench_seconds, uint32_t n_threads) {
     }
 
     double elapsed_s = (cpu_now_ms() - t0) / 1000.0;
-    uint64_t tot_steps = 0, tot_u64 = 0, tot_bounce = 0, tot_3m80 = 0, tot_fb = 0;
+    uint64_t tot_steps = 0, tot_u64 = 0, tot_bounce = 0, tot_3m80 = 0, tot_l2 = 0, tot_fb = 0;
     bool all_ok = true;
     for (uint32_t t = 0u; t < nt; ++t) {
         tot_steps  += args[t].steps_done;
         tot_u64    += args[t].muls_u64;
         tot_bounce += args[t].bounces_0m;
         tot_3m80   += args[t].runs_3m80;
+        tot_l2     += args[t].l2_evals;
         tot_fb     += args[t].fallbacks;
         if (!args[t].verify_ok) all_ok = false;
     }
@@ -3274,7 +3228,7 @@ int kng_run_wormhole_cpu_bench(uint32_t bench_seconds, uint32_t n_threads) {
     double meq  = ((double)tot_u64 / 16.0) / (double)tot_steps;
     printf("[wormhole-bench] PASS: 100%% implicit-y k*G==(x_t, y_t) verified across %u threads!\n", nt);
     printf("[wormhole-bench] Steps=%" PRIu64 " in %.2fs | Throughput=%.3f Mops/s | GateCost=%.4f M-equiv/step "
-           "(0-M bounces=%" PRIu64 ", 3.80-M +J0 steps=%" PRIu64 ", sign fallbacks=%" PRIu64 ")\n",
-           tot_steps, elapsed_s, mops, meq, tot_bounce, tot_3m80, tot_fb);
+           "(0-M bounces=%" PRIu64 ", 3.80-M +J0 steps=%" PRIu64 ", Kronecker L2=%" PRIu64 ", sign fallbacks=%" PRIu64 ")\n",
+           tot_steps, elapsed_s, mops, meq, tot_bounce, tot_3m80, tot_l2, tot_fb);
     return 0;
 }

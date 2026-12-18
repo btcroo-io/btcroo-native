@@ -1559,3 +1559,440 @@ bool kng_verify_dp_invariant(
     kng_affine_add(&comb, &a_pt, &s_pt);
     return !comb.inf && kng_fe_eq(&comb.x, x);
 }
+
+/* ==================== p140-v4 Wormhole V2 Reference & Invariant Helpers ==================== */
+
+void kng_wh_load_jump(
+    const uint32_t *lut,
+    uint32_t j,
+    kng_fe256_t *out_jx,
+    kng_fe256_t *out_jy,
+    kng_u128_t *out_jm
+) {
+    size_t x_off = 0u, y_off = 4096u, m_off = 8192u;
+    uint32_t idx = j;
+    if (j >= KNG_HOT_JUMP_TOT) {
+        idx   = (j - KNG_HOT_JUMP_TOT) & (KNG_BRENT_COUNT - 1u);
+        x_off = 11520u;
+        y_off = 11776u;
+        m_off = 12032u;
+    } else if (j >= KNG_JUMP_COUNT) {
+        idx   = (j - KNG_JUMP_COUNT) & (KNG_ESCAPE_COUNT - 1u);
+        x_off = 10240u;
+        y_off = 10752u;
+        m_off = 11264u;
+    } else {
+        idx = j & (KNG_JUMP_COUNT - 1u);
+    }
+    if (out_jx) memcpy(out_jx->d, lut + x_off + (size_t)idx * 8u, 32);
+    if (out_jy) memcpy(out_jy->d, lut + y_off + (size_t)idx * 8u, 32);
+    if (out_jm) memcpy(out_jm->w, lut + m_off + (size_t)idx * 4u, 16);
+}
+
+bool kng_wh_bootstrap_affine(
+    const uint32_t *lut,
+    const kng_fe256_t *x_in,
+    const kng_fe256_t *y_in,
+    kng_fe256_t *out_wx,
+    kng_fe256_t *out_wlam,
+    uint32_t *out_eps_neg,
+    uint32_t *out_i_cur,
+    uint32_t *out_j_next
+) {
+    if (kng_fe_is_zero(y_in)) return false;
+    kng_fe256_t y_pos = *y_in;
+    uint32_t eps_neg = kng_fe_le_half_p(&y_pos) ? 0u : 1u;
+    if (eps_neg != 0u) kng_fe_neg(&y_pos, &y_pos);
+
+    kng_fe256_t jx0, jy0;
+    kng_wh_load_jump(lut, 0u, &jx0, &jy0, NULL);
+    uint32_t i_cur = kng_fe_eq(x_in, &jx0) ? 1u : 0u;
+    if (i_cur != 0u) {
+        kng_wh_load_jump(lut, 1u, &jx0, &jy0, NULL);
+        if (kng_fe_eq(x_in, &jx0)) return false;
+    }
+
+    kng_fe256_t dx, dy, inv_dx, wlam;
+    kng_fe_sub(&dx, x_in, &jx0);
+    kng_fe_sub(&dy, &y_pos, &jy0);
+    kng_fe_inv(&inv_dx, &dx);
+    kng_fe_mul(&wlam, &dy, &inv_dx);
+
+    *out_wx      = *x_in;
+    *out_wlam    = wlam;
+    *out_eps_neg = eps_neg;
+    *out_i_cur   = i_cur;
+    *out_j_next  = kng_wh_main_j(x_in->d[2], x_in->d[3]);
+    return true;
+}
+
+bool kng_wh_reconstruct_y_plus(
+    const uint32_t *lut,
+    const kng_fe256_t *wx,
+    const kng_fe256_t *wlam,
+    uint32_t i_cur,
+    uint32_t step_neg,
+    kng_fe256_t *out_y_plus
+) {
+    if (i_cur >= KNG_LUT_TOT) return false;
+    kng_fe256_t jx, jy, dx, prod, u;
+    kng_wh_load_jump(lut, i_cur, &jx, &jy, NULL);
+    kng_fe_sub(&dx, wx, &jx);
+    kng_fe_mul(&prod, wlam, &dx);
+    kng_fe_add(&u, &jy, &prod);
+    if (step_neg == 0u) {
+        kng_fe_neg(&u, &u);
+    }
+    *out_y_plus = u;
+    return !kng_fe_is_zero(&u) && kng_fe_le_half_p(&u);
+}
+
+bool kng_verify_wh_state_invariant(
+    const uint32_t *lut,
+    const kng_affine_t species_pts[4],
+    const kng_fe256_t *wx,
+    const kng_fe256_t *wlam,
+    const kng_s192_t *s0,
+    const kng_u128_t *dl,
+    uint32_t flags,
+    uint32_t L
+) {
+    kng_fe256_t p_fe;
+    memcpy(p_fe.d, SECP_P32, sizeof(SECP_P32));
+    if (kng_fe_cmp(wx, &p_fe) >= 0 || kng_fe_cmp(wlam, &p_fe) >= 0) return false;
+
+    uint32_t i_cur    = kng_flag_i_cur(flags);
+    uint32_t j_next   = kng_flag_j_next(flags);
+    uint32_t step_neg = kng_flag_step_neg(flags);
+    uint32_t eps_neg  = kng_flag_eps_neg(flags);
+    int32_t  a0       = kng_flag_a0(flags);
+    if (i_cur >= KNG_LUT_TOT || j_next >= KNG_LUT_TOT) return false;
+
+    kng_fe256_t y_plus;
+    if (!kng_wh_reconstruct_y_plus(lut, wx, wlam, i_cur, step_neg, &y_plus)) {
+        return false;
+    }
+
+    kng_s192_t s_cur;
+    kng_s192_reconstruct(&s_cur, s0, eps_neg, dl, L);
+    int32_t a_cur = eps_neg ? -a0 : a0;
+
+    kng_affine_t g, s_pt, a_pt, comb;
+    kng_secp_gen_g(&g);
+    kng_scalar_mul_s192(&s_pt, &s_cur, &g);
+    if (a_cur == 0) {
+        comb = s_pt;
+    } else {
+        int32_t abs_a = (a_cur < 0) ? -a_cur : a_cur;
+        int idx = (abs_a == 1) ? 1 : ((abs_a == 3) ? 2 : ((abs_a == 9) ? 3 : 0));
+        if (idx == 0) return false;
+        a_pt = species_pts[idx];
+        if (a_cur < 0 && !a_pt.inf) kng_fe_neg(&a_pt.y, &a_pt.y);
+        kng_affine_add(&comb, &a_pt, &s_pt);
+    }
+    return !comb.inf && kng_fe_eq(&comb.x, wx) && kng_fe_eq(&comb.y, &y_plus);
+}
+
+void kng_wh_ref_step_rare(
+    uint32_t *io_mode,
+    uint32_t *io_j_next,
+    uint32_t *r0, uint32_t *r1, uint32_t *r2, uint32_t *r3,
+    uint32_t *r4, uint32_t *r5, uint32_t *r6, uint32_t *r7, uint32_t *r8,
+    uint32_t cur_x0, uint32_t cur_x1, uint32_t esc_att,
+    bool do_rare, uint64_t max_trail_ticks
+) {
+    uint32_t mode = *io_mode;
+    uint32_t next_mode = mode;
+    uint64_t st64 = kng_wh_state64(cur_x0, cur_x1, *io_j_next, esc_att);
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        if (do_rare) {
+            uint64_t trl = (((uint64_t)(*r6) << 32) | (*r5)) + 1ULL;
+            if (max_trail_ticks > 0ULL && trl >= max_trail_ticks) {
+                *io_mode = KNG_MODE_DEAD;
+                return;
+            }
+            *r5 = (uint32_t)trl;
+            *r6 = (uint32_t)(trl >> 32);
+        }
+        uint32_t reentry = ((*r4) >> 16u) & 31u;
+        *r0 = (uint32_t)st64;
+        *r1 = (uint32_t)(st64 >> 32);
+        *r2 = *r0;
+        *r3 = *r1;
+        *r4 = (reentry << 16u) | (1u << 27u);
+        *io_mode = KNG_MODE_NORM;
+        return;
+    }
+
+    if (mode == KNG_MODE_CANON_FIND) {
+        uint32_t cy_steps = ((*r4) & 0xffffu) + 1u;
+        uint32_t reentry  = ((*r4) >> 16u) & 31u;
+        uint64_t tort_s   = ((uint64_t)(*r1) << 32) | (*r0);
+        uint64_t tort_f   = ((uint64_t)(*r3) << 32) | (*r2);
+        if (st64 < tort_f) {
+            tort_f = st64;
+            *r2 = (uint32_t)st64;
+            *r3 = (uint32_t)(st64 >> 32);
+        }
+        if (st64 == tort_s) {
+            uint64_t hist = ((uint64_t)(*r8) << 32) | (uint64_t)(*r7);
+            uint32_t h21  = ((uint32_t)((tort_f ^ (tort_f >> 21) ^ (tort_f >> 42)) & 0x1fffffu)) | 1u;
+            uint32_t h0   = (uint32_t)(hist & 0x1fffffu);
+            uint32_t h1   = (uint32_t)((hist >> 21) & 0x1fffffu);
+            uint32_t h2   = (uint32_t)((hist >> 42) & 0x1fffffu);
+            if (h21 == h0 || h21 == h1 || h21 == h2) {
+                reentry = (reentry + 1u) & 31u;
+            } else {
+                reentry = 0u;
+            }
+            if (h21 != h0) {
+                hist = ((hist << 21) | (uint64_t)h21) & 0x7fffffffffffffffULL;
+                *r7 = (uint32_t)hist;
+                *r8 = (uint32_t)(hist >> 32);
+            }
+            if (st64 == tort_f) {
+                next_mode = KNG_MODE_CANON_ESC;
+            } else {
+                next_mode = KNG_MODE_CANON_SEEK;
+                cy_steps  = 0u;
+            }
+            *r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+        } else if (cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM;
+            *r0 = (uint32_t)st64;
+            *r1 = (uint32_t)(st64 >> 32);
+            *r2 = *r0;
+            *r3 = *r1;
+            *r4 = (reentry << 16u) | (1u << 27u);
+        } else {
+            *r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+        }
+        if (do_rare) {
+            uint64_t trl = (((uint64_t)(*r6) << 32) | (*r5)) + 1ULL;
+            *r5 = (uint32_t)trl;
+            *r6 = (uint32_t)(trl >> 32);
+            if (max_trail_ticks > 0ULL && trl >= max_trail_ticks) {
+                *io_mode = KNG_MODE_DEAD;
+                return;
+            }
+        }
+        if (next_mode == KNG_MODE_CANON_ESC) {
+            *io_j_next = kng_wh_brent_j(cur_x0, cur_x1, reentry);
+        }
+        *io_mode = next_mode;
+        return;
+    }
+
+    if (mode == KNG_MODE_CANON_SEEK) {
+        uint32_t cy_steps = ((*r4) & 0xffffu) + 1u;
+        uint32_t reentry  = ((*r4) >> 16u) & 31u;
+        uint64_t tort_f   = ((uint64_t)(*r3) << 32) | (*r2);
+        if (st64 == tort_f) {
+            next_mode = KNG_MODE_CANON_ESC;
+            *r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+        } else if (cy_steps >= 512u) {
+            next_mode = KNG_MODE_NORM;
+            *r0 = (uint32_t)st64;
+            *r1 = (uint32_t)(st64 >> 32);
+            *r2 = *r0;
+            *r3 = *r1;
+            *r4 = (reentry << 16u) | (1u << 27u);
+        } else {
+            *r4 = (cy_steps & 0xffffu) | (reentry << 16u);
+        }
+        if (do_rare) {
+            uint64_t trl = (((uint64_t)(*r6) << 32) | (*r5)) + 1ULL;
+            *r5 = (uint32_t)trl;
+            *r6 = (uint32_t)(trl >> 32);
+            if (max_trail_ticks > 0ULL && trl >= max_trail_ticks) {
+                *io_mode = KNG_MODE_DEAD;
+                return;
+            }
+        }
+        if (next_mode == KNG_MODE_CANON_ESC) {
+            *io_j_next = kng_wh_brent_j(cur_x0, cur_x1, reentry);
+        }
+        *io_mode = next_mode;
+        return;
+    }
+
+    if (do_rare) {
+        uint64_t trl = (((uint64_t)(*r6) << 32) | (*r5)) + 1ULL;
+        if (max_trail_ticks > 0ULL && trl >= max_trail_ticks) {
+            *io_mode = KNG_MODE_DEAD;
+            return;
+        }
+        *r5 = (uint32_t)trl;
+        *r6 = (uint32_t)(trl >> 32);
+        uint64_t tort_s   = ((uint64_t)(*r1) << 32) | (*r0);
+        uint64_t tort_f   = ((uint64_t)(*r3) << 32) | (*r2);
+        uint32_t blam     = ((*r4) & 0xffffu) + 1u;
+        uint32_t reentry  = ((*r4) >> 16u) & 31u;
+        uint32_t bpow_exp = ((*r4) >> 27u) & 31u;
+        if (st64 == tort_f || st64 == tort_s) {
+            next_mode = KNG_MODE_CANON_FIND;
+            *r0 = (uint32_t)st64;
+            *r1 = (uint32_t)(st64 >> 32);
+            *r2 = *r0;
+            *r3 = *r1;
+            *r4 = (reentry << 16u);
+        } else {
+            if ((trl & 7ULL) == 0ULL) {
+                *r2 = (uint32_t)st64;
+                *r3 = (uint32_t)(st64 >> 32);
+            }
+            if (blam >= (1u << bpow_exp)) {
+                *r0 = (uint32_t)st64;
+                *r1 = (uint32_t)(st64 >> 32);
+                bpow_exp = (bpow_exp >= 9u) ? 1u : (bpow_exp + 1u);
+                blam = 0u;
+            }
+            *r4 = (blam & 0xffffu) | (reentry << 16u) | ((bpow_exp & 31u) << 27u);
+        }
+    }
+    *io_mode = next_mode;
+}
+
+void kng_wh_ref_step_one(
+    kng_fe256_t *io_wx,
+    kng_fe256_t *io_wlam,
+    kng_u128_t *io_dl,
+    uint32_t *io_flags,
+    uint32_t *r0, uint32_t *r1, uint32_t *r2, uint32_t *r3,
+    uint32_t *r4, uint32_t *r5, uint32_t *r6, uint32_t *r7, uint32_t *r8,
+    const uint32_t *lut,
+    bool do_rare,
+    uint64_t max_trail_ticks,
+    kng_fe256_t *out_dp_x,
+    kng_u128_t *out_dp_dl,
+    uint32_t *out_dp_eps_neg
+) {
+    uint32_t flags = *io_flags;
+    uint32_t mode  = kng_flag_mode(flags);
+    if (out_dp_x) kng_fe_zero(out_dp_x);
+    if (mode == KNG_MODE_DEAD) return;
+
+    uint32_t step_neg    = kng_flag_step_neg(flags);
+    uint32_t old_eps_neg = kng_flag_eps_neg(flags);
+    int32_t  a0          = kng_flag_a0(flags);
+    uint32_t esc_att     = kng_flag_esc_att(flags);
+    uint32_t it          = kng_flag_i_cur(flags);
+    uint32_t jt          = kng_flag_j_next(flags);
+
+    kng_fe256_t old_wx = *io_wx;
+    kng_fe256_t wlam   = *io_wlam;
+    kng_u128_t  old_dl = *io_dl;
+
+    kng_fe256_t jx_it, jy_it, jx_jt, jy_jt;
+    kng_u128_t  jm_jt;
+    kng_wh_load_jump(lut, it, &jx_it, &jy_it, NULL);
+    kng_wh_load_jump(lut, jt, &jx_jt, &jy_jt, &jm_jt);
+
+    kng_fe256_t dx;
+    kng_fe_sub(&dx, &old_wx, &jx_jt);
+    if (kng_fe_is_zero(&dx)) {
+        *io_flags = kng_dead_flags();
+        return;
+    }
+
+    kng_fe256_t inv_dx, da, db, num, q, lam_cur, lam2, rx;
+    kng_fe_inv(&inv_dx, &dx);
+    kng_fe_sub(&da, &jx_jt, &jx_it);
+    if (step_neg != 0u) kng_fe_sub(&db, &jy_it, &jy_jt);
+    else                kng_fe_add(&db, &jy_it, &jy_jt);
+    kng_fe_mul(&num, &wlam, &da);
+    kng_fe_add(&num, &num, &db);
+    kng_fe_mul(&q, &num, &inv_dx);
+    kng_fe_add(&lam_cur, &wlam, &q);
+    if (step_neg == 0u && !kng_fe_is_zero(&lam_cur)) {
+        kng_fe_neg(&lam_cur, &lam_cur);
+    }
+
+    kng_fe_sqr(&lam2, &lam_cur);
+    kng_fe_sub(&rx, &lam2, &old_wx);
+    kng_fe_sub(&rx, &rx, &jx_jt);
+
+    kng_fe256_t dx_prev, prod, u, y_raw;
+    kng_fe_sub(&dx_prev, &rx, &jx_jt);
+    kng_fe_mul(&prod, &lam_cur, &dx_prev);
+    kng_fe_add(&u, &jy_jt, &prod);
+    kng_fe_neg(&y_raw, &u);
+    if (kng_fe_is_zero(&y_raw)) {
+        *io_flags = kng_dead_flags();
+        return;
+    }
+    uint32_t raw_neg = kng_fe_le_half_p(&y_raw) ? 0u : 1u;
+
+    kng_u128_t dl_step;
+    kng_u128_add(&dl_step, &old_dl, &jm_jt);
+    uint32_t eps_step = old_eps_neg ^ raw_neg;
+    if (raw_neg != 0u) {
+        kng_u128_neg(&dl_step, &dl_step);
+    }
+
+    if (out_dp_x)       *out_dp_x       = rx;
+    if (out_dp_dl)      *out_dp_dl      = dl_step;
+    if (out_dp_eps_neg) *out_dp_eps_neg = eps_step;
+
+    uint32_t jc = kng_wh_main_j(rx.d[2], rx.d[3]);
+    uint32_t next_mode = mode;
+    uint32_t step_neg_out, eps_out, esc_att_out, i_cur_out, j_next_out;
+
+    if (mode == KNG_MODE_CANON_ESC) {
+        *io_wx       = rx;
+        *io_wlam     = lam_cur;
+        *io_dl       = dl_step;
+        eps_out      = eps_step;
+        i_cur_out    = jt;
+        step_neg_out = raw_neg;
+        esc_att_out  = 0u;
+        j_next_out   = jc;
+        kng_wh_ref_step_rare(
+            &next_mode, &j_next_out,
+            r0, r1, r2, r3, r4, r5, r6, r7, r8,
+            rx.d[0], rx.d[1], 0u, do_rare, max_trail_ticks);
+    } else {
+        if (raw_neg == 1u && jc == jt) {
+            if (jt < KNG_JUMP_COUNT && kng_fe_cmp(&old_wx, &rx) < 0) {
+                /* 0-M In-Register Min-x Bounce */
+                *io_wx       = old_wx;
+                *io_wlam     = lam_cur;
+                *io_dl       = old_dl;
+                eps_out      = old_eps_neg;
+                i_cur_out    = jt;
+                step_neg_out = 1u;
+                esc_att_out  = 1u;
+                j_next_out   = kng_wh_esc_j(old_wx.d[0], old_wx.d[1], 0u);
+            } else {
+                *io_wx       = rx;
+                *io_wlam     = lam_cur;
+                *io_dl       = dl_step;
+                eps_out      = eps_step;
+                i_cur_out    = jt;
+                step_neg_out = 1u;
+                j_next_out   = kng_wh_esc_j(rx.d[0], rx.d[1], esc_att);
+                esc_att_out  = (esc_att + 1u) & 3u;
+            }
+        } else {
+            *io_wx       = rx;
+            *io_wlam     = lam_cur;
+            *io_dl       = dl_step;
+            eps_out      = eps_step;
+            i_cur_out    = jt;
+            step_neg_out = raw_neg;
+            esc_att_out  = 0u;
+            j_next_out   = jc;
+        }
+        if (mode != KNG_MODE_NORM || do_rare) {
+            kng_wh_ref_step_rare(
+                &next_mode, &j_next_out,
+                r0, r1, r2, r3, r4, r5, r6, r7, r8,
+                io_wx->d[0], io_wx->d[1], esc_att_out, do_rare, max_trail_ticks);
+        }
+    }
+
+    *io_flags = (next_mode == KNG_MODE_DEAD)
+        ? kng_dead_flags()
+        : kng_pack_flags_wh(next_mode, step_neg_out, eps_out, a0, esc_att_out, i_cur_out, j_next_out, 0u);
+}

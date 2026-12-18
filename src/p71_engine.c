@@ -1462,37 +1462,71 @@ static inline uint32_t p71_ripemd160_x2_match_le8(
 typedef uint32x4_t p71_v4u32_t;
 #  define P71_VDUP(x)           vdupq_n_u32((x))
 #  define P71_VADD(a, b)        vaddq_u32((a), (b))
+#  define P71_VSUB(a, b)        vsubq_u32((a), (b))
 #  define P71_VROTL32(v, s)     vsriq_n_u32(vshlq_n_u32((v), (s)), (v), 32 - (s))
-#  define P71_NEON_F0(x, y, z)  veorq_u32(veorq_u32((x), (y)), (z))
+#  if defined(__ARM_FEATURE_SHA3)
+#    define P71_NEON_F0(x, y, z)   veor3q_u32((x), (y), (z))
+#    define P71_NEON_BCAX(x, y, z) vbcaxq_u32((x), (y), (z))
+#  else
+#    define P71_NEON_F0(x, y, z)   veorq_u32(veorq_u32((x), (y)), (z))
+#    define P71_NEON_BCAX(x, y, z) veorq_u32((x), vbicq_u32((y), (z)))
+#  endif
 #  define P71_NEON_F1(x, y, z)  vbslq_u32((x), (y), (z))
-#  define P71_NEON_F2(x, y, z)  veorq_u32(vornq_u32((x), (y)), (z))
 #  define P71_NEON_F3(x, y, z)  vbslq_u32((z), (x), (y))
-#  define P71_NEON_F4(x, y, z)  veorq_u32((x), vornq_u32((y), (z)))
 #else
 typedef __m128i p71_v4u32_t;
 #  define P71_VDUP(x)           _mm_set1_epi32((int)(x))
 #  define P71_VADD(a, b)        _mm_add_epi32((a), (b))
+#  define P71_VSUB(a, b)        _mm_sub_epi32((a), (b))
 #  define P71_VROTL32(v, s)     _mm_or_si128(_mm_slli_epi32((v), (s)), _mm_srli_epi32((v), 32 - (s)))
 #  define P71_NEON_F0(x, y, z)  _mm_xor_si128(_mm_xor_si128((x), (y)), (z))
 #  define P71_NEON_F1(x, y, z)  _mm_or_si128(_mm_and_si128((x), (y)), _mm_andnot_si128((x), (z)))
-#  define P71_NEON_F2(x, y, z)  _mm_xor_si128(_mm_or_si128((x), _mm_xor_si128((y), _mm_set1_epi32(-1))), (z))
+#  define P71_NEON_BCAX(x, y, z) _mm_xor_si128((x), _mm_andnot_si128((z), (y)))
 #  define P71_NEON_F3(x, y, z)  _mm_or_si128(_mm_and_si128((x), (z)), _mm_andnot_si128((z), (y)))
-#  define P71_NEON_F4(x, y, z)  _mm_xor_si128((x), _mm_or_si128((y), _mm_xor_si128((z), _mm_set1_epi32(-1))))
 #endif
 
+/* Twos-Complement (K - 1) BCAX/ANDNOT RIPEMD-160 Gate Identity (p71-autoresearch KEEP #8):
+ *   a + F_2(b,c,d) + X + K == a - BCAX(d,c,b) + X + (K - 1)  (mod 2^32)
+ *   a + F_4(b,c,d) + X + K == a - BCAX(b,d,c) + X + (K - 1)  (mod 2^32)
+ * Cuts F_2 and F_4 to 1 instruction on ARMv8.2-SHA3 (vbcaxq_u32) and 2 instructions
+ * (ANDN + XOR, 0 all-ones mask register) on x86_64 SSE2/AVX2! */
 #define P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, F, a, b, c, d, e, x_vec, k_vec, s) do { \
-    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (x_vec)); \
-    _t = VADD(_t, (k_vec)); \
+    VTYPE _axk = VADD(VADD((a), (x_vec)), (k_vec)); \
+    VTYPE _t   = VADD(_axk, F((b), (c), (d))); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, a, b, c, d, e, x_vec, km1_vec, s) do { \
+    VTYPE _axk = VADD(VADD((a), (x_vec)), (km1_vec)); \
+    VTYPE _t   = VSUB(_axk, VBCAX((d), (c), (b))); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, a, b, c, d, e, km1_vec, s) do { \
+    VTYPE _ak = VADD((a), (km1_vec)); \
+    VTYPE _t  = VSUB(_ak, VBCAX((d), (c), (b))); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, a, b, c, d, e, x_vec, km1_vec, s) do { \
+    VTYPE _axk = VADD(VADD((a), (x_vec)), (km1_vec)); \
+    VTYPE _t   = VSUB(_axk, VBCAX((b), (d), (c))); \
+    _t = VADD(VROTL32(_t, (s)), (e)); \
+    (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
+} while (0)
+#define P71_RMD_STEP_NK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, a, b, c, d, e, km1_vec, s) do { \
+    VTYPE _ak = VADD((a), (km1_vec)); \
+    VTYPE _t  = VSUB(_ak, VBCAX((b), (d), (c))); \
     _t = VADD(VROTL32(_t, (s)), (e)); \
     (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
 } while (0)
 #define P71_RMD_STEP_NX(VTYPE, VADD, VROTL32, F, a, b, c, d, e, x_vec, s) do { \
-    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (x_vec)); \
+    VTYPE _t = VADD(VADD((a), (x_vec)), F((b), (c), (d))); \
     _t = VADD(VROTL32(_t, (s)), (e)); \
     (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
 } while (0)
 #define P71_RMD_STEP_NK(VTYPE, VADD, VROTL32, F, a, b, c, d, e, k_vec, s) do { \
-    VTYPE _t = VADD(VADD((a), F((b), (c), (d))), (k_vec)); \
+    VTYPE _t = VADD(VADD((a), (k_vec)), F((b), (c), (d))); \
     _t = VADD(VROTL32(_t, (s)), (e)); \
     (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
 } while (0)
@@ -1502,29 +1536,29 @@ typedef __m128i p71_v4u32_t;
     (a) = (e); (e) = (d); (d) = VROTL32((c), 10); (c) = (b); (b) = _t; \
 } while (0)
 
-#define P71_RMD_PREFIX_76(VTYPE, VDUP, VADD, VROTL32, VF0, VF1, VF2, VF3, VF4) \
+#define P71_RMD_PREFIX_76(VTYPE, VDUP, VADD, VSUB, VROTL32, VF0, VF1, VF3, VBCAX) \
     VTYPE al = VDUP(0x67452301u), bl = VDUP(0xefcdab89u); \
     VTYPE cl = VDUP(0x98badcfeu), dl = VDUP(0x10325476u), el = VDUP(0xc3d2e1f0u); \
     VTYPE ar = al, br = bl, cr = cl, dr = dl, er = el; \
     do { \
         const VTYPE k80 = VDUP(0x80u), k256 = VDUP(256u); \
-        const VTYPE kr0 = VDUP(0x50a28be6u), kr0_80 = VDUP(0x50a28be6u + 0x80u), kr0_256 = VDUP(0x50a28be6u + 256u); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x0, 11);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x5, kr0, 8); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x1, 14);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0_256, 9); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x2, 15);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x7, kr0, 9); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x3, 12);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x0, kr0, 11); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x4,  5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 13); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x5,  8);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x2, kr0, 15); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x6,  7);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 15); \
-        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x7,  9);      P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x4, kr0, 5); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k80, 11);     P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 7); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 13);          P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x6, kr0, 7); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 14);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 8); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 15);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0_80, 11); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  6);          P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x1, kr0, 14); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  7);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 14); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k256, 9);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, x3, kr0, 12); \
-        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  8);          P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, ar, br, cr, dr, er, kr0, 6); \
+        const VTYPE kr0 = VDUP(0x50a28be5u), kr0_80 = VDUP(0x50a28be5u + 0x80u), kr0_256 = VDUP(0x50a28be5u + 256u); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x0, 11);      P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x5, kr0, 8); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x1, 14);      P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0_256, 9); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x2, 15);      P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x7, kr0, 9); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x3, 12);      P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x0, kr0, 11); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x4,  5);      P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 13); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x5,  8);      P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x2, kr0, 15); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x6,  7);      P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 15); \
+        P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, x7,  9);      P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x4, kr0, 5); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k80, 11);     P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 7); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 13);          P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x6, kr0, 7); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 14);          P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 8); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, 15);          P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0_80, 11); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  6);          P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x1, kr0, 14); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  7);          P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 14); \
+        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el, k256, 9);     P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x3, kr0, 12); \
+        P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, al, bl, cl, dl, el,  8);          P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr0, 6); \
     } while (0); \
     do { \
         const VTYPE kl1 = VDUP(0x5a827999u), kl1_80 = VDUP(0x5a827999u + 0x80u), kl1_256 = VDUP(0x5a827999u + 256u); \
@@ -1547,24 +1581,24 @@ typedef __m128i p71_v4u32_t;
         P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, al, bl, cl, dl, el, kl1_80, 12);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, ar, br, cr, dr, er, x2, kr1, 11); \
     } while (0); \
     do { \
-        const VTYPE kl2 = VDUP(0x6ed9eba1u), kl2_80 = VDUP(0x6ed9eba1u + 0x80u), kl2_256 = VDUP(0x6ed9eba1u + 256u); \
-        const VTYPE kr2 = VDUP(0x6d703ef3u), kr2_80 = VDUP(0x6d703ef3u + 0x80u), kr2_256 = VDUP(0x6d703ef3u + 256u); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x3, kl2, 11); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 9); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 13);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x5, kr2, 7); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2_256, 6);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x1, kr2, 15); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x4, kl2, 7);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x3, kr2, 11); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 14);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x7, kr2, 8); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 9);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2_256, 6); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2_80, 13);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x6, kr2, 6); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x1, kl2, 15); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 14); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x2, kl2, 14); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 12); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x7, kl2, 8);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2_80, 13); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x0, kl2, 13); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 5); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x6, kl2, 6);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x2, kr2, 14); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 13); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 12);     P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x0, kr2, 13); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, x5, kl2, 7);  P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, x4, kr2, 7); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF2, ar, br, cr, dr, er, kr2, 5); \
+        const VTYPE kl2 = VDUP(0x6ed9eba0u), kl2_80 = VDUP(0x6ed9eba0u + 0x80u), kl2_256 = VDUP(0x6ed9eba0u + 256u); \
+        const VTYPE kr2 = VDUP(0x6d703ef2u), kr2_80 = VDUP(0x6d703ef2u + 0x80u), kr2_256 = VDUP(0x6d703ef2u + 256u); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x3, kl2, 11); P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 9); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 13);     P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x5, kr2, 7); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2_256, 6);  P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x1, kr2, 15); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x4, kl2, 7);  P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x3, kr2, 11); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 14);     P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x7, kr2, 8); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 9);      P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2_256, 6); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2_80, 13);  P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x6, kr2, 6); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x1, kl2, 15); P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 14); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x2, kl2, 14); P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 12); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x7, kl2, 8);  P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2_80, 13); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x0, kl2, 13); P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 5); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x6, kl2, 6);  P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x2, kr2, 14); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 13); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 12);     P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x0, kr2, 13); \
+        P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x5, kl2, 7);  P71_RMD_STEP_NXK_F2(VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, x4, kr2, 7); \
+        P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl2, 5);      P71_RMD_STEP_NK_F2 (VTYPE, VADD, VSUB, VROTL32, VBCAX, ar, br, cr, dr, er, kr2, 5); \
     } while (0); \
     do { \
         const VTYPE kl3 = VDUP(0x8f1bbcdcu), kl3_80 = VDUP(0x8f1bbcdcu + 0x80u), kl3_256 = VDUP(0x8f1bbcdcu + 256u); \
@@ -1586,30 +1620,39 @@ typedef __m128i p71_v4u32_t;
         P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x6, kl3, 5);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3, 15); \
         P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF3, al, bl, cl, dl, el, x2, kl3, 12); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF1, ar, br, cr, dr, er, kr3_256, 8); \
     } while (0); \
-    const VTYPE kl4 = VDUP(0xa953fd4eu); \
+    const VTYPE kl4 = VDUP(0xa953fd4du); \
     do { \
         const VTYPE k80 = VDUP(0x80u), k256 = VDUP(256u); \
-        const VTYPE kl4_80 = VDUP(0xa953fd4eu + 0x80u), kl4_256 = VDUP(0xa953fd4eu + 256u); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x4, kl4, 9);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 8); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x0, kl4, 15); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 5); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x5, kl4, 5);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 12); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 11);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x4, 9); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x7, kl4, 6);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x1, 12); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 8);      P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x5, 5); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x2, kl4, 13); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, k80, 14); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 12);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x7, 6); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4_256, 5);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x6, 8); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x1, kl4, 12); P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x2, 13); \
-        P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x3, kl4, 13); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 6); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4_80, 14);  P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, k256, 5); \
-        P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 11); \
+        const VTYPE kl4_80 = VDUP(0xa953fd4du + 0x80u), kl4_256 = VDUP(0xa953fd4du + 256u); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x4, kl4, 9);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 8); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x0, kl4, 15); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 5); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x5, kl4, 5);  P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 12); \
+        P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4, 11);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x4, 9); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x7, kl4, 6);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x1, 12); \
+        P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4, 8);      P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x5, 5); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x2, kl4, 13); P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, k80, 14); \
+        P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4, 12);     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x7, 6); \
+        P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4_256, 5);  P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x6, 8); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x1, kl4, 12); P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x2, 13); \
+        P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x3, kl4, 13); P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 6); \
+        P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4_80, 14); \
+        { \
+            VTYPE _tr = VADD(VROTL32(VADD(VADD(ar, k256), VF0(br, cr, dr)), 5), er); \
+            ar = er; er = dr; dr = cr; cr = br; br = _tr; \
+        } \
+        { \
+            VTYPE _tl = VADD(VROTL32(VSUB(VADD(al, kl4), VBCAX(bl, dl, cl)), 11), el); \
+            al = el; el = dl; dl = cl; cl = bl; bl = _tl; \
+        } \
     } while (0); \
     VTYPE o2 = VADD(VADD(VDUP(0x10325476u), VROTL32(bl, 10)), VROTL32(br, 10))
 
-#define P71_RMD_SUFFIX_7(VTYPE, VDUP, VADD, VROTL32, VF0, VF4) \
-    P71_RMD_STEP_NXK(VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, x6, kl4, 8); \
-    P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 5); \
-    P71_RMD_STEP_NK (VTYPE, VADD, VROTL32, VF4, al, bl, cl, dl, el, kl4, 6); \
+#define P71_RMD_SUFFIX_7(VTYPE, VDUP, VADD, VSUB, VROTL32, VF0, VBCAX) \
+    dl = VROTL32(dl, 10); \
+    dr = VROTL32(dr, 10); \
+    P71_RMD_STEP_NXK_F4(VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, x6, kl4, 8); \
+    P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4, 5); \
+    P71_RMD_STEP_NK_F4 (VTYPE, VADD, VSUB, VROTL32, VBCAX, al, bl, cl, dl, el, kl4, 6); \
     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x0, 15); \
     P71_RMD_STEP_NX (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, x3, 13); \
     P71_RMD_STEP_N0 (VTYPE, VADD, VROTL32, VF0, ar, br, cr, dr, er, 11); \
@@ -1624,8 +1667,8 @@ static inline uint32_t p71_ripemd160_x4_vecs_simd4(
     p71_v4u32_t x4, p71_v4u32_t x5, p71_v4u32_t x6, p71_v4u32_t x7,
     const uint32_t target_w[5]
 ) {
-    P71_RMD_PREFIX_76(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VROTL32,
-                      P71_NEON_F0, P71_NEON_F1, P71_NEON_F2, P71_NEON_F3, P71_NEON_F4);
+    P71_RMD_PREFIX_76(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VSUB, P71_VROTL32,
+                      P71_NEON_F0, P71_NEON_F1, P71_NEON_F3, P71_NEON_BCAX);
 #if P71_HAS_NEON
     uint32x4_t m2 = vceqq_u32(o2, vdupq_n_u32(target_w[2]));
     if (__builtin_expect(vmaxvq_u32(m2) == 0u, 1)) return 0u;
@@ -1633,7 +1676,7 @@ static inline uint32_t p71_ripemd160_x4_vecs_simd4(
     __m128i m2 = _mm_cmpeq_epi32(o2, _mm_set1_epi32((int)target_w[2]));
     if (__builtin_expect(_mm_movemask_epi8(m2) == 0, 1)) return 0u;
 #endif
-    P71_RMD_SUFFIX_7(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VROTL32, P71_NEON_F0, P71_NEON_F4);
+    P71_RMD_SUFFIX_7(p71_v4u32_t, P71_VDUP, P71_VADD, P71_VSUB, P71_VROTL32, P71_NEON_F0, P71_NEON_BCAX);
 #if P71_HAS_NEON
     uint32x4_t m = vandq_u32(m2, vceqq_u32(o0, vdupq_n_u32(target_w[0])));
     m = vandq_u32(m, vceqq_u32(o1, vdupq_n_u32(target_w[1])));
@@ -1661,14 +1704,14 @@ static inline uint32_t p71_ripemd160_x4_vecs_simd4(
 }
 
 #if P71_HAS_X86_RUNTIME_SIMD
-#define P71_AVX2_DUP(x)       _mm256_set1_epi32((int)(x))
-#define P71_AVX2_ADD(a, b)    _mm256_add_epi32((a), (b))
-#define P71_AVX2_ROTL32(v, s) _mm256_or_si256(_mm256_slli_epi32((v), (s)), _mm256_srli_epi32((v), 32 - (s)))
-#define P71_AVX2_F0(x, y, z)  _mm256_xor_si256(_mm256_xor_si256((x), (y)), (z))
-#define P71_AVX2_F1(x, y, z)  _mm256_or_si256(_mm256_and_si256((x), (y)), _mm256_andnot_si256((x), (z)))
-#define P71_AVX2_F2(x, y, z)  _mm256_xor_si256(_mm256_or_si256((x), _mm256_xor_si256((y), _mm256_set1_epi32(-1))), (z))
-#define P71_AVX2_F3(x, y, z)  _mm256_or_si256(_mm256_and_si256((x), (z)), _mm256_andnot_si256((z), (y)))
-#define P71_AVX2_F4(x, y, z)  _mm256_xor_si256((x), _mm256_or_si256((y), _mm256_xor_si256((z), _mm256_set1_epi32(-1))))
+#define P71_AVX2_DUP(x)        _mm256_set1_epi32((int)(x))
+#define P71_AVX2_ADD(a, b)     _mm256_add_epi32((a), (b))
+#define P71_AVX2_SUB(a, b)     _mm256_sub_epi32((a), (b))
+#define P71_AVX2_ROTL32(v, s)  _mm256_or_si256(_mm256_slli_epi32((v), (s)), _mm256_srli_epi32((v), 32 - (s)))
+#define P71_AVX2_F0(x, y, z)   _mm256_xor_si256(_mm256_xor_si256((x), (y)), (z))
+#define P71_AVX2_F1(x, y, z)   _mm256_or_si256(_mm256_and_si256((x), (y)), _mm256_andnot_si256((x), (z)))
+#define P71_AVX2_BCAX(x, y, z) _mm256_xor_si256((x), _mm256_andnot_si256((z), (y)))
+#define P71_AVX2_F3(x, y, z)   _mm256_or_si256(_mm256_and_si256((x), (z)), _mm256_andnot_si256((z), (y)))
 
 static inline __attribute__((target("avx2,bmi,bmi2"))) uint32_t p71_ripemd160_x8_match_avx2(
     const uint32_t s0[8], const uint32_t s1[8], const uint32_t s2[8], const uint32_t s3[8],
@@ -1703,11 +1746,11 @@ static inline __attribute__((target("avx2,bmi,bmi2"))) uint32_t p71_ripemd160_x8
     const __m256i x6 = _mm256_permute2x128_si256(u2, u6, 0x31);
     const __m256i x7 = _mm256_permute2x128_si256(u3, u7, 0x31);
 
-    P71_RMD_PREFIX_76(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_ROTL32,
-                      P71_AVX2_F0, P71_AVX2_F1, P71_AVX2_F2, P71_AVX2_F3, P71_AVX2_F4);
+    P71_RMD_PREFIX_76(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_SUB, P71_AVX2_ROTL32,
+                      P71_AVX2_F0, P71_AVX2_F1, P71_AVX2_F3, P71_AVX2_BCAX);
     const __m256i m2 = _mm256_cmpeq_epi32(o2, _mm256_set1_epi32((int)target_w[2]));
     if (__builtin_expect(_mm256_movemask_epi8(m2) == 0, 1)) return 0u;
-    P71_RMD_SUFFIX_7(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_ROTL32, P71_AVX2_F0, P71_AVX2_F4);
+    P71_RMD_SUFFIX_7(__m256i, P71_AVX2_DUP, P71_AVX2_ADD, P71_AVX2_SUB, P71_AVX2_ROTL32, P71_AVX2_F0, P71_AVX2_BCAX);
 
     __m256i m = _mm256_and_si256(m2, _mm256_cmpeq_epi32(o0, _mm256_set1_epi32((int)target_w[0])));
     m = _mm256_and_si256(m, _mm256_cmpeq_epi32(o1, _mm256_set1_epi32((int)target_w[1])));
@@ -1722,17 +1765,21 @@ static inline __attribute__((target("avx2,bmi,bmi2"))) uint32_t p71_ripemd160_x8
 }
 #undef P71_AVX2_DUP
 #undef P71_AVX2_ADD
+#undef P71_AVX2_SUB
 #undef P71_AVX2_ROTL32
 #undef P71_AVX2_F0
 #undef P71_AVX2_F1
-#undef P71_AVX2_F2
+#undef P71_AVX2_BCAX
 #undef P71_AVX2_F3
-#undef P71_AVX2_F4
 #endif
 
 #undef P71_RMD_PREFIX_76
 #undef P71_RMD_SUFFIX_7
 #undef P71_RMD_STEP_NXK
+#undef P71_RMD_STEP_NXK_F2
+#undef P71_RMD_STEP_NK_F2
+#undef P71_RMD_STEP_NXK_F4
+#undef P71_RMD_STEP_NK_F4
 #undef P71_RMD_STEP_NX
 #undef P71_RMD_STEP_NK
 #undef P71_RMD_STEP_N0

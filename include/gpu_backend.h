@@ -155,8 +155,9 @@ const kng_gpu_vtable_t *kng_cpu_backend_vtable(void);
 /* Configure explicit thread count for CPU Kangaroo backend (0 = auto-detect) */
 void kng_cpu_backend_set_threads(uint32_t n_threads);
 
-/* Standalone multi-threaded Implicit-y + 8-u64mul Solinas Sign-Oracle + K=1 (+J0) Wormhole CPU benchmark */
+/* Standalone Implicit-y + Two-Layer Kronecker-6 Solinas Sign-Oracle + K=1 (+J0) Wormhole benchmarks */
 int kng_run_wormhole_cpu_bench(uint32_t bench_seconds, uint32_t n_threads);
+int kng_run_wormhole_cuda_bench(uint32_t bench_seconds, int32_t device_index, const char *device_name_substr);
 
 #ifdef __cplusplus
 }

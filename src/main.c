@@ -115,6 +115,11 @@ static const kng_gpu_vtable_t CUDA_DISABLED_VTABLE = {
     cuda_stub_dn_range, cuda_stub_up_range, cuda_stub_mark_dead
 };
 const kng_gpu_vtable_t *kng_cuda_backend_vtable(void) { return &CUDA_DISABLED_VTABLE; }
+int kng_run_wormhole_cuda_bench(uint32_t bench_seconds, int32_t device_index, const char *device_name_substr) {
+    (void)bench_seconds; (void)device_index; (void)device_name_substr;
+    fprintf(stderr, "[cuda] This binary was compiled without CUDA (`make cuda` on an NVIDIA host); use --cpu.\n");
+    return 1;
+}
 #endif
 
 typedef struct {
@@ -191,7 +196,7 @@ static void print_usage(const char *prog) {
         "  --receipts <path>     Local Ed25519 receipt log (default: receipts.jsonl)\n"
         "  --dry-run             Offline mode (zero network requests, local walk only)\n"
         "  --offline-bench [sec] Run timed offline Puzzle #140 benchmark (default: 15s)\n"
-        "  --wormhole-bench [s]  Run SOTA Implicit-y + 8-u64mul Solinas Sign-Oracle CPU benchmark\n"
+        "  --wormhole-bench [s]  Run SOTA Implicit-y + Two-Layer Kronecker-6 Sign-Oracle GPU/CPU benchmark\n"
         "  --selftest            Run quick host crypto/address/watchdog self-test & exit\n"
         "  --gpu-verify          Verify GPU/CPU walk vs independent host secp256k1 & DP oracle\n"
         "  -V, --version         Print client version and exit\n"
@@ -517,150 +522,17 @@ static void verify_load_walker(
     w->r8    = meta[(size_t)KNG_META_RARE_8 * stride + idx];
 }
 
-static bool verify_cpu_step_one(verify_walker_t *w, const uint32_t *lut, uint64_t batch_idx) {
-    uint32_t mode = kng_flag_mode(w->flags);
-    if (mode == KNG_MODE_DEAD) return true;
-
+static bool verify_cpu_step_one(
+    verify_walker_t *w,
+    const uint32_t *lut,
+    uint64_t batch_idx,
+    kng_fe256_t *out_dp_x
+) {
     const bool do_rare = ((batch_idx & 15ULL) == 0ULL);
-    uint32_t esc2    = kng_flag_esc2(w->flags);
-    uint32_t eps_neg = kng_flag_eps_neg(w->flags);
-    int32_t  a0      = kng_flag_a0(w->flags);
-    uint32_t p1_old  = kng_flag_p1(w->flags);
-    uint32_t old_x0  = w->wx.d[0], old_x1 = w->wx.d[1];
-
-    kng_affine_t jp;
-    jp.inf = 0u;
-    kng_u128_t jmult;
-
-    if (mode == KNG_MODE_CANON_ESC) {
-        uint32_t reentry = (w->r4 >> 16u) & 31u;
-        uint32_t j_idx = ((w->wx.d[0] ^ (w->wx.d[1] * 0x2545f491u)) + reentry) & 31u;
-        memcpy(jp.x.d,  lut + 11520u + (size_t)j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 11776u + (size_t)j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 12032u + (size_t)j_idx * 4u, 16);
-    } else if (esc2 != 0u) {
-        uint32_t j_idx = (w->wx.d[0] ^ (w->wx.d[1] * 0x9e3779b9u)) & 63u;
-        memcpy(jp.x.d,  lut + 10240u + (size_t)j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 10752u + (size_t)j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 11264u + (size_t)j_idx * 4u, 16);
-    } else {
-        uint32_t j_idx = (w->wx.d[2] ^ (w->wx.d[3] * 0x9e3779b9u)) & 511u;
-        memcpy(jp.x.d,  lut + 0u     + (size_t)j_idx * 8u, 32);
-        memcpy(jp.y.d,  lut + 4096u  + (size_t)j_idx * 8u, 32);
-        memcpy(jmult.w, lut + 8192u  + (size_t)j_idx * 4u, 16);
-    }
-
-    kng_affine_t cur = { w->wx, w->wy, 0u }, nxt;
-    kng_affine_add(&nxt, &cur, &jp);
-    if (nxt.inf) {
-        w->flags = kng_pack_flags(KNG_MODE_DEAD, 0u, 0u, 0, 0u, 0u);
-        return true;
-    }
-
-    kng_u128_add(&w->dl, &w->dl, &jmult);
-    if ((nxt.y.d[0] & 1u) != 0u) {
-        kng_fe_neg(&nxt.y, &nxt.y);
-        eps_neg ^= 1u;
-        kng_u128_neg(&w->dl, &w->dl);
-    }
-    w->wx = nxt.x;
-    w->wy = nxt.y;
-
-    uint32_t cur_x0 = w->wx.d[0], cur_x1 = w->wx.d[1];
-    uint64_t cur64  = ((uint64_t)cur_x1 << 32) | (uint64_t)cur_x0;
-    uint32_t cur_lo = cur_x0 & 0xfffffu;
-
-    uint32_t next_esc2 = 0u, next_p1 = cur_lo;
-    if (mode != KNG_MODE_CANON_ESC && esc2 == 0u) {
-        uint32_t old_lo = old_x0 & 0xfffffu;
-        bool cur_lt_old = (cur_x1 < old_x1) || (cur_x1 == old_x1 && cur_x0 < old_x0);
-        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
-        next_esc2 = trig_2 ? 1u : 0u;
-        next_p1   = old_lo;
-    }
-
-    uint32_t next_mode = mode;
-    if (mode != KNG_MODE_NORM || do_rare) {
-        if (mode == KNG_MODE_CANON_ESC) {
-            if (do_rare) {
-                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
-                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
-            }
-            uint32_t reentry = (w->r4 >> 16u) & 31u;
-            w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
-            w->r4 = (reentry << 16u) | (1u << 27u);
-            next_mode = KNG_MODE_NORM;
-        } else if (mode == KNG_MODE_CANON_FIND) {
-            uint32_t cy_steps = (w->r4 & 0xffffu) + 1u;
-            uint32_t reentry  = (w->r4 >> 16u) & 31u;
-            uint64_t tort_s = ((uint64_t)w->r1 << 32) | (uint64_t)w->r0;
-            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
-            bool reset_norm = false;
-            if (next_esc2 == 0u) {
-                if (cur64 < tort_f) { tort_f = cur64; w->r2 = cur_x0; w->r3 = cur_x1; }
-                if (cur64 == tort_s) {
-                    uint64_t prev_cmin = ((uint64_t)w->r8 << 32) | (uint64_t)w->r7;
-                    if (tort_f == prev_cmin) reentry = (reentry + 1u) & 31u;
-                    else { reentry = 0u; w->r7 = (uint32_t)tort_f; w->r8 = (uint32_t)(tort_f >> 32); }
-                    if (cur64 == tort_f) next_mode = KNG_MODE_CANON_ESC;
-                    else { next_mode = KNG_MODE_CANON_SEEK; cy_steps = 0u; }
-                    w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
-                } else if (cy_steps >= 512u) { reset_norm = true; }
-                else { w->r4 = (cy_steps & 0xffffu) | (reentry << 16u); }
-            } else if (cy_steps >= 512u) { reset_norm = true; }
-            else { w->r4 = (cy_steps & 0xffffu) | (reentry << 16u); }
-            if (reset_norm) {
-                next_mode = KNG_MODE_NORM;
-                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
-                w->r4 = (reentry << 16u) | (1u << 27u);
-            }
-            if (do_rare) {
-                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
-                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
-            }
-        } else if (mode == KNG_MODE_CANON_SEEK) {
-            uint32_t cy_steps = (w->r4 & 0xffffu) + 1u;
-            uint32_t reentry  = (w->r4 >> 16u) & 31u;
-            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
-            if (next_esc2 == 0u && cur64 == tort_f) {
-                next_mode = KNG_MODE_CANON_ESC;
-                w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
-            } else if (cy_steps >= 512u) {
-                next_mode = KNG_MODE_NORM;
-                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
-                w->r4 = (reentry << 16u) | (1u << 27u);
-            } else {
-                w->r4 = (cy_steps & 0xffffu) | (reentry << 16u);
-            }
-            if (do_rare) {
-                uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
-                w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
-            }
-        } else {
-            uint64_t trl = (((uint64_t)w->r6 << 32) | (uint64_t)w->r5) + 1ULL;
-            w->r5 = (uint32_t)trl; w->r6 = (uint32_t)(trl >> 32);
-            uint64_t tort_s = ((uint64_t)w->r1 << 32) | (uint64_t)w->r0;
-            uint64_t tort_f = ((uint64_t)w->r3 << 32) | (uint64_t)w->r2;
-            uint32_t blam     = (w->r4 & 0xffffu) + 1u;
-            uint32_t reentry  = (w->r4 >> 16u) & 31u;
-            uint32_t bpow_exp = (w->r4 >> 27u) & 31u;
-            if (next_esc2 == 0u && (cur64 == tort_f || cur64 == tort_s)) {
-                next_mode = KNG_MODE_CANON_FIND;
-                w->r0 = cur_x0; w->r1 = cur_x1; w->r2 = cur_x0; w->r3 = cur_x1;
-                w->r4 = (reentry << 16u);
-            } else {
-                if ((trl & 7ULL) == 0ULL && next_esc2 == 0u) { w->r2 = cur_x0; w->r3 = cur_x1; }
-                if (blam >= (1u << bpow_exp)) {
-                    if (next_esc2 == 0u) { w->r0 = cur_x0; w->r1 = cur_x1; }
-                    bpow_exp = (bpow_exp >= 12u) ? 1u : (bpow_exp + 1u);
-                    blam = 0u;
-                }
-                w->r4 = (blam & 0xffffu) | (reentry << 16u) | ((bpow_exp & 31u) << 27u);
-            }
-        }
-    }
-
-    w->flags = kng_pack_flags(next_mode, next_esc2, eps_neg, a0, next_p1, 0u);
+    kng_wh_ref_step_one(
+        &w->wx, &w->wy, &w->dl, &w->flags,
+        &w->r0, &w->r1, &w->r2, &w->r3, &w->r4, &w->r5, &w->r6, &w->r7, &w->r8,
+        lut, do_rare, 0ULL, out_dp_x, NULL, NULL);
     return true;
 }
 
@@ -811,11 +683,7 @@ static int run_gpu_verify(const cli_opts_t *opts, const kng_gpu_vtable_t *vt) {
         return 1;
     }
 
-    /* Canonical secp256k1 prime p */
-    kng_fe256_t p_fe;
-    kng_fe_from_hex(&p_fe, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f");
-
-    /* Check A: 256 sampled walkers across all blocks & batch indices satisfy curve invariant */
+    /* Check A: 256 sampled walkers across all blocks & batch indices satisfy Wormhole V2 curve invariant */
     int inv_checked = 0, inv_failed = 0;
     for (uint32_t k = 0; k < 256u; ++k) {
         uint32_t idx = (k == 0u) ? 0u
@@ -826,25 +694,17 @@ static int run_gpu_verify(const cli_opts_t *opts, const kng_gpu_vtable_t *vt) {
         if (kng_flag_mode(w1.flags) == KNG_MODE_DEAD) continue;
         inv_checked++;
 
-        bool ok = (kng_fe_cmp(&w1.wx, &p_fe) < 0)
-               && (kng_fe_cmp(&w1.wy, &p_fe) < 0)
-               && ((w1.wy.d[0] & 1u) == 0u);
-        if (ok) {
-            kng_s192_t s_cur;
-            uint32_t eps_neg = kng_flag_eps_neg(w1.flags);
-            int32_t  a0      = kng_flag_a0(w1.flags);
-            int32_t  a_cur   = eps_neg ? -a0 : a0;
-            kng_s192_reconstruct(&s_cur, &w1.s0, eps_neg, &w1.dl, tables.meta.L);
-            ok = kng_verify_dp_invariant(tables.species_pts, &w1.wx, &s_cur, a_cur);
-        }
+        bool ok = kng_verify_wh_state_invariant(
+            tables.lut_words, tables.species_pts,
+            &w1.wx, &w1.wy, &w1.s0, &w1.dl, w1.flags, tables.meta.L);
         if (!ok) {
-            fprintf(stderr, "[gpu-verify] FAIL: curve invariant violated at walker idx=%u\n", idx);
+            fprintf(stderr, "[gpu-verify] FAIL: Wormhole V2 curve invariant violated at walker idx=%u\n", idx);
             inv_failed++;
             if (inv_failed >= 5) break;
         }
     }
 
-    /* Check B: 32 walkers bit-exact step-by-step parity (wx, wy, dl, flags, AND w_rare r0..r8)
+    /* Check B: 32 walkers bit-exact step-by-step parity (wx, wlam, dl, flags, AND w_rare r0..r8)
      * across the step-7 mid-walk checkpoint round-trip vs independent host CPU reference */
     int parity_checked = 0, parity_failed = 0;
     for (uint32_t k = 0; k < 32u; ++k) {
@@ -859,8 +719,9 @@ static int run_gpu_verify(const cli_opts_t *opts, const kng_gpu_vtable_t *vt) {
         /* Skip rare walker if it hit a DP during 64 steps (re-spawned) */
         bool hit_dp = false;
         for (uint64_t step = 0; step < 64ULL; ++step) {
-            verify_cpu_step_one(&w0, tables.lut_words, bb0 + step);
-            if (kng_is_thresh_hit(&w0.wx, puzzle.dp_thresh_hi, puzzle.dp_thresh_lo)) {
+            kng_fe256_t dp_x;
+            verify_cpu_step_one(&w0, tables.lut_words, bb0 + step, &dp_x);
+            if (kng_is_thresh_hit(&dp_x, puzzle.dp_thresh_hi, puzzle.dp_thresh_lo)) {
                 hit_dp = true;
                 break;
             }
@@ -1330,7 +1191,10 @@ int main(int argc, char **argv) {
     }
 
     if (opts.wormhole_bench) {
-        return kng_run_wormhole_cpu_bench(opts.bench_seconds, opts.cpu_threads);
+        if (strcmp(opts.backend_name, "cpu") == 0) {
+            return kng_run_wormhole_cpu_bench(opts.bench_seconds, opts.cpu_threads);
+        }
+        return kng_run_wormhole_cuda_bench(opts.bench_seconds, opts.device_index, opts.device_name);
     }
 
     const kng_gpu_vtable_t *vt = (strcmp(opts.backend_name, "vulkan") == 0)

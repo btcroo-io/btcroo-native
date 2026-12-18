@@ -1,6 +1,6 @@
 # BTCroo Native Solver — GPU Optimization Matrix
 
-Canonical tracker of every GPU model and architecture (`sm_XX` / RDNA) we have **specifically optimized**, **benchmarked**, or **queued** for `native-solver`.
+Canonical tracker of every GPU model and architecture (`sm_XX` / RDNA) we have **specifically optimized**, **benchmarked**, or **queued** for `native-solver`. As of `v0.4.0` (`p140-v4`), all `m=1`, `m=2`, `m=4`, and `onchip` CUDA walk kernels execute the **Wormhole V2 + 20-IMAD Carry-Free Limb-7 MSB Sign Oracle** (`5.0M + 1S` in `m=1`/`onchip`, `6.0M + 1S` in `m=2`/`m=4`, `0 B` spills across `sm_61..sm_120`).
 
 ## Status Legend
 
@@ -35,7 +35,7 @@ Canonical tracker of every GPU model and architecture (`sm_XX` / RDNA) we have *
 
 Before moving any GPU row to **Benchmarked (Shape-Tuned)** or **Optimized (Kernel + Shape)**, verify and record all of the following:
 
-1. **Host Parity Gate:** `make verify` passes all 13 suites under ASan+UBSan (`0` failures).
+1. **Host Parity Gate:** `make verify` passes all 17 suites under ASan+UBSan (`0` failures).
 2. **GPU Exactness Gate:** `./btcroo-native --gpu-verify --ignore-fan-zero` passes 100% (`256/256` curve invariants, `32/32` 64-step bit-parity incl. `w_rare` + step-7 checkpoint round-trip, and exact Full + Micro DPs).
 3. **Register & Spill Check:** `nvcc -Xptxas=-v` reports `0 bytes spill stores, 0 bytes spill loads` for `k_walk_batch` on the target `sm_XX`.
 4. **WDDM TDR Safety:** Steady-state `max_slice_ms <= 35.0 ms` under `--offline-bench`.

@@ -500,14 +500,12 @@ void k_walk_m1_async_split(
     } else {
     constexpr uint32_t NUM_WARPS = BLOCK_THREADS / 32u;
 
-    __shared__ uint4    s_jx_lo[KNG_LUT_TOT];
-    __shared__ uint4    s_jx_hi[KNG_LUT_TOT];
-    __shared__ uint4    s_jy_lo[KNG_LUT_TOT];
-    __shared__ uint4    s_jy_hi[KNG_LUT_TOT];
-    __shared__ uint2    s_jm_lo[KNG_LUT_TOT];
-    __shared__ uint32_t s_jm_hi[KNG_LUT_TOT];
-    __shared__ uint8_t  s_jm3_br[32u];
-    __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
+    __shared__ uint4 s_jx_lo[KNG_LUT_TOT];
+    __shared__ uint4 s_jx_hi[KNG_LUT_TOT];
+    __shared__ uint4 s_jy_lo[KNG_LUT_TOT];
+    __shared__ uint4 s_jy_hi[KNG_LUT_TOT];
+    __shared__ uint4 s_jm[KNG_LUT_TOT];
+    __shared__ Fe256 s_warp_roots[2u * NUM_WARPS];
     extern __shared__ uint4 s_async_dyn[];
 
     /* Uniform precondition guard across ALL Producer and Consumer blocks:
@@ -605,28 +603,26 @@ void k_walk_m1_async_split(
     for (uint32_t k = tid; k < KNG_LUT_TOT; k += BLOCK_THREADS) {
         Fe256 lx, ly;
         U128  lm;
-        if (k < 512u) {
+        if (k < KNG_JUMP_COUNT) {
             lx = load_lut_fe(lut, (size_t)k * 8u);
             ly = load_lut_fe(lut, 4096u + (size_t)k * 8u);
             lm = load_lut_u128(lut, 8192u + (size_t)k * 4u);
-        } else if (k < 576u) {
-            uint32_t e = k - 512u;
+        } else if (k < KNG_HOT_JUMP_TOT) {
+            uint32_t e = k - KNG_JUMP_COUNT;
             lx = load_lut_fe(lut, 10240u + (size_t)e * 8u);
             ly = load_lut_fe(lut, 10752u + (size_t)e * 8u);
             lm = load_lut_u128(lut, 11264u + (size_t)e * 4u);
         } else {
-            uint32_t br = k - 576u;
+            uint32_t br = k - KNG_HOT_JUMP_TOT;
             lx = load_lut_fe(lut, 11520u + (size_t)br * 8u);
             ly = load_lut_fe(lut, 11776u + (size_t)br * 8u);
             lm = load_lut_u128(lut, 12032u + (size_t)br * 4u);
-            s_jm3_br[br] = (uint8_t)lm.w[3];
         }
         s_jx_lo[k] = make_uint4(lx.d[0], lx.d[1], lx.d[2], lx.d[3]);
         s_jx_hi[k] = make_uint4(lx.d[4], lx.d[5], lx.d[6], lx.d[7]);
         s_jy_lo[k] = make_uint4(ly.d[0], ly.d[1], ly.d[2], ly.d[3]);
         s_jy_hi[k] = make_uint4(ly.d[4], ly.d[5], ly.d[6], ly.d[7]);
-        s_jm_lo[k] = make_uint2(lm.w[0], lm.w[1]);
-        s_jm_hi[k] = lm.w[2];
+        s_jm[k]    = make_uint4(lm.w[0], lm.w[1], lm.w[2], lm.w[3]);
     }
     __syncthreads();
 
@@ -641,18 +637,6 @@ void k_walk_m1_async_split(
         uint4 hi = s_jy_hi[j];
         Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
         return o;
-    };
-    auto compute_j_idx = [&](const Fe256 &x, uint32_t mode, uint32_t esc2, uint32_t idx) -> uint32_t {
-        uint32_t j = (x.d[2] ^ (x.d[3] * 0x9e3779b9u)) & 511u;
-        if (__builtin_expect(mode == KNG_MODE_CANON_ESC || esc2 != 0u, 0)) {
-            if (mode == KNG_MODE_CANON_ESC) {
-                uint32_t reentry = (w_rare[(size_t)stride + idx].x >> 16u) & 31u;
-                j = 576u + (((x.d[0] ^ (x.d[1] * 0x2545f491u)) + reentry) & 31u);
-            } else {
-                j = 512u + ((x.d[0] ^ (x.d[1] * 0x9e3779b9u)) & 63u);
-            }
-        }
-        return j;
     };
 
     /* Bootstrap Half 1 FIRST and post Round r=0 (req_seq=1) immediately so Consumer SMs
@@ -671,8 +655,8 @@ void k_walk_m1_async_split(
             uint32_t mode = kng_hot_mode(hw);
             Fe256    dx   = fe_one_dev();
             if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
-                uint32_t j = compute_j_idx(wx, mode, kng_hot_esc2(hw), idx);
-                dx = fe_sub_opt(ld_smem_jx(j), wx);
+                uint32_t jt = kng_hot_j_next(hw);
+                dx = fe_sub_walk_dev(wx, ld_smem_jx(jt));
                 dx.d[0] |= (fe_is_zero_dev(dx) ? 1u : 0u);
             }
             if (local_b == 0u) {
@@ -702,8 +686,8 @@ void k_walk_m1_async_split(
             uint32_t mode = kng_hot_mode(hw);
             Fe256    dx   = fe_one_dev();
             if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
-                uint32_t j = compute_j_idx(wx, mode, kng_hot_esc2(hw), idx);
-                dx = fe_sub_opt(ld_smem_jx(j), wx);
+                uint32_t jt = kng_hot_j_next(hw);
+                dx = fe_sub_walk_dev(wx, ld_smem_jx(jt));
                 dx.d[0] |= (fe_is_zero_dev(dx) ? 1u : 0u);
             }
             if (local_b == 0u) {
@@ -934,20 +918,15 @@ void k_walk_m1_async_split(
             uint4 *const cur_pref = ptr_pref;
             uint4 *const cur_hot  = ptr_hot;
 #endif
-            Fe256 wy = load_pts_cs_ptr(cur_wy);
+            Fe256 wlam = load_pts_cs_ptr(cur_wy);
 
             uint32_t mode  = kng_hot_mode(hot.w);
             uint32_t alive = (mode != KNG_MODE_DEAD) ? 1u : 0u;
-            uint32_t esc2  = kng_hot_esc2(hot.w);
-            uint32_t j_idx = 0u;
+            uint32_t jt    = kng_hot_j_next(hot.w);
             Fe256    dx;
             uint32_t was_z = 0u;
             if (__builtin_expect(alive != 0u, 1)) {
-                j_idx = (wx.d[2] ^ (wx.d[3] * 0x9e3779b9u)) & 511u;
-                if (__builtin_expect((hot.w & 0x600u) != 0u, 0)) {
-                    j_idx = compute_j_idx(wx, mode, esc2, idx);
-                }
-                dx    = fe_sub_opt(ld_smem_jx(j_idx), wx);
+                dx    = fe_sub_walk_dev(wx, ld_smem_jx(jt));
                 was_z = fe_is_zero_dev(dx) ? 1u : 0u;
                 dx.d[0] |= was_z;
             } else {
@@ -969,18 +948,29 @@ void k_walk_m1_async_split(
             }
 #endif
 
-            Fe256    rx        = fe_zero_dev();
-            uint32_t next_mode = KNG_MODE_DEAD;
-            uint32_t next_esc2 = 0u;
-            uint32_t keep_next = 0u;
+            Fe256    rx         = fe_zero_dev();
+            uint32_t j_next_out = 0u;
+            uint32_t keep_next  = 0u;
             if (__builtin_expect((alive & (was_z ^ 1u)) != 0u, 1)) {
-                uint32_t old_x0 = wx.d[0];
-                uint32_t old_x1 = wx.d[1];
-                Fe256 dy   = fe_sub_opt(ld_smem_jy(j_idx), wy);
-                Fe256 lam  = fe_mul_walk(dy, inv_b);
-                Fe256 lam2 = fe_sqr_walk(lam);
-                rx         = fe_sub2_norm(lam2, wx, ld_smem_jx(j_idx));
-                store_pts_wt_ptr(cur_wx, rx);
+                const uint32_t it       = kng_hot_i_cur(hot.w);
+                const uint32_t step_neg = kng_hot_step_neg(hot.w);
+                const uint32_t eps_in   = kng_hot_eps_neg(hot.w);
+                const uint32_t esc_att  = kng_hot_esc_att(hot.w);
+                const uint32_t l3_in    = kng_hot_lo7(hot.w);
+
+                Fe256 da = fe_sub_walk_dev(ld_smem_jx(jt), ld_smem_jx(it));
+                Fe256 db = ld_smem_jy(jt);
+                fe_neg_cond_walk_nz(db, step_neg);
+                db = fe_add_wh_norm(ld_smem_jy(it), db);
+                Fe256 num     = fe_add_lazy_wh(fe_mul_walk(wlam, da), db);
+                Fe256 q       = fe_mul_walk(num, inv_b);
+                Fe256 lam_cur = fe_add_wh_norm(wlam, q);
+                if (__builtin_expect(!fe_is_zero_dev(lam_cur), 1)) {
+                    fe_neg_cond_walk_nz(lam_cur, step_neg ^ 1u);
+                }
+
+                Fe256 lam2 = fe_sqr_walk(lam_cur);
+                store_pts_wt_ptr(cur_wy, lam_cur);
 #if KNG_M1_WARP_TILED_PTS
                 if (__builtin_expect(s + 1u < b_half, 1)) {
                     const uint4 *nxt;
@@ -996,95 +986,123 @@ void k_walk_m1_async_split(
                         :: "l"(nxt));
                 }
 #endif
-                Fe256 ry   = fe_sub_opt(fe_mul_walk(lam, fe_sub_opt(wx, rx)), wy);
-                fe_norm_inplace(ry);
-                uint32_t y_odd = ry.d[0] & 1u;
-                fe_neg_cond_norm_nz(ry, y_odd);
-                store_pts_wt_ptr(cur_wy, ry);
+                rx = fe_sub2_norm(lam2, wx, ld_smem_jx(jt));
+                Fe256 dx_prev = fe_sub_walk_dev(rx, ld_smem_jx(jt));
+                int sgn = fe_limb7_msb_sign_walk_dev(
+                    ld_smem_jy(jt), lam_cur, dx_prev, params.wh_fb_scratch, idx_base);
 
-                uint2 jmlo   = s_jm_lo[j_idx];
-                uint32_t jm0 = jmlo.x;
-                uint32_t jm1 = jmlo.y;
-                uint32_t jm2 = s_jm_hi[j_idx];
-                uint32_t jm3 = (__builtin_expect(j_idx >= 576u, 0)) ? (uint32_t)s_jm3_br[j_idx - 576u] : 0u;
-                loc_tot++;
-                if (__builtin_expect(j_idx >= 512u, 0)) {
-                    loc_eb += (j_idx < 576u) ? 1u : 0x10000u;
-                }
-
-                uint32_t eps_neg = kng_hot_eps_neg(hot.w);
-                uint32_t p1_old  = kng_hot_p1(hot.w);
-                uint32_t l3_in   = kng_hot_lo7(hot.w);
-                uint32_t smask   = 0u - eps_neg;
-                uint32_t x0 = jm0 ^ smask, x1 = jm1 ^ smask, x2 = jm2 ^ smask, x3 = jm3 ^ smask;
-                uint32_t n0, n1, n2, n3;
-                asm(
-                    "{\n\t"
-                    ".reg .u32 _cf;\n\t"
-                    "add.cc.u32  _cf, %12, 1;\n\t"
-                    "addc.cc.u32 %0,  %4,  %8;\n\t"
-                    "addc.cc.u32 %1,  %5,  %9;\n\t"
-                    "addc.cc.u32 %2,  %6,  %10;\n\t"
-                    "addc.u32    %3,  %7,  %11;\n\t"
-                    "}\n\t"
-                    : "=r"(n0), "=r"(n1), "=r"(n2), "=r"(n3)
-                    : "r"(hot.x), "r"(hot.y), "r"(hot.z), "r"(l3_in),
-                      "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(smask)
-                );
-                uint32_t nl3 = n3 & KNG_HOT_LO7_MASK;
-                int32_t  cy  = ((int32_t)n3) >> 7;
-                eps_neg ^= y_odd;
-
-                uint32_t died = 0u;
-                if (__builtin_expect(cy != 0, 0)) {
-                    int32_t nhi = w_shi32[idx] + cy;
-                    w_shi32[idx] = nhi;
-                    if (__builtin_expect(nhi >= (1 << 23) || nhi <= -(1 << 23), 0)) {
-                        loc_ovf++;
-                        died = 1u;
-                    }
-                }
-
-                if (__builtin_expect(rx.d[5] <= any_dp_hi && died == 0u, 0)) {
-                    if (dev_thresh_hit(rx, params.dp_thresh_hi, params.dp_thresh_lo)) {
-                        if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 0u)) {
-                            died = 1u;
-                        }
-                    } else if (params.enable_micro_dp != 0u && dev_thresh_hit(rx, params.micro_dp_hi, params.micro_dp_lo)) {
-                        (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out, stride, idx, rx, eps_neg, n0, n1, n2, nl3, 1u);
-                    }
-                }
-
-                if (__builtin_expect(died == 0u, 1)) {
-                    uint32_t cur_x0 = rx.d[0];
-                    uint32_t cur_x1 = rx.d[1];
-                    uint32_t cur_lo = cur_x0 & 0xfffffu;
-                    uint32_t next_p1 = cur_lo;
-                    if (__builtin_expect((hot.w & 0x600u) == 0u, 1)) {
-                        uint32_t old_lo = old_x0 & 0xfffffu;
-                        bool cur_lt_old = (cur_x1 < old_x1) || (cur_x1 == old_x1 && cur_x0 < old_x0);
-                        bool trig_2     = ((cur_lo == p1_old) && cur_lt_old) || (cur_lo == old_lo);
-                        next_esc2 = trig_2 ? 1u : 0u;
-                        next_p1   = old_lo;
-                    }
-
-                    next_mode = mode;
-                    if (__builtin_expect(mode != KNG_MODE_NORM || do_rare != 0u, 0)) {
-                        next_mode = step_canon_or_rare_cold(
-                            params.max_trail_ticks, w_meta, w_rare, dp_out, stride, idx, mode, next_esc2, cur_x0, cur_x1, do_rare != 0u);
-                    }
-
-                    if (__builtin_expect(next_mode == KNG_MODE_DEAD, 0)) {
-                        died = 1u;
-                    } else {
-                        store_hot128_ptr(cur_hot, make_uint4(n0, n1, n2, kng_hot_pack_w(nl3, next_mode, next_esc2, eps_neg, next_p1)));
-                    }
-                }
-
-                if (__builtin_expect(died != 0u, 0)) {
+                if (__builtin_expect(sgn == 0, 0)) {
+                    loc_ovf++;
                     store_hot128_ptr(cur_hot, kng_hot_dead_u4());
                 } else {
-                    keep_next = 1u;
+                    uint4 jm = s_jm[jt];
+                    loc_tot++;
+                    if (__builtin_expect(jt >= KNG_JUMP_COUNT, 0)) {
+                        loc_eb += (jt < KNG_HOT_JUMP_TOT) ? 1u : 0x10000u;
+                    }
+
+                    uint32_t raw_neg  = (sgn < 0) ? 1u : 0u;
+                    uint32_t eps_step = eps_in ^ raw_neg;
+                    uint32_t smask    = 0u - eps_in;
+                    uint32_t x0 = jm.x ^ smask, x1 = jm.y ^ smask, x2 = jm.z ^ smask, x3 = jm.w ^ smask;
+                    uint32_t n0, n1, n2, n3;
+                    asm(
+                        "{\n\t"
+                        ".reg .u32 _cf;\n\t"
+                        "add.cc.u32  _cf, %12, 1;\n\t"
+                        "addc.cc.u32 %0,  %4,  %8;\n\t"
+                        "addc.cc.u32 %1,  %5,  %9;\n\t"
+                        "addc.cc.u32 %2,  %6,  %10;\n\t"
+                        "addc.u32    %3,  %7,  %11;\n\t"
+                        "}\n\t"
+                        : "=r"(n0), "=r"(n1), "=r"(n2), "=r"(n3)
+                        : "r"(hot.x), "r"(hot.y), "r"(hot.z), "r"(l3_in),
+                          "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(smask)
+                    );
+                    uint32_t nl3 = n3 & KNG_HOT_LO7_MASK;
+                    int32_t  cy  = ((int32_t)n3) >> 7;
+
+                    uint32_t jc = kng_wh_main_j(rx.d[2], rx.d[3]);
+                    bool bounced = (mode != KNG_MODE_CANON_ESC) &&
+                                   (raw_neg == 1u) && (jc == jt) &&
+                                   (jt < KNG_JUMP_COUNT) &&
+                                   fe_lt_prenorm_dev(wx, rx);
+
+                    uint32_t died = 0u;
+                    if (__builtin_expect(!bounced && cy != 0, 0)) {
+                        int32_t nhi = w_shi32[idx] + cy;
+                        w_shi32[idx] = nhi;
+                        if (__builtin_expect(nhi >= (1 << 23) || nhi <= -(1 << 23), 0)) {
+                            loc_ovf++;
+                            died = 1u;
+                        }
+                    }
+
+                    if (__builtin_expect(rx.d[5] <= any_dp_hi && died == 0u, 0)) {
+                        int32_t dp_cy = bounced ? cy : 0;
+                        if (dev_thresh_hit(rx, params.dp_thresh_hi, params.dp_thresh_lo)) {
+                            if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out,
+                                             stride, idx, rx, eps_step, n0, n1, n2, nl3, dp_cy, 0u)) {
+                                died = 1u;
+                            }
+                        } else if (params.enable_micro_dp != 0u && dev_thresh_hit(rx, params.micro_dp_hi, params.micro_dp_lo)) {
+                            (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare, dp_out,
+                                               stride, idx, rx, eps_step, n0, n1, n2, nl3, dp_cy, 1u);
+                        }
+                    }
+
+                    if (__builtin_expect(bounced, 0)) {
+                        rx  = wx;
+                        n0  = hot.x;
+                        n1  = hot.y;
+                        n2  = hot.z;
+                        nl3 = l3_in;
+                    }
+                    store_pts_wt_ptr(cur_wx, rx);
+
+                    if (__builtin_expect(died == 0u, 1)) {
+                        uint32_t step_neg_out, eps_out, esc_att_out;
+                        if (__builtin_expect(mode != KNG_MODE_CANON_ESC && raw_neg == 1u && jc == jt, 0)) {
+                            if (bounced) {
+                                eps_out      = eps_in;
+                                step_neg_out = 1u;
+                                esc_att_out  = 1u;
+                                j_next_out   = kng_wh_esc_j(rx.d[0], rx.d[1], 0u);
+                            } else {
+                                eps_out      = eps_step;
+                                step_neg_out = 1u;
+                                j_next_out   = kng_wh_esc_j(rx.d[0], rx.d[1], esc_att);
+                                esc_att_out  = (esc_att + 1u) & 3u;
+                            }
+                        } else {
+                            eps_out      = eps_step;
+                            step_neg_out = raw_neg;
+                            esc_att_out  = 0u;
+                            j_next_out   = jc;
+                        }
+
+                        uint32_t next_mode = mode;
+                        if (__builtin_expect(mode != KNG_MODE_NORM || do_rare != 0u, 0)) {
+                            uint32_t mj = step_canon_or_rare_cold(
+                                params.max_trail_ticks, w_meta, w_rare, dp_out, stride, idx,
+                                mode, j_next_out, esc_att_out, rx.d[0], rx.d[1], do_rare != 0u);
+                            next_mode  = mj & 0xFFu;
+                            j_next_out = mj >> 8u;
+                        }
+
+                        if (__builtin_expect(next_mode == KNG_MODE_DEAD, 0)) {
+                            died = 1u;
+                        } else {
+                            store_hot128_ptr(cur_hot, make_uint4(n0, n1, n2,
+                                kng_hot_pack_w(nl3, next_mode, step_neg_out, eps_out, esc_att_out, jt, j_next_out)));
+                        }
+                    }
+
+                    if (__builtin_expect(died != 0u, 0)) {
+                        store_hot128_ptr(cur_hot, kng_hot_dead_u4());
+                    } else {
+                        keep_next = 1u;
+                    }
                 }
             } else if (alive != 0u) {
                 loc_ovf++;
@@ -1129,27 +1147,12 @@ void k_walk_m1_async_split(
             }
 
             Fe256 ndx;
-#if (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 800)
-            {
-                uint32_t nj = (rx.d[2] ^ (rx.d[3] * 0x9e3779b9u)) & 511u;
-                if (__builtin_expect((next_mode == KNG_MODE_CANON_ESC || next_esc2 != 0u) && keep_next != 0u, 0)) {
-                    nj = compute_j_idx(rx, next_mode, next_esc2, idx);
-                }
-                ndx = fe_sub_opt(ld_smem_jx(nj), rx);
-                ndx.d[0] |= (fe_is_zero_dev(ndx) ? 1u : 0u);
-                if (__builtin_expect(keep_next == 0u, 0)) {
-                    ndx = fe_one_dev();
-                }
-            }
-#else
             if (__builtin_expect(keep_next != 0u, 1)) {
-                uint32_t nj = compute_j_idx(rx, next_mode, next_esc2, idx);
-                ndx = fe_sub_opt(ld_smem_jx(nj), rx);
+                ndx = fe_sub_walk_dev(rx, ld_smem_jx(j_next_out));
                 ndx.d[0] |= (fe_is_zero_dev(ndx) ? 1u : 0u);
             } else {
                 ndx = fe_one_dev();
             }
-#endif
 
 #if KNG_M1_WARP_TILED_PTS
             acc_next = fe_mul_walk_inl(acc_next, ndx);

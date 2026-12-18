@@ -9,12 +9,12 @@
  *     (`SMEM_PREF_SLOTS * 2 * BLOCK_THREADS * sizeof(uint4)` bytes; 128-bit `LDS.128`/`STS.128`
  *     across 32-thread warps), falling back seamlessly to global/L2 `w_pts + pref_base_off` for
  *     b >= SMEM_PREF_SLOTS.
- *   - 100% bit-exact Design XIII (`p140-v3`) trajectory, bidirectional ping-pong `PREF` parity,
- *     cold DP/rare state transitions, and checkpoint round-trip parity with `k_walk_batch_sm61`.
+ *   - 100% bit-exact Wormhole V2 (`p140-v4`) + 20-IMAD Limb-7 trajectory, bidirectional ping-pong `PREF`
+ *     parity, cold DP/rare state transitions, and checkpoint round-trip parity with `k_walk_batch_sm61`.
  *
  * Inclusion contract:
- *   Included into `native-solver/src/cuda_backend.cu` immediately after `k_walk_batch_sm61`
- *   (line 5108). Host dispatch must guard `compute_major >= 6 (sm_61+) && !ctx->m1_warp_tiled_pts`
+ *   Included into `native-solver/src/cuda_backend.cu` immediately after `k_walk_batch_sm61`.
+ *   Host dispatch must guard `compute_major >= 6 (sm_61+) && !ctx->m1_warp_tiled_pts`
  *   and configure `cudaFuncAttributeMaxDynamicSharedMemorySize` with
  *   `cuda_onchip_dyn_smem_bytes(BLOCK_THREADS, SMEM_PREF_SLOTS)` when `SMEM_PREF_SLOTS > 0`.
  */
@@ -24,58 +24,6 @@
 
 static inline size_t cuda_onchip_dyn_smem_bytes(uint32_t block_threads, uint32_t smem_pref_slots) {
     return (size_t)smem_pref_slots * 2u * (size_t)block_threads * sizeof(uint4);
-}
-
-__device__ __forceinline__ Fe256 kng_onchip_sub_jx(const Fe256 &wx, const Fe256 &smem_jx) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    return fe_add_neg256_sm61(wx, smem_jx);
-#else
-    return fe_sub_opt(smem_jx, wx);
-#endif
-}
-
-__device__ __forceinline__ Fe256 kng_onchip_sub_jy(const Fe256 &wy, const Fe256 &smem_jy) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    return fe_add_neg256_sm61(wy, smem_jy);
-#else
-    return fe_sub_opt(smem_jy, wy);
-#endif
-}
-
-__device__ __forceinline__ Fe256 kng_onchip_calc_rx(
-    const Fe256 &lam2,
-    const Fe256 &wx,
-    const Fe256 &smem_jx
-) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    Fe256 rx = fe_add_neg256_sm61(fe_sub_opt_sm61(lam2, wx), smem_jx);
-    fe_norm_inplace(rx);
-    return rx;
-#else
-    return fe_sub2_norm(lam2, wx, smem_jx);
-#endif
-}
-
-__device__ __forceinline__ Fe256 kng_onchip_calc_ry_neg_odd(
-    const Fe256 &lam,
-    const Fe256 &wx,
-    const Fe256 &rx,
-    const Fe256 &wy,
-    uint32_t &y_odd
-) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-    Fe256 ry = fe_sub_opt_sm61(fe_mul_walk(lam, fe_sub_opt_sm61(wx, rx)), wy);
-    fe_norm_inplace(ry);
-    y_odd = ry.d[0] & 1u;
-    fe_neg_cond_sm61(ry, y_odd);
-    return ry;
-#else
-    Fe256 ry = fe_sub_opt(fe_mul_walk(lam, fe_sub_opt(wx, rx)), wy);
-    fe_norm_inplace(ry);
-    y_odd = ry.d[0] & 1u;
-    fe_neg_cond_norm_nz(ry, y_odd);
-    return ry;
-#endif
 }
 
 /* Explicit scalar register-pinned walker storage (NEVER a runtime-indexed local array -> 0 B spills). */
@@ -178,16 +126,11 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
         uint32_t _mode  = kng_hot_mode((P_HOT).w);                                                 \
         uint32_t _alive = (_mode != KNG_MODE_DEAD) ? 1u : 0u;                                      \
-        uint32_t _esc2  = kng_hot_esc2((P_HOT).w);                                                 \
-        uint32_t _j_idx = 0u;                                                                      \
+        uint32_t _jt    = kng_hot_j_next((P_HOT).w);                                               \
         Fe256    _dx;                                                                              \
         uint32_t _was_z = 0u;                                                                      \
         if (__builtin_expect(_alive != 0u, 1)) {                                                   \
-            _j_idx = ((P_WX).d[2] ^ ((P_WX).d[3] * 0x9e3779b9u)) & 511u;                           \
-            if (__builtin_expect(((P_HOT).w & 0x600u) != 0u, 0)) {                                 \
-                _j_idx = compute_j_idx((P_WX), _mode, _esc2, _idx);                                \
-            }                                                                                      \
-            _dx    = kng_onchip_sub_jx((P_WX), ld_smem_jx(_j_idx));                                \
+            _dx    = fe_sub_walk_dev((P_WX), ld_jump_jx(_jt));                                     \
             _was_z = fe_is_zero_dev(_dx) ? 1u : 0u;                                                \
             _dx.d[0] |= _was_z;                                                                    \
         } else {                                                                                   \
@@ -213,115 +156,153 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             }                                                                                      \
         }                                                                                          \
                                                                                                    \
-        uint32_t _next_mode = KNG_MODE_DEAD;                                                       \
-        uint32_t _next_esc2 = 0u;                                                                  \
-        uint32_t _keep_next = 0u;                                                                  \
+        uint32_t _j_next_out = 0u;                                                                 \
+        uint32_t _keep_next  = 0u;                                                                 \
         if (__builtin_expect((_alive & (_was_z ^ 1u)) != 0u, 1)) {                                 \
-            uint32_t _old_x0 = (P_WX).d[0];                                                        \
-            uint32_t _old_x1 = (P_WX).d[1];                                                        \
-            Fe256 _dy        = kng_onchip_sub_jy((P_WY), ld_smem_jy(_j_idx));                      \
-            Fe256 _lam       = fe_mul_walk(_dy, _inv_b);                                           \
-            Fe256 _lam2      = fe_sqr_walk(_lam);                                                  \
-            Fe256 _rx        = kng_onchip_calc_rx(_lam2, (P_WX), ld_smem_jx(_j_idx));              \
-            uint32_t _y_odd  = 0u;                                                                 \
-            Fe256 _ry        = kng_onchip_calc_ry_neg_odd(_lam, (P_WX), _rx, (P_WY), _y_odd);      \
-            (P_WX)           = _rx;                                                                \
-            (P_WY)           = _ry;                                                                \
+            const uint32_t _it       = kng_hot_i_cur((P_HOT).w);                                   \
+            const uint32_t _step_neg = kng_hot_step_neg((P_HOT).w);                                \
+            const uint32_t _eps_in   = kng_hot_eps_neg((P_HOT).w);                                 \
+            const uint32_t _esc_att  = kng_hot_esc_att((P_HOT).w);                                 \
+            const uint32_t _l3_in    = kng_hot_lo7((P_HOT).w);                                     \
                                                                                                    \
-            uint2 _jmlo    = s_jm_lo[_j_idx];                                                      \
-            uint32_t _jm0  = _jmlo.x;                                                              \
-            uint32_t _jm1  = _jmlo.y;                                                              \
-            uint32_t _jm2  = s_jm_hi[_j_idx];                                                      \
-            uint32_t _jm3  = (__builtin_expect(_j_idx >= 576u, 0))                                 \
-                                 ? (uint32_t)s_jm3_br[_j_idx - 576u] : 0u;                         \
-            loc_tot++;                                                                             \
-            if (__builtin_expect(_j_idx >= 512u, 0)) {                                             \
-                loc_eb += (_j_idx < 576u) ? 1u : 0x10000u;                                         \
+            Fe256 _jx_jt = ld_jump_jx(_jt);                                                        \
+            Fe256 _jy_jt = ld_jump_jy(_jt);                                                        \
+            Fe256 _da    = fe_sub_walk_dev(_jx_jt, ld_jump_jx(_it));                               \
+            Fe256 _db    = _jy_jt;                                                                 \
+            fe_neg_cond_walk_nz(_db, _step_neg);                                                   \
+            _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                            \
+            Fe256 _num     = fe_add_lazy_wh(fe_mul_walk((P_WY), _da), _db);                        \
+            Fe256 _q       = fe_mul_walk(_num, _inv_b);                                            \
+            Fe256 _lam_cur = fe_add_wh_norm((P_WY), _q);                                           \
+            if (__builtin_expect(!fe_is_zero_dev(_lam_cur), 1)) {                                  \
+                fe_neg_cond_walk_nz(_lam_cur, _step_neg ^ 1u);                                     \
             }                                                                                      \
                                                                                                    \
-            uint32_t _eps_neg = kng_hot_eps_neg((P_HOT).w);                                        \
-            uint32_t _p1_old  = kng_hot_p1((P_HOT).w);                                             \
-            uint32_t _l3_in   = kng_hot_lo7((P_HOT).w);                                            \
-            uint32_t _smask   = 0u - _eps_neg;                                                     \
-            uint32_t _x0 = _jm0 ^ _smask, _x1 = _jm1 ^ _smask;                                     \
-            uint32_t _x2 = _jm2 ^ _smask, _x3 = _jm3 ^ _smask;                                     \
-            uint32_t _n0, _n1, _n2, _n3;                                                           \
-            asm(                                                                                   \
-                "{\n\t"                                                                            \
-                ".reg .u32 _cf;\n\t"                                                               \
-                "add.cc.u32  _cf, %12, 1;\n\t"                                                     \
-                "addc.cc.u32 %0,  %4,  %8;\n\t"                                                    \
-                "addc.cc.u32 %1,  %5,  %9;\n\t"                                                    \
-                "addc.cc.u32 %2,  %6,  %10;\n\t"                                                   \
-                "addc.u32    %3,  %7,  %11;\n\t"                                                   \
-                "}\n\t"                                                                            \
-                : "=r"(_n0), "=r"(_n1), "=r"(_n2), "=r"(_n3)                                       \
-                : "r"((P_HOT).x), "r"((P_HOT).y), "r"((P_HOT).z), "r"(_l3_in),                     \
-                  "r"(_x0), "r"(_x1), "r"(_x2), "r"(_x3), "r"(_smask)                              \
-            );                                                                                     \
-            uint32_t _nl3 = _n3 & KNG_HOT_LO7_MASK;                                                \
-            int32_t  _cy  = ((int32_t)_n3) >> 7;                                                   \
-            _eps_neg ^= _y_odd;                                                                    \
+            Fe256 _lam2   = fe_sqr_walk(_lam_cur);                                                 \
+            (P_WY)        = _lam_cur;                                                              \
+            Fe256 _rx     = fe_sub2_norm(_lam2, (P_WX), _jx_jt);                                   \
+            Fe256 _dx_prv = fe_sub_walk_dev(_rx, _jx_jt);                                          \
+            int _sgn      = fe_limb7_msb_sign_walk_dev(                                            \
+                _jy_jt, _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);                        \
                                                                                                    \
-            uint32_t _died = 0u;                                                                   \
-            if (__builtin_expect(_cy != 0, 0)) {                                                   \
-                int32_t _nhi = w_shi32[_idx] + _cy;                                                \
-                w_shi32[_idx] = _nhi;                                                              \
-                if (__builtin_expect(_nhi >= (1 << 23) || _nhi <= -(1 << 23), 0)) {                \
-                    loc_ovf++;                                                                     \
-                    _died = 1u;                                                                    \
-                }                                                                                  \
-            }                                                                                      \
-                                                                                                   \
-            if (__builtin_expect((P_WX).d[5] <= any_dp_hi && _died == 0u, 0)) {                    \
-                if (dev_thresh_hit((P_WX), params.dp_thresh_hi, params.dp_thresh_lo)) {            \
-                    if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare,    \
-                                     dp_out, stride, _idx, (P_WX), _eps_neg,                       \
-                                     _n0, _n1, _n2, _nl3, 0u)) {                                   \
-                        _died = 1u;                                                                \
-                    }                                                                              \
-                } else if (params.enable_micro_dp != 0u &&                                         \
-                           dev_thresh_hit((P_WX), params.micro_dp_hi, params.micro_dp_lo)) {       \
-                    (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare,  \
-                                       dp_out, stride, _idx, (P_WX), _eps_neg,                     \
-                                       _n0, _n1, _n2, _nl3, 1u);                                   \
-                }                                                                                  \
-            }                                                                                      \
-                                                                                                   \
-            if (__builtin_expect(_died == 0u, 1)) {                                                \
-                uint32_t _cur_x0  = (P_WX).d[0];                                                   \
-                uint32_t _cur_x1  = (P_WX).d[1];                                                   \
-                uint32_t _cur_lo  = _cur_x0 & 0xfffffu;                                            \
-                uint32_t _next_p1 = _cur_lo;                                                       \
-                if (__builtin_expect(((P_HOT).w & 0x600u) == 0u, 1)) {                             \
-                    uint32_t _old_lo = _old_x0 & 0xfffffu;                                         \
-                    bool _cur_lt_old = (_cur_x1 < _old_x1) ||                                      \
-                                       (_cur_x1 == _old_x1 && _cur_x0 < _old_x0);                  \
-                    bool _trig_2     = ((_cur_lo == _p1_old) && _cur_lt_old) ||                    \
-                                       (_cur_lo == _old_lo);                                       \
-                    _next_esc2 = _trig_2 ? 1u : 0u;                                                \
-                    _next_p1   = _old_lo;                                                          \
-                }                                                                                  \
-                                                                                                   \
-                _next_mode = _mode;                                                                \
-                if (__builtin_expect(_mode != KNG_MODE_NORM || do_rare != 0u, 0)) {                \
-                    _next_mode = step_canon_or_rare_cold(                                          \
-                        params.max_trail_ticks, w_meta, w_rare, dp_out, stride, _idx,              \
-                        _mode, _next_esc2, _cur_x0, _cur_x1, do_rare != 0u);                       \
-                }                                                                                  \
-                                                                                                   \
-                if (__builtin_expect(_next_mode == KNG_MODE_DEAD, 0)) {                            \
-                    _died = 1u;                                                                    \
-                } else {                                                                           \
-                    (P_HOT) = make_uint4(_n0, _n1, _n2,                                            \
-                        kng_hot_pack_w(_nl3, _next_mode, _next_esc2, _eps_neg, _next_p1));         \
-                }                                                                                  \
-            }                                                                                      \
-                                                                                                   \
-            if (__builtin_expect(_died != 0u, 0)) {                                                \
+            if (__builtin_expect(_sgn == 0, 0)) {                                                  \
+                loc_ovf++;                                                                         \
                 (P_HOT) = kng_hot_dead_u4();                                                       \
             } else {                                                                               \
-                _keep_next = 1u;                                                                   \
+                uint4 _jm = ld_jump_jm(_jt);                                                       \
+                loc_tot++;                                                                         \
+                if (__builtin_expect(_jt >= KNG_JUMP_COUNT, 0)) {                                  \
+                    loc_eb += (_jt < KNG_HOT_JUMP_TOT) ? 1u : 0x10000u;                            \
+                }                                                                                  \
+                                                                                                   \
+                uint32_t _raw_neg  = (_sgn < 0) ? 1u : 0u;                                         \
+                uint32_t _eps_step = _eps_in ^ _raw_neg;                                           \
+                uint32_t _smask    = 0u - _eps_in;                                                 \
+                uint32_t _x0 = _jm.x ^ _smask, _x1 = _jm.y ^ _smask;                               \
+                uint32_t _x2 = _jm.z ^ _smask, _x3 = _jm.w ^ _smask;                               \
+                uint32_t _n0, _n1, _n2, _n3;                                                       \
+                asm(                                                                               \
+                    "{\n\t"                                                                        \
+                    ".reg .u32 _cf;\n\t"                                                           \
+                    "add.cc.u32  _cf, %12, 1;\n\t"                                                 \
+                    "addc.cc.u32 %0,  %4,  %8;\n\t"                                                \
+                    "addc.cc.u32 %1,  %5,  %9;\n\t"                                                \
+                    "addc.cc.u32 %2,  %6,  %10;\n\t"                                               \
+                    "addc.u32    %3,  %7,  %11;\n\t"                                               \
+                    "}\n\t"                                                                        \
+                    : "=r"(_n0), "=r"(_n1), "=r"(_n2), "=r"(_n3)                                   \
+                    : "r"((P_HOT).x), "r"((P_HOT).y), "r"((P_HOT).z), "r"(_l3_in),                 \
+                      "r"(_x0), "r"(_x1), "r"(_x2), "r"(_x3), "r"(_smask)                          \
+                );                                                                                 \
+                uint32_t _nl3 = _n3 & KNG_HOT_LO7_MASK;                                            \
+                int32_t  _cy  = ((int32_t)_n3) >> 7;                                               \
+                                                                                                   \
+                uint32_t _jc = kng_wh_main_j(_rx.d[2], _rx.d[3]);                                  \
+                bool _bounced = (_mode != KNG_MODE_CANON_ESC) &&                                   \
+                                (_raw_neg == 1u) && (_jc == _jt) &&                                \
+                                (_jt < KNG_JUMP_COUNT) &&                                          \
+                                fe_lt_prenorm_dev((P_WX), _rx);                                    \
+                                                                                                   \
+                uint32_t _died = 0u;                                                               \
+                if (__builtin_expect(!_bounced && _cy != 0, 0)) {                                  \
+                    int32_t _nhi = w_shi32[_idx] + _cy;                                            \
+                    w_shi32[_idx] = _nhi;                                                          \
+                    if (__builtin_expect(_nhi >= (1 << 23) || _nhi <= -(1 << 23), 0)) {            \
+                        loc_ovf++;                                                                 \
+                        _died = 1u;                                                                \
+                    }                                                                              \
+                }                                                                                  \
+                                                                                                   \
+                if (__builtin_expect(_rx.d[5] <= any_dp_hi && _died == 0u, 0)) {                   \
+                    int32_t _dp_cy = _bounced ? _cy : 0;                                           \
+                    if (dev_thresh_hit(_rx, params.dp_thresh_hi, params.dp_thresh_lo)) {           \
+                        if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32, w_rare,\
+                                         dp_out, stride, _idx, _rx, _eps_step,                     \
+                                         _n0, _n1, _n2, _nl3, _dp_cy, 0u)) {                       \
+                            _died = 1u;                                                            \
+                        }                                                                          \
+                    } else if (params.enable_micro_dp != 0u &&                                     \
+                               dev_thresh_hit(_rx, params.micro_dp_hi, params.micro_dp_lo)) {      \
+                        (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32,      \
+                                           w_rare, dp_out, stride, _idx, _rx, _eps_step,           \
+                                           _n0, _n1, _n2, _nl3, _dp_cy, 1u);                       \
+                    }                                                                              \
+                }                                                                                  \
+                                                                                                   \
+                if (__builtin_expect(_bounced, 0)) {                                               \
+                    _rx  = (P_WX);                                                                 \
+                    _n0  = (P_HOT).x;                                                              \
+                    _n1  = (P_HOT).y;                                                              \
+                    _n2  = (P_HOT).z;                                                              \
+                    _nl3 = _l3_in;                                                                 \
+                }                                                                                  \
+                (P_WX) = _rx;                                                                      \
+                                                                                                   \
+                if (__builtin_expect(_died == 0u, 1)) {                                            \
+                    uint32_t _step_neg_out, _eps_out, _esc_att_out;                                \
+                    if (__builtin_expect(_mode != KNG_MODE_CANON_ESC &&                            \
+                                         _raw_neg == 1u && _jc == _jt, 0)) {                       \
+                        if (_bounced) {                                                            \
+                            _eps_out      = _eps_in;                                               \
+                            _step_neg_out = 1u;                                                    \
+                            _esc_att_out  = 1u;                                                    \
+                            _j_next_out   = kng_wh_esc_j(_rx.d[0], _rx.d[1], 0u);                  \
+                        } else {                                                                   \
+                            _eps_out      = _eps_step;                                             \
+                            _step_neg_out = 1u;                                                    \
+                            _j_next_out   = kng_wh_esc_j(_rx.d[0], _rx.d[1], _esc_att);            \
+                            _esc_att_out  = (_esc_att + 1u) & 3u;                                  \
+                        }                                                                          \
+                    } else {                                                                       \
+                        _eps_out      = _eps_step;                                                 \
+                        _step_neg_out = _raw_neg;                                                  \
+                        _esc_att_out  = 0u;                                                        \
+                        _j_next_out   = _jc;                                                       \
+                    }                                                                              \
+                                                                                                   \
+                    uint32_t _next_mode = _mode;                                                   \
+                    if (__builtin_expect(_mode != KNG_MODE_NORM || do_rare != 0u, 0)) {            \
+                        uint32_t _mj = step_canon_or_rare_cold(                                    \
+                            params.max_trail_ticks, w_meta, w_rare, dp_out, stride, _idx,          \
+                            _mode, _j_next_out, _esc_att_out, _rx.d[0], _rx.d[1], do_rare != 0u);  \
+                        _next_mode  = _mj & 0xFFu;                                                 \
+                        _j_next_out = _mj >> 8u;                                                   \
+                    }                                                                              \
+                                                                                                   \
+                    if (__builtin_expect(_next_mode == KNG_MODE_DEAD, 0)) {                        \
+                        _died = 1u;                                                                \
+                    } else {                                                                       \
+                        (P_HOT) = make_uint4(_n0, _n1, _n2,                                        \
+                            kng_hot_pack_w(_nl3, _next_mode, _step_neg_out, _eps_out,              \
+                                           _esc_att_out, _jt, _j_next_out));                       \
+                    }                                                                              \
+                }                                                                                  \
+                                                                                                   \
+                if (__builtin_expect(_died != 0u, 0)) {                                            \
+                    (P_HOT) = kng_hot_dead_u4();                                                   \
+                } else {                                                                           \
+                    _keep_next = 1u;                                                               \
+                }                                                                                  \
             }                                                                                      \
         } else if (_alive != 0u) {                                                                 \
             loc_ovf++;                                                                             \
@@ -330,11 +311,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
         Fe256 _ndx;                                                                                \
         if (__builtin_expect(_keep_next != 0u, 1)) {                                               \
-            uint32_t _nj = ((P_WX).d[2] ^ ((P_WX).d[3] * 0x9e3779b9u)) & 511u;                     \
-            if (__builtin_expect(_next_mode == KNG_MODE_CANON_ESC || _next_esc2 != 0u, 0)) {       \
-                _nj = compute_j_idx((P_WX), _next_mode, _next_esc2, _idx);                         \
-            }                                                                                      \
-            _ndx = kng_onchip_sub_jx((P_WX), ld_smem_jx(_nj));                                     \
+            _ndx = fe_sub_walk_dev((P_WX), ld_jump_jx(_j_next_out));                               \
             _ndx.d[0] |= (fe_is_zero_dev(_ndx) ? 1u : 0u);                                         \
         } else {                                                                                   \
             _ndx = fe_one_dev();                                                                   \
@@ -440,20 +417,15 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
             uint4 *_cur_wy;                                                                        \
             asm("add.u64 %0, %1, %2;" : "=l"(_cur_wy) : "l"(_cur_wx), "l"(wy_bytes));              \
             uint4 *const _cur_hot  = _ptr_hot;                                                     \
-            Fe256 _wy              = load_pts_cs_ptr(_cur_wy);                                     \
+            Fe256 _wlam = load_pts_cs_ptr(_cur_wy);                                                \
                                                                                                    \
             uint32_t _mode  = kng_hot_mode(_hot.w);                                                \
             uint32_t _alive = (_mode != KNG_MODE_DEAD) ? 1u : 0u;                                  \
-            uint32_t _esc2  = kng_hot_esc2(_hot.w);                                                \
-            uint32_t _j_idx = 0u;                                                                  \
+            uint32_t _jt    = kng_hot_j_next(_hot.w);                                              \
             Fe256    _dx;                                                                          \
             uint32_t _was_z = 0u;                                                                  \
             if (__builtin_expect(_alive != 0u, 1)) {                                               \
-                _j_idx = (_wx.d[2] ^ (_wx.d[3] * 0x9e3779b9u)) & 511u;                             \
-                if (__builtin_expect((_hot.w & 0x600u) != 0u, 0)) {                                \
-                    _j_idx = compute_j_idx(_wx, _mode, _esc2, _idx);                               \
-                }                                                                                  \
-                _dx    = kng_onchip_sub_jx(_wx, ld_smem_jx(_j_idx));                               \
+                _dx    = fe_sub_walk_dev(_wx, ld_jump_jx(_jt));                                    \
                 _was_z = fe_is_zero_dev(_dx) ? 1u : 0u;                                            \
                 _dx.d[0] |= _was_z;                                                                \
             } else {                                                                               \
@@ -469,116 +441,155 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                 _inv_b          = inv_all;                                                         \
             }                                                                                      \
                                                                                                    \
-            Fe256    _rx        = fe_zero_dev();                                                   \
-            uint32_t _next_mode = KNG_MODE_DEAD;                                                   \
-            uint32_t _next_esc2 = 0u;                                                              \
-            uint32_t _keep_next = 0u;                                                              \
+            Fe256    _rx         = fe_zero_dev();                                                  \
+            uint32_t _j_next_out = 0u;                                                             \
+            uint32_t _keep_next  = 0u;                                                             \
             if (__builtin_expect((_alive & (_was_z ^ 1u)) != 0u, 1)) {                             \
-                uint32_t _old_x0 = _wx.d[0];                                                       \
-                uint32_t _old_x1 = _wx.d[1];                                                       \
-                Fe256 _dy        = kng_onchip_sub_jy(_wy, ld_smem_jy(_j_idx));                   \
-                Fe256 _lam       = fe_mul_walk(_dy, _inv_b);                                       \
-                Fe256 _lam2      = fe_sqr_walk(_lam);                                              \
-                _rx              = kng_onchip_calc_rx(_lam2, _wx, ld_smem_jx(_j_idx));             \
-                store_pts_wt_ptr(_cur_wx, _rx);                                                    \
-                uint32_t _y_odd  = 0u;                                                             \
-                Fe256 _ry        = kng_onchip_calc_ry_neg_odd(_lam, _wx, _rx, _wy, _y_odd);        \
-                store_pts_wt_ptr(_cur_wy, _ry);                                                    \
+                const uint32_t _it       = kng_hot_i_cur(_hot.w);                                  \
+                const uint32_t _step_neg = kng_hot_step_neg(_hot.w);                               \
+                const uint32_t _eps_in   = kng_hot_eps_neg(_hot.w);                                \
+                const uint32_t _esc_att  = kng_hot_esc_att(_hot.w);                                \
+                const uint32_t _l3_in    = kng_hot_lo7(_hot.w);                                    \
                                                                                                    \
-                uint2 _jmlo    = s_jm_lo[_j_idx];                                                  \
-                uint32_t _jm0  = _jmlo.x;                                                          \
-                uint32_t _jm1  = _jmlo.y;                                                          \
-                uint32_t _jm2  = s_jm_hi[_j_idx];                                                  \
-                uint32_t _jm3  = (__builtin_expect(_j_idx >= 576u, 0))                             \
-                                     ? (uint32_t)s_jm3_br[_j_idx - 576u] : 0u;                     \
-                loc_tot++;                                                                         \
-                if (__builtin_expect(_j_idx >= 512u, 0)) {                                         \
-                    loc_eb += (_j_idx < 576u) ? 1u : 0x10000u;                                     \
+                Fe256 _jx_jt = ld_jump_jx(_jt);                                                    \
+                Fe256 _jy_jt = ld_jump_jy(_jt);                                                    \
+                Fe256 _da    = fe_sub_walk_dev(_jx_jt, ld_jump_jx(_it));                           \
+                Fe256 _db    = _jy_jt;                                                             \
+                fe_neg_cond_walk_nz(_db, _step_neg);                                               \
+                _db = fe_add_wh_norm(ld_jump_jy(_it), _db);                                        \
+                Fe256 _num     = fe_add_lazy_wh(fe_mul_walk(_wlam, _da), _db);                     \
+                Fe256 _q       = fe_mul_walk(_num, _inv_b);                                        \
+                Fe256 _lam_cur = fe_add_wh_norm(_wlam, _q);                                        \
+                if (__builtin_expect(!fe_is_zero_dev(_lam_cur), 1)) {                              \
+                    fe_neg_cond_walk_nz(_lam_cur, _step_neg ^ 1u);                                 \
                 }                                                                                  \
                                                                                                    \
-                uint32_t _eps_neg = kng_hot_eps_neg(_hot.w);                                       \
-                uint32_t _p1_old  = kng_hot_p1(_hot.w);                                            \
-                uint32_t _l3_in   = kng_hot_lo7(_hot.w);                                           \
-                uint32_t _smask   = 0u - _eps_neg;                                                 \
-                uint32_t _x0 = _jm0 ^ _smask, _x1 = _jm1 ^ _smask;                                 \
-                uint32_t _x2 = _jm2 ^ _smask, _x3 = _jm3 ^ _smask;                                 \
-                uint32_t _n0, _n1, _n2, _n3;                                                       \
-                asm(                                                                               \
-                    "{\n\t"                                                                        \
-                    ".reg .u32 _cf;\n\t"                                                           \
-                    "add.cc.u32  _cf, %12, 1;\n\t"                                                 \
-                    "addc.cc.u32 %0,  %4,  %8;\n\t"                                                \
-                    "addc.cc.u32 %1,  %5,  %9;\n\t"                                                \
-                    "addc.cc.u32 %2,  %6,  %10;\n\t"                                               \
-                    "addc.u32    %3,  %7,  %11;\n\t"                                               \
-                    "}\n\t"                                                                        \
-                    : "=r"(_n0), "=r"(_n1), "=r"(_n2), "=r"(_n3)                                   \
-                    : "r"(_hot.x), "r"(_hot.y), "r"(_hot.z), "r"(_l3_in),                          \
-                      "r"(_x0), "r"(_x1), "r"(_x2), "r"(_x3), "r"(_smask)                          \
-                );                                                                                 \
-                uint32_t _nl3 = _n3 & KNG_HOT_LO7_MASK;                                            \
-                int32_t  _cy  = ((int32_t)_n3) >> 7;                                               \
-                _eps_neg ^= _y_odd;                                                                \
+                Fe256 _lam2   = fe_sqr_walk(_lam_cur);                                             \
+                store_pts_wt_ptr(_cur_wy, _lam_cur);                                               \
+                _rx           = fe_sub2_norm(_lam2, _wx, _jx_jt);                                  \
+                Fe256 _dx_prv = fe_sub_walk_dev(_rx, _jx_jt);                                      \
+                int _sgn      = fe_limb7_msb_sign_walk_dev(                                        \
+                    _jy_jt, _lam_cur, _dx_prv, params.wh_fb_scratch, idx_base);                    \
                                                                                                    \
-                uint32_t _died = 0u;                                                               \
-                if (__builtin_expect(_cy != 0, 0)) {                                               \
-                    int32_t _nhi = w_shi32[_idx] + _cy;                                            \
-                    w_shi32[_idx] = _nhi;                                                          \
-                    if (__builtin_expect(_nhi >= (1 << 23) || _nhi <= -(1 << 23), 0)) {            \
-                        loc_ovf++;                                                                 \
-                        _died = 1u;                                                                \
-                    }                                                                              \
-                }                                                                                  \
-                                                                                                   \
-                if (__builtin_expect(_rx.d[5] <= any_dp_hi && _died == 0u, 0)) {                   \
-                    if (dev_thresh_hit(_rx, params.dp_thresh_hi, params.dp_thresh_lo)) {           \
-                        if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32,        \
-                                         w_rare, dp_out, stride, _idx, _rx, _eps_neg,              \
-                                         _n0, _n1, _n2, _nl3, 0u)) {                               \
-                            _died = 1u;                                                            \
-                        }                                                                          \
-                    } else if (params.enable_micro_dp != 0u &&                                     \
-                               dev_thresh_hit(_rx, params.micro_dp_hi, params.micro_dp_lo)) {      \
-                        (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32,      \
-                                           w_rare, dp_out, stride, _idx, _rx, _eps_neg,            \
-                                           _n0, _n1, _n2, _nl3, 1u);                               \
-                    }                                                                              \
-                }                                                                                  \
-                                                                                                   \
-                if (__builtin_expect(_died == 0u, 1)) {                                            \
-                    uint32_t _cur_x0  = _rx.d[0];                                                  \
-                    uint32_t _cur_x1  = _rx.d[1];                                                  \
-                    uint32_t _cur_lo  = _cur_x0 & 0xfffffu;                                        \
-                    uint32_t _next_p1 = _cur_lo;                                                   \
-                    if (__builtin_expect((_hot.w & 0x600u) == 0u, 1)) {                            \
-                        uint32_t _old_lo = _old_x0 & 0xfffffu;                                     \
-                        bool _cur_lt_old = (_cur_x1 < _old_x1) ||                                  \
-                                           (_cur_x1 == _old_x1 && _cur_x0 < _old_x0);              \
-                        bool _trig_2     = ((_cur_lo == _p1_old) && _cur_lt_old) ||                \
-                                           (_cur_lo == _old_lo);                                   \
-                        _next_esc2 = _trig_2 ? 1u : 0u;                                            \
-                        _next_p1   = _old_lo;                                                      \
-                    }                                                                              \
-                                                                                                   \
-                    _next_mode = _mode;                                                            \
-                    if (__builtin_expect(_mode != KNG_MODE_NORM || do_rare != 0u, 0)) {            \
-                        _next_mode = step_canon_or_rare_cold(                                      \
-                            params.max_trail_ticks, w_meta, w_rare, dp_out, stride, _idx,          \
-                            _mode, _next_esc2, _cur_x0, _cur_x1, do_rare != 0u);                   \
-                    }                                                                              \
-                                                                                                   \
-                    if (__builtin_expect(_next_mode == KNG_MODE_DEAD, 0)) {                        \
-                        _died = 1u;                                                                \
-                    } else {                                                                       \
-                        store_hot128_ptr(_cur_hot, make_uint4(_n0, _n1, _n2,                       \
-                            kng_hot_pack_w(_nl3, _next_mode, _next_esc2, _eps_neg, _next_p1)));    \
-                    }                                                                              \
-                }                                                                                  \
-                                                                                                   \
-                if (__builtin_expect(_died != 0u, 0)) {                                            \
+                if (__builtin_expect(_sgn == 0, 0)) {                                              \
+                    loc_ovf++;                                                                     \
                     store_hot128_ptr(_cur_hot, kng_hot_dead_u4());                                 \
                 } else {                                                                           \
-                    _keep_next = 1u;                                                               \
+                    uint4 _jm = ld_jump_jm(_jt);                                                   \
+                    loc_tot++;                                                                     \
+                    if (__builtin_expect(_jt >= KNG_JUMP_COUNT, 0)) {                              \
+                        loc_eb += (_jt < KNG_HOT_JUMP_TOT) ? 1u : 0x10000u;                        \
+                    }                                                                              \
+                                                                                                   \
+                    uint32_t _raw_neg  = (_sgn < 0) ? 1u : 0u;                                     \
+                    uint32_t _eps_step = _eps_in ^ _raw_neg;                                       \
+                    uint32_t _smask    = 0u - _eps_in;                                             \
+                    uint32_t _x0 = _jm.x ^ _smask, _x1 = _jm.y ^ _smask;                           \
+                    uint32_t _x2 = _jm.z ^ _smask, _x3 = _jm.w ^ _smask;                           \
+                    uint32_t _n0, _n1, _n2, _n3;                                                   \
+                    asm(                                                                           \
+                        "{\n\t"                                                                    \
+                        ".reg .u32 _cf;\n\t"                                                       \
+                        "add.cc.u32  _cf, %12, 1;\n\t"                                             \
+                        "addc.cc.u32 %0,  %4,  %8;\n\t"                                            \
+                        "addc.cc.u32 %1,  %5,  %9;\n\t"                                            \
+                        "addc.cc.u32 %2,  %6,  %10;\n\t"                                           \
+                        "addc.u32    %3,  %7,  %11;\n\t"                                           \
+                        "}\n\t"                                                                    \
+                        : "=r"(_n0), "=r"(_n1), "=r"(_n2), "=r"(_n3)                               \
+                        : "r"(_hot.x), "r"(_hot.y), "r"(_hot.z), "r"(_l3_in),                      \
+                          "r"(_x0), "r"(_x1), "r"(_x2), "r"(_x3), "r"(_smask)                      \
+                    );                                                                             \
+                    uint32_t _nl3 = _n3 & KNG_HOT_LO7_MASK;                                        \
+                    int32_t  _cy  = ((int32_t)_n3) >> 7;                                           \
+                                                                                                   \
+                    uint32_t _jc = kng_wh_main_j(_rx.d[2], _rx.d[3]);                              \
+                    bool _bounced = (_mode != KNG_MODE_CANON_ESC) &&                               \
+                                    (_raw_neg == 1u) && (_jc == _jt) &&                            \
+                                    (_jt < KNG_JUMP_COUNT) &&                                      \
+                                    fe_lt_prenorm_dev(_wx, _rx);                                   \
+                                                                                                   \
+                    uint32_t _died = 0u;                                                           \
+                    if (__builtin_expect(!_bounced && _cy != 0, 0)) {                              \
+                        int32_t _nhi = w_shi32[_idx] + _cy;                                        \
+                        w_shi32[_idx] = _nhi;                                                      \
+                        if (__builtin_expect(_nhi >= (1 << 23) || _nhi <= -(1 << 23), 0)) {        \
+                            loc_ovf++;                                                             \
+                            _died = 1u;                                                            \
+                        }                                                                          \
+                    }                                                                              \
+                                                                                                   \
+                    if (__builtin_expect(_rx.d[5] <= any_dp_hi && _died == 0u, 0)) {               \
+                        int32_t _dp_cy = _bounced ? _cy : 0;                                       \
+                        if (dev_thresh_hit(_rx, params.dp_thresh_hi, params.dp_thresh_lo)) {       \
+                            if (emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32,    \
+                                             w_rare, dp_out, stride, _idx, _rx, _eps_step,         \
+                                             _n0, _n1, _n2, _nl3, _dp_cy, 0u)) {                   \
+                                _died = 1u;                                                        \
+                            }                                                                      \
+                        } else if (params.enable_micro_dp != 0u &&                                 \
+                                   dev_thresh_hit(_rx, params.micro_dp_hi, params.micro_dp_lo)) {  \
+                            (void)emit_dp_cold(params.sched_L, params.k_br_mask, w_meta, w_shi32,  \
+                                               w_rare, dp_out, stride, _idx, _rx, _eps_step,       \
+                                               _n0, _n1, _n2, _nl3, _dp_cy, 1u);                   \
+                        }                                                                          \
+                    }                                                                              \
+                                                                                                   \
+                    if (__builtin_expect(_bounced, 0)) {                                           \
+                        _rx  = _wx;                                                                \
+                        _n0  = _hot.x;                                                             \
+                        _n1  = _hot.y;                                                             \
+                        _n2  = _hot.z;                                                             \
+                        _nl3 = _l3_in;                                                             \
+                    }                                                                              \
+                    store_pts_wt_ptr(_cur_wx, _rx);                                                \
+                                                                                                   \
+                    if (__builtin_expect(_died == 0u, 1)) {                                        \
+                        uint32_t _step_neg_out, _eps_out, _esc_att_out;                            \
+                        if (__builtin_expect(_mode != KNG_MODE_CANON_ESC &&                        \
+                                             _raw_neg == 1u && _jc == _jt, 0)) {                   \
+                            if (_bounced) {                                                        \
+                                _eps_out      = _eps_in;                                           \
+                                _step_neg_out = 1u;                                                \
+                                _esc_att_out  = 1u;                                                \
+                                _j_next_out   = kng_wh_esc_j(_rx.d[0], _rx.d[1], 0u);              \
+                            } else {                                                               \
+                                _eps_out      = _eps_step;                                         \
+                                _step_neg_out = 1u;                                                \
+                                _j_next_out   = kng_wh_esc_j(_rx.d[0], _rx.d[1], _esc_att);        \
+                                _esc_att_out  = (_esc_att + 1u) & 3u;                              \
+                            }                                                                      \
+                        } else {                                                                   \
+                            _eps_out      = _eps_step;                                             \
+                            _step_neg_out = _raw_neg;                                              \
+                            _esc_att_out  = 0u;                                                    \
+                            _j_next_out   = _jc;                                                   \
+                        }                                                                          \
+                                                                                                   \
+                        uint32_t _next_mode = _mode;                                               \
+                        if (__builtin_expect(_mode != KNG_MODE_NORM || do_rare != 0u, 0)) {        \
+                            uint32_t _mj = step_canon_or_rare_cold(                                \
+                                params.max_trail_ticks, w_meta, w_rare, dp_out, stride, _idx,      \
+                                _mode, _j_next_out, _esc_att_out, _rx.d[0], _rx.d[1],              \
+                                do_rare != 0u);                                                    \
+                            _next_mode  = _mj & 0xFFu;                                             \
+                            _j_next_out = _mj >> 8u;                                               \
+                        }                                                                          \
+                                                                                                   \
+                        if (__builtin_expect(_next_mode == KNG_MODE_DEAD, 0)) {                    \
+                            _died = 1u;                                                            \
+                        } else {                                                                   \
+                            store_hot128_ptr(_cur_hot, make_uint4(_n0, _n1, _n2,                   \
+                                kng_hot_pack_w(_nl3, _next_mode, _step_neg_out, _eps_out,          \
+                                               _esc_att_out, _jt, _j_next_out)));                  \
+                        }                                                                          \
+                    }                                                                              \
+                                                                                                   \
+                    if (__builtin_expect(_died != 0u, 0)) {                                        \
+                        store_hot128_ptr(_cur_hot, kng_hot_dead_u4());                             \
+                    } else {                                                                       \
+                        _keep_next = 1u;                                                           \
+                    }                                                                              \
                 }                                                                                  \
             } else if (_alive != 0u) {                                                             \
                 loc_ovf++;                                                                         \
@@ -623,11 +634,7 @@ __device__ __forceinline__ void kng_onchip_store_smem_pref(
                                                                                                    \
             Fe256 _ndx;                                                                            \
             if (__builtin_expect(_keep_next != 0u, 1)) {                                           \
-                uint32_t _nj = (_rx.d[2] ^ (_rx.d[3] * 0x9e3779b9u)) & 511u;                       \
-                if (__builtin_expect(_next_mode == KNG_MODE_CANON_ESC || _next_esc2 != 0u, 0)) {   \
-                    _nj = compute_j_idx(_rx, _next_mode, _next_esc2, _idx);                        \
-                }                                                                                  \
-                _ndx = kng_onchip_sub_jx(_rx, ld_smem_jx(_nj));                                    \
+                _ndx = fe_sub_walk_dev(_rx, ld_jump_jx(_j_next_out));                              \
                 _ndx.d[0] |= (fe_is_zero_dev(_ndx) ? 1u : 0u);                                     \
             } else {                                                                               \
                 _ndx = fe_one_dev();                                                               \
@@ -722,17 +729,17 @@ void k_walk_m1_onchip(
         return;
     } else {
     constexpr uint32_t NUM_WARPS = BLOCK_THREADS / 32u;
-    __shared__ uint4    s_jx_lo[KNG_LUT_TOT];
-    __shared__ uint4    s_jx_hi[KNG_LUT_TOT];
-    __shared__ uint4    s_jy_lo[KNG_LUT_TOT];
-    __shared__ uint4    s_jy_hi[KNG_LUT_TOT];
-    __shared__ uint2    s_jm_lo[KNG_LUT_TOT];
-    __shared__ uint32_t s_jm_hi[KNG_LUT_TOT];
-    __shared__ uint8_t  s_jm3_br[32u];
+    /* Cache the 20 hot jumps (16 main + 4 esc = 1,600 B) in SMEM so static + 96 KiB dynamic SMEM
+     * (= 98,304 + 2,624 = 100,928 B <= 101,376 B) fits within Ada/Blackwell 99 KiB opt-in budget! */
+    __shared__ uint4 s_jx_lo[KNG_HOT_JUMP_TOT];
+    __shared__ uint4 s_jx_hi[KNG_HOT_JUMP_TOT];
+    __shared__ uint4 s_jy_lo[KNG_HOT_JUMP_TOT];
+    __shared__ uint4 s_jy_hi[KNG_HOT_JUMP_TOT];
+    __shared__ uint4 s_jm[KNG_HOT_JUMP_TOT];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    __shared__ Fe256    s_warp_roots[2u * NUM_WARPS];
+    __shared__ Fe256 s_warp_roots[2u * NUM_WARPS];
 #else
-    __shared__ Fe256    s_warp_roots[NUM_WARPS];
+    __shared__ Fe256 s_warp_roots[NUM_WARPS];
 #endif
     extern __shared__ uint4 s_dyn_pref[];
     (void)s_dyn_pref;
@@ -743,66 +750,51 @@ void k_walk_m1_onchip(
     const uint32_t n_threads_grid = gridDim.x * BLOCK_THREADS;
     const uint32_t idx_base       = blockIdx.x * BLOCK_THREADS + tid;
 
-    for (uint32_t k = tid; k < KNG_LUT_TOT; k += BLOCK_THREADS) {
+    for (uint32_t k = tid; k < KNG_HOT_JUMP_TOT; k += BLOCK_THREADS) {
         Fe256 lx, ly;
         U128  lm;
-        if (k < 512u) {
+        if (k < KNG_JUMP_COUNT) {
             lx = load_lut_fe(lut, (size_t)k * 8u);
             ly = load_lut_fe(lut, 4096u + (size_t)k * 8u);
             lm = load_lut_u128(lut, 8192u + (size_t)k * 4u);
-        } else if (k < 576u) {
-            uint32_t e = k - 512u;
+        } else {
+            uint32_t e = k - KNG_JUMP_COUNT;
             lx = load_lut_fe(lut, 10240u + (size_t)e * 8u);
             ly = load_lut_fe(lut, 10752u + (size_t)e * 8u);
             lm = load_lut_u128(lut, 11264u + (size_t)e * 4u);
-        } else {
-            uint32_t br = k - 576u;
-            lx = load_lut_fe(lut, 11520u + (size_t)br * 8u);
-            ly = load_lut_fe(lut, 11776u + (size_t)br * 8u);
-            lm = load_lut_u128(lut, 12032u + (size_t)br * 4u);
-            s_jm3_br[br] = (uint8_t)lm.w[3];
         }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-        Fe256 nlx = fe_neg256_sm61(lx);
-        Fe256 nly = fe_neg256_sm61(ly);
-        s_jx_lo[k] = make_uint4(nlx.d[0], nlx.d[1], nlx.d[2], nlx.d[3]);
-        s_jx_hi[k] = make_uint4(nlx.d[4], nlx.d[5], nlx.d[6], nlx.d[7]);
-        s_jy_lo[k] = make_uint4(nly.d[0], nly.d[1], nly.d[2], nly.d[3]);
-        s_jy_hi[k] = make_uint4(nly.d[4], nly.d[5], nly.d[6], nly.d[7]);
-#else
         s_jx_lo[k] = make_uint4(lx.d[0], lx.d[1], lx.d[2], lx.d[3]);
         s_jx_hi[k] = make_uint4(lx.d[4], lx.d[5], lx.d[6], lx.d[7]);
         s_jy_lo[k] = make_uint4(ly.d[0], ly.d[1], ly.d[2], ly.d[3]);
         s_jy_hi[k] = make_uint4(ly.d[4], ly.d[5], ly.d[6], ly.d[7]);
-#endif
-        s_jm_lo[k] = make_uint2(lm.w[0], lm.w[1]);
-        s_jm_hi[k] = lm.w[2];
+        s_jm[k]    = make_uint4(lm.w[0], lm.w[1], lm.w[2], lm.w[3]);
     }
     __syncthreads();
 
-    auto ld_smem_jx = [&](uint32_t j) -> Fe256 {
-        uint4 lo = s_jx_lo[j];
-        uint4 hi = s_jx_hi[j];
-        Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
-        return o;
-    };
-    auto ld_smem_jy = [&](uint32_t j) -> Fe256 {
-        uint4 lo = s_jy_lo[j];
-        uint4 hi = s_jy_hi[j];
-        Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
-        return o;
-    };
-    auto compute_j_idx = [&](const Fe256 &x, uint32_t mode, uint32_t esc2, uint32_t idx) -> uint32_t {
-        uint32_t j = (x.d[2] ^ (x.d[3] * 0x9e3779b9u)) & 511u;
-        if (__builtin_expect(mode == KNG_MODE_CANON_ESC || esc2 != 0u, 0)) {
-            if (mode == KNG_MODE_CANON_ESC) {
-                uint32_t reentry = (w_rare[(size_t)stride + idx].x >> 16u) & 31u;
-                j = 576u + (((x.d[0] ^ (x.d[1] * 0x2545f491u)) + reentry) & 31u);
-            } else {
-                j = 512u + ((x.d[0] ^ (x.d[1] * 0x9e3779b9u)) & 63u);
-            }
+    auto ld_jump_jx = [&](uint32_t j) -> Fe256 {
+        if (__builtin_expect(j < KNG_HOT_JUMP_TOT, 1)) {
+            uint4 lo = s_jx_lo[j];
+            uint4 hi = s_jx_hi[j];
+            Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
+            return o;
         }
-        return j;
+        return load_lut_fe(lut, 11520u + (size_t)(j - KNG_HOT_JUMP_TOT) * 8u);
+    };
+    auto ld_jump_jy = [&](uint32_t j) -> Fe256 {
+        if (__builtin_expect(j < KNG_HOT_JUMP_TOT, 1)) {
+            uint4 lo = s_jy_lo[j];
+            uint4 hi = s_jy_hi[j];
+            Fe256 o = {{ lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w }};
+            return o;
+        }
+        return load_lut_fe(lut, 11776u + (size_t)(j - KNG_HOT_JUMP_TOT) * 8u);
+    };
+    auto ld_jump_jm = [&](uint32_t j) -> uint4 {
+        if (__builtin_expect(j < KNG_HOT_JUMP_TOT, 1)) {
+            return s_jm[j];
+        }
+        U128 lm = load_lut_u128(lut, 12032u + (size_t)(j - KNG_HOT_JUMP_TOT) * 4u);
+        return make_uint4(lm.w[0], lm.w[1], lm.w[2], lm.w[3]);
     };
 
     uint32_t loc_tot = 0u;
@@ -901,8 +893,8 @@ void k_walk_m1_onchip(
             uint32_t mode = kng_hot_mode(hw);
             Fe256 dx = fe_one_dev();
             if (__builtin_expect(mode != KNG_MODE_DEAD, 1)) {
-                uint32_t j = compute_j_idx(wx, mode, kng_hot_esc2(hw), idx);
-                dx = kng_onchip_sub_jx(wx, ld_smem_jx(j));
+                uint32_t jt = kng_hot_j_next(hw);
+                dx = fe_sub_walk_dev(wx, ld_jump_jx(jt));
                 if (fe_is_zero_dev(dx)) dx = fe_one_dev();
             }
             if (b == 0u) {

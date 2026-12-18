@@ -1358,9 +1358,8 @@ __device__ __forceinline__ void dev_sha256_pub33_to_le8(
     uint32_t _t1 = ((H) + (KW)) + _ch + _S1; \
     uint32_t _S0 = dev_lop3<0x96u>(dev_rotr32((A), 2u), dev_rotr32((A), 13u), dev_rotr32((A), 22u)); \
     uint32_t _mj = dev_lop3<0xE8u>((A), (B), (C)); \
-    uint32_t _t2 = _S0 + _mj; \
     (D) += _t1; \
-    (H) = _t1 + _t2; \
+    (H) = _t1 + _S0 + _mj; \
 } while (0)
 
     /* Rounds 1..8: scalar w1..w8 */
@@ -1527,12 +1526,10 @@ __device__ __forceinline__ void dev_sha256_pair_pub33_to_le8(
     uint32_t _S0_1 = dev_lop3<0x96u>(dev_rotr32((A1), 2u), dev_rotr32((A1), 13u), dev_rotr32((A1), 22u)); \
     uint32_t _mj0  = dev_lop3<0xE8u>((A0), (B0), (C0)); \
     uint32_t _mj1  = dev_lop3<0xE8u>((A1), (B1), (C1)); \
-    uint32_t _t2_0 = _S0_0 + _mj0; \
-    uint32_t _t2_1 = _S0_1 + _mj1; \
     (D0) += _t1_0; \
     (D1) += _t1_1; \
-    (H0)  = _t1_0 + _t2_0; \
-    (H1)  = _t1_1 + _t2_1; \
+    (H0)  = _t1_0 + _S0_0 + _mj0; \
+    (H1)  = _t1_1 + _S0_1 + _mj1; \
 } while (0)
 #define DEV_SHA_F2(A0, B0, C0, D0, E0, F0, G0, H0, A1, B1, C1, D1, E1, F1, G1, H1, i, i1, i9, i14, K) do { \
     w0_##i += DEV_SHA_S0(w0_##i1) + w0_##i9 + DEV_SHA_S1(w0_##i14); \
@@ -1656,18 +1653,33 @@ __device__ __forceinline__ void dev_sha256_pair_pub33_to_le8(
     (a) = (e); (e) = (d); (d) = dev_rotl32((c), 10u); (c) = (b); (b) = _t; \
 } while (0)
 
+#define DEV_RMD_RK_NOROT10(F, a, b, c, d, e, ck, s) do { \
+    uint32_t _t = dev_rotl32(((a) + (ck)) + F((b),(c),(d)), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = (c); (c) = (b); (b) = _t; \
+} while (0)
+
 #define DEV_RMD_RX(F, a, b, c, d, e, xv, s) do { \
     uint32_t _t = dev_rotl32(((a) + (xv)) + F((b),(c),(d)), (s)) + (e); \
     (a) = (e); (e) = (d); (d) = dev_rotl32((c), 10u); (c) = (b); (b) = _t; \
 } while (0)
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 #define DEV_RMD_RXK(F, a, b, c, d, e, xv, k, s) do { \
-    uint32_t _t = dev_rotl32((((a) + (k)) + (xv)) + F((b),(c),(d)), (s)) + (e); \
+    uint32_t _axk = ((a) + (k)) + (xv); \
+    uint32_t _t   = dev_rotl32(_axk + F((b),(c),(d)), (s)) + (e); \
     (a) = (e); (e) = (d); (d) = dev_rotl32((c), 10u); (c) = (b); (b) = _t; \
 } while (0)
+#else
+/* Turing+ IADD3: group the 3 register operands ((a) + (xv) + F) into 1 IADD3 + 1 immediate IADD */
+#define DEV_RMD_RXK(F, a, b, c, d, e, xv, k, s) do { \
+    uint32_t _t = dev_rotl32((((a) + (xv) + F((b),(c),(d))) + (k)), (s)) + (e); \
+    (a) = (e); (e) = (d); (d) = dev_rotl32((c), 10u); (c) = (b); (b) = _t; \
+} while (0)
+#endif
 
 #define RMD_OP_0( a, b, c, d, e, XP, F, XI, K, S) DEV_RMD_R0 (DEV_RMD_##F, a, b, c, d, e, S)
 #define RMD_OP_K( a, b, c, d, e, XP, F, XI, K, S) DEV_RMD_RK (DEV_RMD_##F, a, b, c, d, e, K, S)
+#define RMD_OP_KN(a, b, c, d, e, XP, F, XI, K, S) DEV_RMD_RK_NOROT10(DEV_RMD_##F, a, b, c, d, e, K, S)
 #define RMD_OP_X( a, b, c, d, e, XP, F, XI, K, S) DEV_RMD_RX (DEV_RMD_##F, a, b, c, d, e, XP##XI, S)
 #define RMD_OP_XK(a, b, c, d, e, XP, F, XI, K, S) DEV_RMD_RXK(DEV_RMD_##F, a, b, c, d, e, XP##XI, K, S)
 
@@ -1745,8 +1757,8 @@ __device__ __forceinline__ void dev_sha256_pair_pub33_to_le8(
     /* 72 */ STEP_2(K,  F4, 0, 0xa953fe4eu,  5u, X,  F0, 6, 0u,          8u); \
     /* 73 */ STEP_2(XK, F4, 1, 0xa953fd4eu, 12u, X,  F0, 2, 0u,         13u); \
     /* 74 */ STEP_2(XK, F4, 3, 0xa953fd4eu, 13u, 0,  F0, 0, 0u,          6u); \
-    /* 75 */ STEP_2(K,  F4, 0, 0xa953fdceu, 14u, K,  F0, 0, 0x00000100u,  5u); \
-    /* 76 */ STEP_L76(K, F4, 0, 0xa953fd4eu, 11u); \
+    /* 75 */ STEP_2(K,  F4, 0, 0xa953fdceu, 14u, KN, F0, 0, 0x00000100u,  5u); \
+    /* 76 */ STEP_L76(KN, F4, 0, 0xa953fd4eu, 11u); \
 } while (0)
 
 __device__ __forceinline__ bool dev_ripemd160_finish_le8(
@@ -1754,7 +1766,9 @@ __device__ __forceinline__ bool dev_ripemd160_finish_le8(
     uint32_t ar, uint32_t br, uint32_t cr, uint32_t dr, uint32_t er,
     uint32_t x_0, uint32_t x_3, uint32_t x_6
 ) {
-    /* Deferred 3 Left steps (77..79) + 4 Right steps (76..79) on 2^-32 pass path */
+    /* Complete deferred dl/dr rotl10 + 3 Left steps (77..79) + 4 Right steps (76..79) on 2^-32 pass path */
+    dl = dev_rotl32(dl, 10u);
+    dr = dev_rotl32(dr, 10u);
     DEV_RMD_RXK(DEV_RMD_F4, al, bl, cl, dl, el, x_6, 0xa953fd4eu,  8u);
     DEV_RMD_RK (DEV_RMD_F4, al, bl, cl, dl, el,      0xa953fd4eu,  5u);
     DEV_RMD_RK (DEV_RMD_F4, al, bl, cl, dl, el,      0xa953fd4eu,  6u);
@@ -1875,10 +1889,12 @@ __device__ __forceinline__ uint32_t dev_ripemd160_match_pair_le8(
 #undef DEV_RMD_STEPS_2_TO_76
 #undef RMD_OP_0
 #undef RMD_OP_K
+#undef RMD_OP_KN
 #undef RMD_OP_X
 #undef RMD_OP_XK
 #undef DEV_RMD_R0
 #undef DEV_RMD_RK
+#undef DEV_RMD_RK_NOROT10
 #undef DEV_RMD_RX
 #undef DEV_RMD_RXK
 #undef DEV_RMD_F0
@@ -2150,10 +2166,9 @@ __device__ __forceinline__ void p71_unwind_and_check_pair_sm75(
     const int j1 = j0 + 1;
     P71Fe256 gx0 = c_Gx[j0];
     P71Fe256 gx1 = c_Gx[j1];
+    /* Both c_Gx[j] and px are strictly canonical in [0, p-1], so p71_fe_sub is already in [0, p-1]! */
     P71Fe256 dx0 = p71_fe_sub(gx0, px);
     P71Fe256 dx1 = p71_fe_sub(gx1, px);
-    p71_fe_norm_inplace(dx0);
-    p71_fe_norm_inplace(dx1);
     bool z0 = p71_fe_is_zero(dx0);
     bool z1 = p71_fe_is_zero(dx1);
     P71Fe256 inv0, inv1;
@@ -2208,6 +2223,7 @@ void k_p71_scan_fanout(
 
     P71Fe256 px = lane_active ? d_anchors[tid].x : c_p0_x;
     P71Fe256 py = lane_active ? d_anchors[tid].y : c_p0_y;
+    p71_fe_norm_inplace(px);
     p71_fe_norm_inplace(py);
     uint32_t steps_done = 0u;
 
@@ -2362,6 +2378,7 @@ void k_p71_scan_fanout(
 
     P71Fe256 px = lane_active ? d_anchors[tid].x : c_p0_x;
     P71Fe256 py = lane_active ? d_anchors[tid].y : c_p0_y;
+    p71_fe_norm_inplace(px);
     p71_fe_norm_inplace(py);
     uint32_t steps_done = 0u;
 
@@ -2379,7 +2396,6 @@ void k_p71_scan_fanout(
          *    eliding b=0 (pref_0 = c_step_x - px) so M=48 (97 keys/step) fits in
          *    28.1 KiB SMEM/CTA (2 blocks/SM on 64 KiB Turing/Ampere+). */
         P71Fe256 acc = p71_fe_sub(c_step_x, px);
-        p71_fe_norm_inplace(acc);
         if (__builtin_expect(p71_fe_is_zero(acc), 0)) acc = p71_fe_one();
 
         #pragma unroll
@@ -2414,7 +2430,6 @@ void k_p71_scan_fanout(
                 }
             } else {
                 pref_b = p71_fe_sub(c_step_x, px);
-                p71_fe_norm_inplace(pref_b);
                 if (__builtin_expect(p71_fe_is_zero(pref_b), 0)) pref_b = p71_fe_one();
             }
 
