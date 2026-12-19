@@ -30,7 +30,7 @@ typedef struct {
     bool                    open_browser;       /* launch <webui_url>/#bridge=<port>:<token> on startup */
     char                    webui_url[256];     /* default "https://btcroo.io" */
     char                    pinned_address[128]; /* non-empty ONLY if user passed --address explicitly on CLI */
-    char                    backend_name[16];   /* "auto", "cuda", "metal", "cpu", or "vulkan" */
+    char                    backend_name[32];   /* "auto", "cuda", "metal", "cpu", or "vulkan" */
     const kng_gpu_vtable_t *vt;                 /* resolved backend vtable (decouples bridge from CUDA stub) */
     uint32_t                device_index;       /* default 0 */
     uint32_t                req_walkers;        /* 0 = auto */
