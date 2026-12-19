@@ -1,6 +1,6 @@
-# BTCroo Native CUDA Client
+# BTCroo Native Client (CUDA, Apple Silicon Metal & WebUI Bridge)
 
-Open-source Linux `x86_64` NVIDIA CUDA solver for **BTCroo** — a collaborative Pollard Kangaroo pool targeting **Bitcoin Puzzle #140** (`14 BTC`, address `1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo`).
+Open-source native GPU/CPU solver for **BTCroo** — a collaborative Pollard Kangaroo pool targeting **Bitcoin Puzzle #140** (`14 BTC`, address `1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo`). Runs standalone from the terminal or pairs locally (`127.0.0.1`) with **[btcroo.io](https://btcroo.io)** via `--webui-bridge` so the browser UI drives full bare-metal CUDA or Apple Silicon Metal throughput.
 
 > **Want to start immediately without installing anything, or hit an issue on your system?**
 > Use the browser WebGPU solver at **[btcroo.io](https://btcroo.io)**, or report bugs on **[GitHub Issues](https://github.com/btcroo-io/btcroo-native/issues)**.
@@ -9,25 +9,55 @@ Open-source Linux `x86_64` NVIDIA CUDA solver for **BTCroo** — a collaborative
 
 ## Requirements
 
-- **OS:** Linux `x86_64` with `GLIBC 2.34+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.)
-- **GPU:** NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`) with a current NVIDIA driver
-- **Dependencies:** Standard `libcurl.so.4` (loaded dynamically at runtime; preinstalled on most Linux systems)
-- **Windows / macOS / AMD:** Not packaged here yet — use the browser solver at **[btcroo.io](https://btcroo.io)**
+- **Linux `x86_64`:** `GLIBC 2.34+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.) with an NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`), or multi-core `x86_64` CPU (`--cpu`). Uses standard `libcurl.so.4` at runtime for standalone pool mode (zero `libcurl` needed in `--webui-bridge` mode).
+- **macOS `arm64` (Apple Silicon):** macOS 13+ on M1 / M2 / M3 / M4 / Pro / Max / Ultra GPUs via native Metal (`--backend metal`, selected automatically) or multi-core ARM64 CPU (`--cpu`).
+- **Windows / AMD:** Use the zero-install browser WebGPU solver at **[btcroo.io](https://btcroo.io)** (or compile from source with `--cpu`).
 
 ---
 
-## Quick Start
+## WebUI Local Native Accelerator Bridge (`--webui-bridge`)
+
+Keep **100% of the [btcroo.io](https://btcroo.io) WebUI** (live speed, power limit controls, IndexedDB trail backup, and in-browser Ed25519 signed receipts) while running bare-metal NVIDIA CUDA or Apple Silicon Metal locally over authenticated `127.0.0.1`:
+
+### macOS Apple Silicon (`arm64` Metal GPU)
+
+```bash
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
+curl -fLO "$BASE/btcroo-native-v0.5.0-macos-arm64.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf btcroo-native-v0.5.0-macos-arm64.tar.gz
+cd btcroo-native-v0.5.0-macos-arm64 && ./btcroo-native --webui-bridge --open
+```
+
+### Linux `x86_64` (NVIDIA CUDA / CPU)
+
+```bash
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
+curl -fLO "$BASE/btcroo-native-v0.5.0-linux-x86_64.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep linux-x86_64 SHA256SUMS.txt | sha256sum -c - && tar -xzf btcroo-native-v0.5.0-linux-x86_64.tar.gz
+cd btcroo-native-v0.5.0-linux-x86_64 && ./btcroo-native --webui-bridge --open
+```
+
+- **How pairing works:** `--webui-bridge` binds strictly to `127.0.0.1:44240` (override with `--bridge-port <1024..65535>`), stores a 256-bit CSPRNG secret in `~/.btcroo/bridge_token` (`chmod 0600`), and prints a 1-click pairing URL (`https://btcroo.io/#bridge=44240:<token>`). Passing `--open` launches your default browser directly; `btcroo.io` saves the pairing locally and strips `#bridge=...` from the address bar immediately. You can also paste `44240:<token>` into **Pair local solver** on `btcroo.io`.
+- **Browser Local Network Access prompt (Brave / Chromium):** The first time `btcroo.io` connects to `127.0.0.1`, Brave/Chrome asks for permission to access local network/loopback devices — click **Allow**.
+- **Optional payout pinning & auto-stop:** Pass `--address YOUR_BTC_ADDRESS` with `--webui-bridge` to pin the allowed payout address on the daemon. Closing the `btcroo.io` tab automatically saves a local checkpoint in `~/.btcroo/` and stops GPU work within 8 seconds.
+
+---
+
+## Standalone CLI Quick Start
 
 The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — no extra data files are needed.
 
 ### 1. Download and verify the latest release
 
 ```bash
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.4.0/btcroo-native-v0.4.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/btcroo-io/btcroo-native/releases/download/v0.4.0/SHA256SUMS.txt
-sha256sum -c SHA256SUMS.txt
-tar -xzf btcroo-native-v0.4.0-linux-x86_64.tar.gz
-cd btcroo-native-v0.4.0-linux-x86_64
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
+curl -fLO "$BASE/btcroo-native-v0.5.0-linux-x86_64.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep linux-x86_64 SHA256SUMS.txt | sha256sum -c -
+tar -xzf btcroo-native-v0.5.0-linux-x86_64.tar.gz
+cd btcroo-native-v0.5.0-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*
@@ -162,13 +192,17 @@ Measured on the portable 9-architecture CUDA 12.8 fatbin (`sm_61..sm_120`) with 
 # 1. Host parity & safety tests (Linux/macOS, no GPU required):
 make verify
 
-# 2. Multi-architecture CUDA fatbin (CUDA 12.8+: sm_61..sm_120 + compute_120 PTX):
+# 2. macOS Apple Silicon Metal + CPU binary (`btcroo-native`):
+make host
+./btcroo-native --backend metal --gpu-verify
+
+# 3. Multi-architecture CUDA fatbin (CUDA 12.8+: sm_61..sm_120 + compute_120 PTX):
 make cuda-fatbin
 
-# 3. Single-architecture build (example: RTX 4090 sm_89 or RTX 5090 sm_120):
+# 4. Single-architecture CUDA build (example: RTX 4090 sm_89 or RTX 5090 sm_120):
 make cuda ARCH=sm_89
 
-# 4. Portable Linux x86_64 release tarball + SHA256SUMS.txt (via Docker):
+# 5. Portable Linux x86_64 release tarball + SHA256SUMS.txt (via Docker):
 ./scripts/build_release_linux.sh
 ```
 
