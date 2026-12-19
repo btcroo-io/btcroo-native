@@ -204,6 +204,12 @@ static kng_nvml_api_t *nvml_try_load(void) {
     return api;
 }
 
+static bool wd_is_non_nvidia_host_managed(const char *pci_bus_id) {
+    if (!pci_bus_id || !pci_bus_id[0]) return false;
+    return strncmp(pci_bus_id, "apple-uma:", 10) == 0 ||
+           strncmp(pci_bus_id, "cpu", 3) == 0;
+}
+
 /* ==================== Lifecycle ==================== */
 
 bool kng_watchdog_init(
@@ -243,8 +249,10 @@ bool kng_watchdog_init(
         snprintf(wd->pci_bus_id, sizeof(wd->pci_bus_id), "%s", pci_bus_id);
     }
 
-    /* Skip dlopen("libnvidia-ml.so.1") and /dev/nvidiactl ioctls when no physical GPU is bound */
-    kng_nvml_api_t *api = ((pci_bus_id && pci_bus_id[0]) || fallback_nvml_index >= 0)
+    bool host_managed = wd_is_non_nvidia_host_managed(wd->pci_bus_id);
+
+    /* Skip dlopen("libnvidia-ml.so.1") and /dev/nvidiactl ioctls when no physical NVIDIA GPU is bound */
+    kng_nvml_api_t *api = (!host_managed && ((pci_bus_id && pci_bus_id[0]) || fallback_nvml_index >= 0))
         ? nvml_try_load() : NULL;
     if (api) {
         nvmlDevice_t dev = NULL;
@@ -274,7 +282,7 @@ bool kng_watchdog_init(
         }
     }
 
-    if (wd->nvml_loaded) {
+    if (wd->nvml_loaded || host_managed) {
         wd->current_duty = wd->profile.max_duty;
     } else {
         wd->current_duty = (wd->profile.max_duty < KNG_FAILSAFE_DUTY_CAP)
@@ -462,7 +470,9 @@ kng_watchdog_action_t kng_watchdog_step(
             return wd->last_action;
         }
         double cap = wd->profile.max_duty;
-        if (cap > KNG_FAILSAFE_DUTY_CAP) cap = KNG_FAILSAFE_DUTY_CAP;
+        if (!wd_is_non_nvidia_host_managed(wd->pci_bus_id) && cap > KNG_FAILSAFE_DUTY_CAP) {
+            cap = KNG_FAILSAFE_DUTY_CAP;
+        }
         wd->current_duty = cap;
         wd->pi_integral  = 0.0;
         wd->last_action  = KNG_WD_RUN;

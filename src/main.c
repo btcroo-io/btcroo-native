@@ -14,6 +14,7 @@
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include "supervisor.h"
+#include "webui_bridge.h"
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
@@ -61,10 +62,12 @@ static void kng_enable_lazy_cuda_module_loading(void) {
  * ============================================================================ */
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile int g_bridge_stop = 0;
 
 static void handle_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
+    g_bridge_stop = 1;
 }
 
 #if defined(_WIN32)
@@ -158,6 +161,12 @@ typedef struct {
     bool                    selftest;
     bool                    gpu_verify;
     bool                    list_devices;
+    bool                    address_explicit;
+    bool                    webui_bridge;
+    uint16_t                bridge_port;
+    bool                    allow_dev_origin;
+    char                    webui_url[256];
+    bool                    open_browser;
 } cli_opts_t;
 
 static void print_usage(const char *prog) {
@@ -176,8 +185,13 @@ static void print_usage(const char *prog) {
         "  --max-temp <C>        Lower thermal hard-pause ceiling (55..84, capped by profile)\n"
         "  --allow-battery       Allow running on laptop battery power\n"
         "  --ignore-fan-zero     Ignore 0-RPM fan fault (for water-cooled/passive GPUs; thermal cap stays active)\n"
-        "  --backend <name>      Compute backend: cuda (default) | cpu | vulkan\n"
+        "  --backend <name>      Compute backend: auto (default) | cuda | metal | cpu | vulkan\n"
         "  --cpu                 Shorthand for --backend cpu (multi-threaded CPU Kangaroo)\n"
+        "  --webui-bridge        Run local loopback HTTP/SSE bridge for btcroo.io web console\n"
+        "  --bridge-port <port>  Loopback bridge port (default: %u, range 1024..65535)\n"
+        "  --allow-dev-origin    Allow http://127.0.0.1:<port> and http://localhost:<port> origins\n"
+        "  --webui-url <url>     Pairing web console URL (default: https://btcroo.io)\n"
+        "  --open                Open pairing URL in default browser on bridge startup\n"
         "  --threads <T>         CPU worker thread count for --backend cpu / --wormhole-bench\n"
         "  --device <idx>        Single GPU index (default: 0)\n"
         "  --device-name <str>   Select single GPU by substring match (e.g. \"2070\")\n"
@@ -201,7 +215,7 @@ static void print_usage(const char *prog) {
         "  --gpu-verify          Verify GPU/CPU walk vs independent host secp256k1 & DP oracle\n"
         "  -V, --version         Print client version and exit\n"
         "  -h, --help            Show this help message (use --puzzle 71 --help or glv6 --help for mode options)\n",
-        KNG_NATIVE_CLIENT_VERSION, prog, prog, prog, KNG_MAX_GPU_WALKERS, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
+        KNG_NATIVE_CLIENT_VERSION, prog, prog, prog, KNG_BRIDGE_DEFAULT_PORT, KNG_MAX_GPU_WALKERS, KNG_DEFAULT_POOL_URL, KNG_SCHEDULE_FILENAME
     );
 }
 
@@ -292,15 +306,13 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     o->schedule_path[0]  = '\0';
     snprintf(o->checkpoint_path, sizeof(o->checkpoint_path), "checkpoint.bin");
     snprintf(o->receipts_path, sizeof(o->receipts_path), "receipts.jsonl");
-#ifdef KNG_ENABLE_CUDA
-    snprintf(o->backend_name, sizeof(o->backend_name), "cuda");
-#else
-    snprintf(o->backend_name, sizeof(o->backend_name), "cpu");
-#endif
+    snprintf(o->backend_name, sizeof(o->backend_name), "auto");
     o->device_index      = -1;
     o->profile_id        = KNG_PROFILE_BALANCED;
     o->ckpt_interval_sec = 600u;
     o->bench_seconds     = 15u;
+    o->bridge_port       = KNG_BRIDGE_DEFAULT_PORT;
+    snprintf(o->webui_url, sizeof(o->webui_url), "https://btcroo.io");
 
     int start_i = 1;
     if (argc > 1 && (strcmp(argv[1], "p140") == 0 || strcmp(argv[1], "puzzle140") == 0)) {
@@ -323,6 +335,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             }
         } else if (strcmp(arg, "--address") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->address, sizeof(o->address), argv[++i], "--address")) return false;
+            o->address_explicit = true;
         } else if (strcmp(arg, "--pool") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->pool_url, sizeof(o->pool_url), argv[++i], "--pool")) return false;
         } else if (strcmp(arg, "--allow-insecure-http") == 0) {
@@ -348,12 +361,30 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             o->receipts_explicit = true;
         } else if (strcmp(arg, "--backend") == 0 && i + 1 < argc) {
             if (!copy_cli_str(o->backend_name, sizeof(o->backend_name), argv[++i], "--backend")) return false;
-            if (strcmp(o->backend_name, "cuda") != 0 &&
+            if (strcmp(o->backend_name, "auto") != 0 &&
+                strcmp(o->backend_name, "cuda") != 0 &&
+                strcmp(o->backend_name, "metal") != 0 &&
                 strcmp(o->backend_name, "cpu") != 0 &&
                 strcmp(o->backend_name, "vulkan") != 0) {
-                fprintf(stderr, "Unknown --backend \"%s\" (expected cuda|cpu|vulkan)\n", o->backend_name);
+                fprintf(stderr, "Unknown --backend \"%s\" (expected auto|cuda|metal|cpu|vulkan)\n", o->backend_name);
                 return false;
             }
+        } else if (strcmp(arg, "--webui-bridge") == 0) {
+            o->webui_bridge = true;
+        } else if (strcmp(arg, "--bridge-port") == 0 && i + 1 < argc) {
+            uint32_t bp = 0u;
+            if (!parse_strict_u32(argv[++i], 1024u, 65535u, "--bridge-port", &bp)) return false;
+            o->bridge_port = (uint16_t)bp;
+        } else if (strcmp(arg, "--allow-dev-origin") == 0) {
+            o->allow_dev_origin = true;
+        } else if (strcmp(arg, "--webui-url") == 0 && i + 1 < argc) {
+            if (!copy_cli_str(o->webui_url, sizeof(o->webui_url), argv[++i], "--webui-url")) return false;
+            size_t ulen = strlen(o->webui_url);
+            while (ulen > 1u && o->webui_url[ulen - 1u] == '/') {
+                o->webui_url[--ulen] = '\0';
+            }
+        } else if (strcmp(arg, "--open") == 0) {
+            o->open_browser = true;
         } else if (strcmp(arg, "--cpu") == 0) {
             snprintf(o->backend_name, sizeof(o->backend_name), "cpu");
         } else if (strcmp(arg, "--threads") == 0 && i + 1 < argc) {
@@ -416,6 +447,21 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             o->list_devices = true;
         } else {
             fprintf(stderr, "Unknown or incomplete argument: %s\n", arg);
+            return false;
+        }
+    }
+
+    if (o->webui_bridge) {
+        bool is_https = (strncmp(o->webui_url, "https://", 8u) == 0);
+        bool is_dev_ip = (strncmp(o->webui_url, "http://127.0.0.1", 16u) == 0) &&
+            (o->webui_url[16] == '\0' || o->webui_url[16] == ':' || o->webui_url[16] == '/');
+        bool is_dev_lh = (strncmp(o->webui_url, "http://localhost", 16u) == 0) &&
+            (o->webui_url[16] == '\0' || o->webui_url[16] == ':' || o->webui_url[16] == '/');
+        bool is_dev_http = o->allow_dev_origin && (is_dev_ip || is_dev_lh);
+        if (!is_https && !is_dev_http) {
+            fprintf(stderr,
+                    "Invalid --webui-url \"%s\": must use https:// (or http://127.0.0.1 / http://localhost with --allow-dev-origin)\n",
+                    o->webui_url);
             return false;
         }
     }
@@ -1197,11 +1243,25 @@ int main(int argc, char **argv) {
         return kng_run_wormhole_cuda_bench(opts.bench_seconds, opts.device_index, opts.device_name);
     }
 
-    const kng_gpu_vtable_t *vt = (strcmp(opts.backend_name, "vulkan") == 0)
-        ? kng_vulkan_amd_backend_vtable()
-        : (strcmp(opts.backend_name, "cpu") == 0)
-            ? kng_cpu_backend_vtable()
-            : kng_cuda_backend_vtable();
+    const kng_gpu_vtable_t *vt = NULL;
+    if (strcmp(opts.backend_name, "cuda") == 0) {
+        vt = kng_cuda_backend_vtable();
+    } else if (strcmp(opts.backend_name, "metal") == 0) {
+        vt = kng_metal_backend_vtable();
+    } else if (strcmp(opts.backend_name, "vulkan") == 0) {
+        vt = kng_vulkan_amd_backend_vtable();
+    } else if (strcmp(opts.backend_name, "cpu") == 0) {
+        vt = kng_cpu_backend_vtable();
+    } else {
+        kng_gpu_device_info_t probe[1];
+        if (kng_cuda_backend_vtable()->list_devices(probe, 1) > 0) {
+            vt = kng_cuda_backend_vtable();
+        } else if (kng_metal_backend_vtable()->list_devices(probe, 1) > 0) {
+            vt = kng_metal_backend_vtable();
+        } else {
+            vt = kng_cpu_backend_vtable();
+        }
+    }
 
     if (opts.list_devices) {
         kng_gpu_device_info_t devs[16];
@@ -1215,6 +1275,35 @@ int main(int argc, char **argv) {
                    devs[i].pci_bus_id, devs[i].recommended_walkers);
         }
         return 0;
+    }
+
+    if (opts.webui_bridge) {
+        char norm_addr[128] = "";
+        if (opts.address_explicit &&
+            !kng_btc_address_normalize(norm_addr, sizeof(norm_addr), opts.address)) {
+            fprintf(stderr,
+                    "[error] Invalid Bitcoin mainnet payout address for --address: \"%s\"\n",
+                    opts.address);
+            return 2;
+        }
+        signal(SIGINT, handle_signal);
+        signal(SIGTERM, handle_signal);
+        kng_bridge_config_t bcfg;
+        memset(&bcfg, 0, sizeof(bcfg));
+        bcfg.port               = opts.bridge_port;
+        bcfg.allow_dev_origin   = opts.allow_dev_origin;
+        bcfg.open_browser       = opts.open_browser;
+        snprintf(bcfg.webui_url, sizeof(bcfg.webui_url), "%s", opts.webui_url);
+        if (opts.address_explicit) {
+            snprintf(bcfg.pinned_address, sizeof(bcfg.pinned_address), "%s", norm_addr);
+        }
+        snprintf(bcfg.backend_name, sizeof(bcfg.backend_name), "%s", opts.backend_name);
+        bcfg.vt                 = vt;
+        bcfg.device_index       = (opts.device_index >= 0) ? (uint32_t)opts.device_index : 0u;
+        bcfg.req_walkers        = opts.num_walkers;
+        bcfg.deadman_timeout_ms = KNG_BRIDGE_DEADMAN_DEFAULT_MS;
+        bcfg.stop_flag          = &g_bridge_stop;
+        return kng_bridge_run(&bcfg);
     }
 
     /* Validate & normalize Bitcoin payout address BEFORE touching GPU, supervisor, or pool! */

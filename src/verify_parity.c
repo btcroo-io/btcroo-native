@@ -14,6 +14,7 @@
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include "supervisor.h"
+#include "webui_bridge.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -31,7 +32,12 @@ static double bench_monotonic_ms(void) {
     return ((double)now.QuadPart * 1000.0) / (double)freq.QuadPart;
 }
 #else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <pthread.h>
+#  include <sys/socket.h>
 #  include <sys/stat.h>
+#  include <sys/time.h>
 #  include <time.h>
 #  include <unistd.h>
 static double bench_monotonic_ms(void) {
@@ -4042,6 +4048,368 @@ static int test_glv6_engine_and_twist_rejection(void) {
     return 0;
 }
 
+#if !defined(_WIN32)
+typedef struct {
+    kng_bridge_config_t cfg;
+    int                 rc;
+} wb_test_srv_arg_t;
+
+static void *wb_test_srv_thread(void *arg) {
+    wb_test_srv_arg_t *a = (wb_test_srv_arg_t *)arg;
+    a->rc = kng_bridge_run(&a->cfg);
+    return NULL;
+}
+
+static int wb_http_connect(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+static int wb_http_send_and_read(uint16_t port, const char *req, char *resp, size_t resp_cap) {
+    int fd = wb_http_connect(port);
+    if (fd < 0) return -1;
+    size_t rlen = strlen(req);
+    size_t sent = 0u;
+    while (sent < rlen) {
+        ssize_t w = send(fd, req + sent, rlen - sent, 0);
+        if (w <= 0) { close(fd); return -1; }
+        sent += (size_t)w;
+    }
+    size_t got = 0u;
+    while (got + 1u < resp_cap) {
+        ssize_t r = recv(fd, resp + got, resp_cap - 1u - got, 0);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    resp[got] = '\0';
+    close(fd);
+    int code = 0;
+    (void)sscanf(resp, "HTTP/1.1 %d", &code);
+    return code;
+}
+
+static int wb_extract_json_str(const char *src, const char *key, char *out, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(src, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    size_t i = 0u;
+    while (*p && *p != '"' && i + 1u < cap) {
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+    return (*p == '"') ? 1 : 0;
+}
+#endif
+
+static int test_webui_bridge_suite(void) {
+    /* 1. Constant-time token validation */
+    const char *tok_lo = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *tok_up = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const char *tok_bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+    if (!kng_bridge_ct_token_eq(tok_lo, tok_lo) ||
+        !kng_bridge_ct_token_eq(tok_lo, tok_up) ||
+        kng_bridge_ct_token_eq(tok_lo, tok_bad) ||
+        kng_bridge_ct_token_eq(tok_lo, "") ||
+        kng_bridge_ct_token_eq(tok_lo, "012345") ||
+        kng_bridge_ct_token_eq(tok_lo, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")) {
+        fprintf(stderr, "[FAIL] Test 18: kng_bridge_ct_token_eq failed\n");
+        return 1;
+    }
+
+    /* 2. Host & Origin DNS-rebinding & PNA guards */
+    if (!kng_bridge_validate_host("127.0.0.1:44240", 44240u) ||
+        kng_bridge_validate_host("evil.com:44240", 44240u) ||
+        kng_bridge_validate_host("localhost:44240", 44240u) ||
+        kng_bridge_validate_host("127.0.0.1:44241", 44240u)) {
+        fprintf(stderr, "[FAIL] Test 18: kng_bridge_validate_host failed\n");
+        return 1;
+    }
+    if (!kng_bridge_validate_origin("https://btcroo.io", false, true) ||
+        !kng_bridge_validate_origin("https://www.btcroo.io", false, true) ||
+        kng_bridge_validate_origin("https://evil.example", true, true) ||
+        kng_bridge_validate_origin("http://127.0.0.1:5173", false, true) ||
+        !kng_bridge_validate_origin("http://127.0.0.1:5173", true, true) ||
+        !kng_bridge_validate_origin("http://localhost:8787", true, true) ||
+        kng_bridge_validate_origin("", true, true) ||
+        !kng_bridge_validate_origin("", false, false)) {
+        fprintf(stderr, "[FAIL] Test 18: kng_bridge_validate_origin failed\n");
+        return 1;
+    }
+
+    /* 3. Trail seed -> walk -> export round-trip (signed species {-9,-3,-1,0,1,3,9}) */
+    kng_puzzle_config_t puz;
+    kng_puzzle_default_140(&puz);
+    kng_tables_t tbl;
+    if (!kng_build_tables_from_file_with_blinded(&tbl, &puz, NULL, "balanced", NULL)) {
+        fprintf(stderr, "[FAIL] Test 18: kng_build_tables failed\n");
+        return 1;
+    }
+    static const int32_t k_species[16] = {
+        -9, -3, -1, 0, 1, 3, 9, -9, -3, -1, 0, 1, 3, 9, 1, -1
+    };
+    kng_bridge_trail_t in_trails[16];
+    memset(in_trails, 0, sizeof(in_trails));
+    for (size_t i = 0u; i < 16u; ++i) {
+        in_trails[i].species = k_species[i];
+        int64_t val = (i & 1u) ? -((int64_t)(i + 1u) * 72000LL) : ((int64_t)(i + 1u) * 72000LL);
+        snprintf(in_trails[i].s_hex, sizeof(in_trails[i].s_hex),
+                 "%s%llx", (val < 0) ? "-" : "",
+                 (unsigned long long)((val < 0) ? -val : val));
+        in_trails[i].steps = 1024ULL + (uint64_t)i * 16ULL;
+    }
+
+    uint32_t *s_pts = (uint32_t *)calloc(16u * KNG_WALKER_PTS_WORDS_PER_WALKER, sizeof(uint32_t));
+    uint32_t *s_meta = (uint32_t *)calloc(16u * KNG_WALKER_META_WORDS, sizeof(uint32_t));
+    if (!s_pts || !s_meta) {
+        free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    size_t seeded = kng_bridge_seed_trails(&tbl, &puz, in_trails, 16u, 0x12345678ULL, s_pts, s_meta);
+    if (seeded != 16u) {
+        fprintf(stderr, "[FAIL] Test 18: expected 16 seeded trails, got %zu\n", seeded);
+        free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    for (size_t i = 0u; i < seeded; ++i) {
+        kng_fe256_t wx, wlam;
+        kng_s192_t s0;
+        kng_u128_t dl;
+        memcpy(&wx.d[0], s_pts + (0u * seeded + i) * 4u, 16u);
+        memcpy(&wx.d[4], s_pts + (1u * seeded + i) * 4u, 16u);
+        memcpy(&wlam.d[0], s_pts + (2u * seeded + i) * 4u, 16u);
+        memcpy(&wlam.d[4], s_pts + (3u * seeded + i) * 4u, 16u);
+        for (uint32_t w = 0u; w < 6u; ++w) s0.w[w] = s_meta[(KNG_META_S0_0 + w) * seeded + i];
+        for (uint32_t w = 0u; w < 4u; ++w) dl.w[w] = s_meta[(KNG_META_DL0 + w) * seeded + i];
+        uint32_t flags = s_meta[KNG_META_FLAGS * seeded + i];
+        if (!kng_verify_wh_state_invariant(tbl.lut_words, tbl.species_pts, &wx, &wlam, &s0, &dl, flags, tbl.meta.L)) {
+            fprintf(stderr, "[FAIL] Test 18: seeded trail %zu failed kng_verify_wh_state_invariant\n", i);
+            free(s_pts); free(s_meta); kng_free_tables(&tbl);
+            return 1;
+        }
+    }
+
+    const kng_gpu_vtable_t *cpu_vt = kng_cpu_backend_vtable();
+    kng_gpu_init_opts_t gopts;
+    memset(&gopts, 0, sizeof(gopts));
+    gopts.device_index = 0;
+    gopts.num_walkers = 640u;
+    gopts.rng_seed = 0xabcdefULL;
+    gopts.enable_micro_dp = true;
+    kng_gpu_device_info_t dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+    void *ctx = cpu_vt->create(&gopts, &puz, &tbl, &dinfo);
+    if (!ctx) {
+        fprintf(stderr, "[FAIL] Test 18: cpu backend create failed\n");
+        free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    uint32_t nw = 0u;
+    size_t pw = 0u, mw = 0u;
+    cpu_vt->get_layout(ctx, &nw, &pw, &mw);
+    double spawn_ms = 0.0;
+    kng_dp_record_t dps[KNG_FULL_DP_RING_CAP], mdps[KNG_MICRO_DP_RING_CAP];
+    kng_dispatch_stats_t dstats;
+    memset(&dstats, 0, sizeof(dstats));
+    bool step_ok = cpu_vt->mark_range_dead(ctx, 0u, nw)
+                && cpu_vt->upload_state_range(ctx, 0u, 16u, s_pts, s_meta, 0ULL)
+                && cpu_vt->spawn_step(ctx, 0u, &spawn_ms)
+                && cpu_vt->walk_slice(ctx, 8u, 0u, dps, KNG_FULL_DP_RING_CAP, mdps, KNG_MICRO_DP_RING_CAP, &dstats);
+    uint32_t *exp_meta = (uint32_t *)calloc(16u * KNG_WALKER_META_WORDS, sizeof(uint32_t));
+    kng_bridge_trail_t exp_trails[16];
+    uint64_t bb = 0ULL;
+    if (!step_ok || !exp_meta || !cpu_vt->download_state_range(ctx, 0u, 16u, NULL, exp_meta, &bb)) {
+        fprintf(stderr, "[FAIL] Test 18: cpu seed/walk/download failed\n");
+        free(exp_meta); cpu_vt->destroy(ctx); free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    size_t exported = kng_bridge_export_trails(&tbl, &puz, exp_meta, 16u, exp_trails, 16u);
+    free(exp_meta);
+    cpu_vt->destroy(ctx);
+    if (exported == 0u) {
+        fprintf(stderr, "[FAIL] Test 18: kng_bridge_export_trails returned 0\n");
+        free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    size_t reseeded = kng_bridge_seed_trails(&tbl, &puz, exp_trails, exported, 0x9999ULL, s_pts, s_meta);
+    if (reseeded != exported) {
+        fprintf(stderr, "[FAIL] Test 18: reseed mismatch (%zu != %zu)\n", reseeded, exported);
+        free(s_pts); free(s_meta); kng_free_tables(&tbl);
+        return 1;
+    }
+    free(s_pts);
+    free(s_meta);
+    kng_free_tables(&tbl);
+
+#if !defined(_WIN32)
+    /* 4. Live ephemeral-port loopback HTTP + SSE + Dead-Man auto-stop */
+    char dir_tmpl[] = "/tmp/kng_wb_XXXXXX";
+    if (!mkdtemp(dir_tmpl)) {
+        fprintf(stderr, "[FAIL] Test 18: mkdtemp failed\n");
+        return 1;
+    }
+    volatile int stop_flag = 0;
+    uint16_t bound_port = 0u;
+    wb_test_srv_arg_t sarg;
+    memset(&sarg, 0, sizeof(sarg));
+    sarg.cfg.port = 0u;
+    sarg.cfg.allow_dev_origin = false;
+    sarg.cfg.vt = cpu_vt;
+    sarg.cfg.req_walkers = 640u;
+    sarg.cfg.deadman_timeout_ms = 350u;
+    sarg.cfg.token_override_hex = tok_lo;
+    sarg.cfg.state_dir_override = dir_tmpl;
+    sarg.cfg.out_bound_port = &bound_port;
+    sarg.cfg.stop_flag = &stop_flag;
+
+    pthread_t srv_th;
+    if (pthread_create(&srv_th, NULL, wb_test_srv_thread, &sarg) != 0) {
+        fprintf(stderr, "[FAIL] Test 18: pthread_create failed\n");
+        rmdir(dir_tmpl);
+        return 1;
+    }
+    for (int i = 0; i < 100 && bound_port == 0u; ++i) {
+        kng_sleep_ms(10u);
+    }
+    if (bound_port == 0u) {
+        fprintf(stderr, "[FAIL] Test 18: bridge failed to bind ephemeral port\n");
+        stop_flag = 1;
+        pthread_join(srv_th, NULL);
+        rmdir(dir_tmpl);
+        return 1;
+    }
+
+    char req[1024], resp[4096];
+    /* 401 unauthenticated */
+    snprintf(req, sizeof(req),
+             "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+             (unsigned)bound_port);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 401) {
+        fprintf(stderr, "[FAIL] Test 18: expected 401 on unauthenticated GET /v1/status\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* 403 spoofed Host */
+    snprintf(req, sizeof(req),
+             "GET /v1/status HTTP/1.1\r\nHost: evil.com:%u\r\nX-BtcRoo-Bridge-Token: %s\r\nConnection: close\r\n\r\n",
+             (unsigned)bound_port, tok_lo);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 403) {
+        fprintf(stderr, "[FAIL] Test 18: expected 403 on spoofed Host\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* 204 OPTIONS with PNA header */
+    snprintf(req, sizeof(req),
+             "OPTIONS /v1/session/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://btcroo.io\r\nConnection: close\r\n\r\n",
+             (unsigned)bound_port);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 204 ||
+        !strstr(resp, "Access-Control-Allow-Private-Network: true")) {
+        fprintf(stderr, "[FAIL] Test 18: expected 204 + PNA header on OPTIONS\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* 200 authenticated status */
+    snprintf(req, sizeof(req),
+             "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nX-BtcRoo-Bridge-Token: %s\r\nConnection: close\r\n\r\n",
+             (unsigned)bound_port, tok_lo);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200 ||
+        !strstr(resp, "\"version\":\"" KNG_NATIVE_CLIENT_VERSION "\"")) {
+        fprintf(stderr, "[FAIL] Test 18: expected 200 + version %s on GET /v1/status\n", KNG_NATIVE_CLIENT_VERSION);
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* POST /v1/session/start */
+    const char *start_body = "{\"owner\":\"" KNG_DEMO_BTC_ADDRESS "\",\"powerProfile\":\"high\",\"speciesPolicy\":\"balanced\"}";
+    snprintf(req, sizeof(req),
+             "POST /v1/session/start HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://btcroo.io\r\n"
+             "X-BtcRoo-Bridge-Token: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             (unsigned)bound_port, tok_lo, strlen(start_body), start_body);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200) {
+        fprintf(stderr, "[FAIL] Test 18: POST /v1/session/start failed\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    char sid[64] = "";
+    if (!wb_extract_json_str(resp, "sessionId", sid, sizeof(sid))) {
+        fprintf(stderr, "[FAIL] Test 18: missing sessionId in start response\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* Open SSE, read event: progress, close without /stop */
+    int sse_fd = wb_http_connect(bound_port);
+    if (sse_fd < 0) {
+        fprintf(stderr, "[FAIL] Test 18: SSE connect failed\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    snprintf(req, sizeof(req),
+             "GET /v1/events?sessionId=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://btcroo.io\r\n"
+             "X-BtcRoo-Bridge-Token: %s\r\n\r\n",
+             sid, (unsigned)bound_port, tok_lo);
+    (void)send(sse_fd, req, strlen(req), 0);
+    size_t sgot = 0u;
+    bool got_progress = false;
+    uint64_t deadline = bench_monotonic_ms() + 3000.0;
+    while (sgot + 1u < sizeof(resp) && (double)bench_monotonic_ms() < (double)deadline) {
+        ssize_t r = recv(sse_fd, resp + sgot, sizeof(resp) - 1u - sgot, 0);
+        if (r <= 0) break;
+        sgot += (size_t)r;
+        resp[sgot] = '\0';
+        if (strstr(resp, "event: progress")) {
+            got_progress = true;
+            break;
+        }
+    }
+    close(sse_fd);
+    if (!got_progress) {
+        fprintf(stderr, "[FAIL] Test 18: did not receive SSE event: progress\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    /* Wait past deadman_timeout_ms (350ms) and confirm auto-stop + checkpoint file */
+    kng_sleep_ms(750u);
+    snprintf(req, sizeof(req),
+             "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nX-BtcRoo-Bridge-Token: %s\r\nConnection: close\r\n\r\n",
+             (unsigned)bound_port, tok_lo);
+    if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200 ||
+        !strstr(resp, "\"running\":false")) {
+        fprintf(stderr, "[FAIL] Test 18: dead-man auto-stop did not stop session\n");
+        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        return 1;
+    }
+    char ckpt_check[256];
+    snprintf(ckpt_check, sizeof(ckpt_check), "%s/bridge_ckpt_%s.bin", dir_tmpl, KNG_EPOCH);
+    struct stat st;
+    if (stat(ckpt_check, &st) != 0) {
+        fprintf(stderr, "[FAIL] Test 18: expected checkpoint file %s after dead-man stop\n", ckpt_check);
+        stop_flag = 1; pthread_join(srv_th, NULL);
+        (void)rmdir(dir_tmpl);
+        return 1;
+    }
+    (void)unlink(ckpt_check);
+    stop_flag = 1;
+    pthread_join(srv_th, NULL);
+    (void)rmdir(dir_tmpl);
+#endif
+
+    printf("[PASS] Test 18: WebUI Loopback Bridge (CT token + Host/Origin/PNA + Wormhole V2 trail round-trip + HTTP/SSE + dead-man auto-stop)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -4090,9 +4458,10 @@ int main(int argc, char **argv) {
     fails += test_bsgs_engine_and_cubic_xonly_parity();
     fails += test_generalized_k13b_modulus_parser();
     fails += test_glv6_engine_and_twist_rejection();
+    fails += test_webui_bridge_suite();
 
     if (fails == 0) {
-        printf("=== ALL 17 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 18 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);

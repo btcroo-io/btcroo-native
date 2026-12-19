@@ -38,13 +38,73 @@ jobs:
             dist/btcroo-native-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
 
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build and verify macOS arm64 Metal binary
+        run: |
+          set -euo pipefail
+          make verify
+          make host
+          make bsgs
+          ./btcroo-native --version
+          ./btcroo-native --selftest
+
+      - name: Package macOS arm64 release archive
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/#define KNG_NATIVE_CLIENT_VERSION/ {print $2; exit}' include/protocol.h)"
+          PKG_NAME="btcroo-native-v${VERSION}-macos-arm64"
+          mkdir -p "dist" "/tmp/${PKG_NAME}"
+          cp -L ./btcroo-native ./btcroo-bsgs ./README.md ./LICENSE "/tmp/${PKG_NAME}/"
+          chmod 0755 "/tmp/${PKG_NAME}" "/tmp/${PKG_NAME}/btcroo-native" "/tmp/${PKG_NAME}/btcroo-bsgs"
+          chmod 0644 "/tmp/${PKG_NAME}/README.md" "/tmp/${PKG_NAME}/LICENSE"
+          tar -C /tmp -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: btcroo-native-macos-arm64
+          path: dist/btcroo-native-v*-macos-arm64.tar.gz
+
+  publish-release:
+    needs: [build-linux-x86_64, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: btcroo-native-linux-x86_64
+          path: release-dist
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: btcroo-native-macos-arm64
+          path: release-dist
+
+      - name: Generate and verify unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-dist
+          sha256sum btcroo-native-v*-linux-x86_64.tar.gz btcroo-native-v*-macos-arm64.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            dist/btcroo-native-v*-linux-x86_64.tar.gz
-            dist/SHA256SUMS.txt
+            release-dist/btcroo-native-v*-linux-x86_64.tar.gz
+            release-dist/btcroo-native-v*-macos-arm64.tar.gz
+            release-dist/SHA256SUMS.txt
           generate_release_notes: true
 
   publish-ghcr:

@@ -34,10 +34,26 @@ HOST_CORE_SRCS = \
 	src/safety_nvml.c \
 	src/checkpoint.c
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  METAL_SRCS   = src/metal_backend.m
+  METAL_OBJ    = build_metal_backend.o
+  METAL_CFLAGS = -fobjc-arc
+  METAL_LIBS   = -framework Metal -framework Foundation
+else
+  METAL_SRCS   = src/metal_stub.c
+  METAL_OBJ    = build_metal_stub.o
+  METAL_CFLAGS =
+  METAL_LIBS   =
+endif
+
 VERIFY_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
 	src/supervisor.c \
+	src/cpu_kangaroo.c \
+	src/webui_bridge.c \
+	$(METAL_SRCS) \
 	src/bsgs_engine.c \
 	src/p71_engine.c \
 	src/glv6_engine.c \
@@ -68,6 +84,8 @@ CLIENT_SRCS = \
 	src/supervisor.c \
 	src/vulkan_amd_stub.c \
 	src/cpu_kangaroo.c \
+	src/webui_bridge.c \
+	$(METAL_SRCS) \
 	src/p71_engine.c \
 	src/p71_main.c \
 	src/glv6_engine.c \
@@ -85,6 +103,7 @@ CUDA_HOST_OBJS = \
 	build_supervisor.o \
 	build_vulkan_amd_stub.o \
 	build_cpu_kangaroo.o \
+	build_webui_bridge.o \
 	build_p71_engine.o \
 	build_p71_main.o \
 	build_glv6_engine.o \
@@ -109,7 +128,6 @@ else
   NVCC_LINK_EXTRA =
 endif
 
-UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Linux)
   SYS_LIBS    = -lm -ldl -lpthread
   REL_CFLAGS  = -ffunction-sections -fdata-sections -fno-plt
@@ -130,11 +148,14 @@ K13_ASSET = assets/sched_xiii_bal_7200_nb128.k13
 HDR_DEPS  = Makefile $(wildcard include/*.h include/*.cuh)
 
 verify: $(VERIFY_SRCS) $(K13_ASSET) $(HDR_DEPS)
-	$(CC) $(CFLAGS) $(SANFLAGS) $(NET_CFLAGS) $(VERIFY_SRCS) -o verify_parity $(NET_LIBS) $(SYS_LIBS)
+	$(CC) $(CFLAGS) $(SANFLAGS) $(NET_CFLAGS) $(METAL_CFLAGS) $(VERIFY_SRCS) -o verify_parity $(NET_LIBS) $(SYS_LIBS) $(METAL_LIBS)
 	./verify_parity
 
 host: $(CLIENT_SRCS) $(K13_ASSET) $(HDR_DEPS)
-	$(CC) $(CFLAGS) $(REL_CFLAGS) $(NET_CFLAGS) $(CLIENT_SRCS) -o btcroo-native-host $(REL_LDFLAGS) $(NET_LIBS) $(SYS_LIBS)
+	$(CC) $(CFLAGS) $(REL_CFLAGS) $(NET_CFLAGS) $(METAL_CFLAGS) $(CLIENT_SRCS) -o btcroo-native-host $(REL_LDFLAGS) $(NET_LIBS) $(SYS_LIBS) $(METAL_LIBS)
+ifeq ($(UNAME_S),Darwin)
+	rm -f btcroo-native && cp -f btcroo-native-host btcroo-native
+endif
 
 bsgs: $(BSGS_SRCS) $(HDR_DEPS)
 	$(CC) $(CFLAGS) $(REL_CFLAGS) $(BSGS_SRCS) -o btcroo-bsgs $(REL_LDFLAGS) $(SYS_LIBS)
@@ -182,6 +203,12 @@ CUDA_FATBIN_OBJS = build_cuda_backend.o build_p71_cuda.o build_glv6_cuda.o
 $(CUDA_HOST_OBJS): build_%.o: src/%.c $(HDR_DEPS)
 	$(CC) $(CFLAGS) $(REL_CFLAGS) -DKNG_ENABLE_CUDA -DP71_ENABLE_CUDA $(NET_CFLAGS) -c $< -o $@
 
+build_metal_backend.o: src/metal_backend.m $(HDR_DEPS)
+	$(CC) $(CFLAGS) $(REL_CFLAGS) $(METAL_CFLAGS) -c $< -o $@
+
+build_metal_stub.o: src/metal_stub.c $(HDR_DEPS)
+	$(CC) $(CFLAGS) $(REL_CFLAGS) -c $< -o $@
+
 build_embedded_k13.o: $(K13_ASSET)
 
 $(CUDA_SINGLE_OBJS): build_single_%.o: src/%.cu $(HDR_DEPS)
@@ -190,14 +217,14 @@ $(CUDA_SINGLE_OBJS): build_single_%.o: src/%.cu $(HDR_DEPS)
 $(CUDA_FATBIN_OBJS): build_%.o: src/%.cu $(HDR_DEPS)
 	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -DKNG_ENABLE_CUDA -c $< -o $@
 
-cuda: $(CUDA_HOST_OBJS) $(CUDA_SINGLE_OBJS)
+cuda: $(CUDA_HOST_OBJS) $(METAL_OBJ) $(CUDA_SINGLE_OBJS)
 	$(NVCC) -arch=$(ARCH) -Xfatbin=-compress-all $(NVCC_LINK_EXTRA) $(NVCC_REL_LD) \
-		$(CUDA_HOST_OBJS) $(CUDA_SINGLE_OBJS) -o btcroo-native $(NET_LIBS) $(SYS_LIBS)
+		$(CUDA_HOST_OBJS) $(METAL_OBJ) $(CUDA_SINGLE_OBJS) -o btcroo-native $(NET_LIBS) $(SYS_LIBS) $(METAL_LIBS)
 	ln -sf btcroo-native btcroo
 
-cuda-fatbin: $(CUDA_HOST_OBJS) $(CUDA_FATBIN_OBJS)
+cuda-fatbin: $(CUDA_HOST_OBJS) $(METAL_OBJ) $(CUDA_FATBIN_OBJS)
 	$(NVCC) $(FATBIN_GENCODE) -Xfatbin=-compress-all $(NVCC_LINK_EXTRA) $(NVCC_REL_LD) \
-		$(CUDA_HOST_OBJS) $(CUDA_FATBIN_OBJS) -o btcroo-native $(NET_LIBS) $(SYS_LIBS)
+		$(CUDA_HOST_OBJS) $(METAL_OBJ) $(CUDA_FATBIN_OBJS) -o btcroo-native $(NET_LIBS) $(SYS_LIBS) $(METAL_LIBS)
 	ln -sf btcroo-native btcroo
 
 clean:
