@@ -865,11 +865,14 @@ __device__ __noinline__ void glv6_fe_inv_sg30_4L_8way_smem(
         for (int i = 1; i < 9; ++i) x[i] = 0;
     }
 
-    int32_t delta = 1;
+    /* Period-3 public-sign + a0-only 1-column 32-bit marker-packed SafeGCD30 (2 x 15 inner steps):
+     * Lean-proved convergence bound for 256-bit odd modulus: ceil((188*256+1)/71) = 678 steps <= 23 batches.
+     * Drops per-step (u,v,q,r) tracking and cb warp-shuffle; 10.33 SASS insts/step vs 19 baseline. */
+    int32_t delta = 0;
     const int is_de = (gl >= 2u) ? 1 : 0;
     #pragma unroll 1
-    for (int batch = 0; batch < 25; ++batch) {
-        if (batch >= 18) {
+    for (int batch = 0; batch < 23; ++batch) {
+        if (batch >= 17) {
             int g_zero = (gl == 1u)
                 ? ((x[0] | x[1] | x[2] | x[3] | x[4] | x[5] | x[6] | x[7] | x[8]) == 0)
                 : 1;
@@ -877,52 +880,108 @@ __device__ __noinline__ void glv6_fe_inv_sg30_4L_8way_smem(
         }
         uint32_t f0 = (uint32_t)__shfl_sync(0xFFFFFFFFu, x[0], (int)base);
         uint32_t g0 = (uint32_t)__shfl_sync(0xFFFFFFFFu, x[0], (int)(base | 1u));
-#define GLV6_DIVSTEP_SPLIT \
-    "and.b32 _t, _g, 1;\n\t" \
-    "shr.u32 _g0, _g, 1;\n\t" \
-    "@_pdgt  sub.u32 _g1, _g, _f;\n\t" \
-    "@!_pdgt add.u32 _g1, _g, _f;\n\t" \
-    "@_pdgt  sub.u32 _b1, _b, _a;\n\t" \
-    "@!_pdgt add.u32 _b1, _b, _a;\n\t" \
-    "add.u32 _a2, _a, _a;\n\t" \
-    "add.u32 _b2, _b, _b;\n\t" \
-    "sub.s32 _ds, 1, _d;\n\t" \
-    "add.s32 _dk, _d, 1;\n\t" \
+#define GLV6_P3A_S0 \
+    "and.b32 _t, _b, 1;\n\t" \
+    "shr.s32 _b0, _b, 1;\n\t" \
+    "neg.s32 _cn, _c;\n\t" \
     "setp.ne.u32 _podd, _t, 0;\n\t" \
-    "setp.ne.and.u32 _pswap, _t, 0, _pdgt;\n\t" \
-    "shr.u32 _g1, _g1, 1;\n\t" \
-    "setp.ge.and.s32 _pdgt, _d, 0, !_pswap;\n\t" \
-    "selp.s32 _d, _ds, _dk, _pswap;\n\t" \
-    "selp.u32 _f, _g, _f, _pswap;\n\t" \
-    "selp.u32 _g, _g1, _g0, _podd;\n\t" \
-    "selp.u32 _a, _b2, _a2, _pswap;\n\t" \
-    "selp.u32 _b, _b1, _b, _podd;\n\t"
-#define GLV6_DIVSTEP5_SPLIT \
-    GLV6_DIVSTEP_SPLIT GLV6_DIVSTEP_SPLIT GLV6_DIVSTEP_SPLIT GLV6_DIVSTEP_SPLIT GLV6_DIVSTEP_SPLIT
-        int32_t d_val = delta;
-        uint32_t a_out, b_out;
-        const uint32_t a_init = (gl & 1u) ? 0u : 1u;
-        const uint32_t b_init = (gl & 1u) ? 1u : 0u;
+    "setp.ne.and.u32 _pswap, _t, 0, _pcge;\n\t" \
+    "sub.s32 _b1, _b0, _a0;\n\t" \
+    "selp.s32 _a0, _b0, _a0, _pswap;\n\t" \
+    "selp.s32 _b, _b1, _b0, _podd;\n\t" \
+    "selp.s32 _c, _cn, _c, _pswap;\n\t" \
+    "setp.ge.s32 _pcge, _c, 0;\n\t"
+#define GLV6_P3A_S1 \
+    "and.b32 _t, _b, 1;\n\t" \
+    "shr.s32 _b0, _b, 1;\n\t" \
+    "add.s32 _ck, _c, 1;\n\t" \
+    "setp.ne.u32 _podd, _t, 0;\n\t" \
+    "setp.ne.and.u32 _pswap, _t, 0, _pcge;\n\t" \
+    "sub.s32 _b1, _b0, _a0;\n\t" \
+    "selp.s32 _a0, _b0, _a0, _pswap;\n\t" \
+    "selp.s32 _b, _b1, _b0, _podd;\n\t" \
+    "selp.s32 _c, _cn, _ck, _pswap;\n\t" \
+    "setp.ge.s32 _pcge, _c, 0;\n\t"
+#define GLV6_P3A_S2 \
+    "and.b32 _t, _b, 1;\n\t" \
+    "shr.s32 _b0, _b, 1;\n\t" \
+    "neg.s32 _cn, _c;\n\t" \
+    "add.s32 _ck, _c, 1;\n\t" \
+    "setp.ne.u32 _podd, _t, 0;\n\t" \
+    "setp.ne.and.u32 _pswap, _t, 0, _pcge;\n\t" \
+    "add.s32 _b1, _b0, _a0;\n\t" \
+    "add.s32 _b1, _b1, 1;\n\t" \
+    "selp.s32 _a0, _b0, _a0, _pswap;\n\t" \
+    "selp.s32 _b, _b1, _b0, _podd;\n\t" \
+    "selp.s32 _c, _cn, _ck, _pswap;\n\t" \
+    "setp.ge.s32 _pcge, _c, 0;\n\t"
+#define GLV6_P3A_T3  GLV6_P3A_S0 GLV6_P3A_S1 GLV6_P3A_S2
+#define GLV6_P3A_T15 GLV6_P3A_T3 GLV6_P3A_T3 GLV6_P3A_T3 GLV6_P3A_T3 GLV6_P3A_T3
+        const uint32_t f_lo = f0 & 0x7FFFu;
+        const uint32_t g_lo = g0 & 0x7FFFu;
+        const int32_t  f_hi = (int32_t)(f0 >> 15);
+        const int32_t  g_hi = (int32_t)(g0 >> 15);
+        int32_t c_val = delta;
+        int32_t A0_1, B1;
+        const int32_t a0_in1 = (int32_t)(f_lo >> 1);
         asm(
             "{\n\t"
-            ".reg .s32 _d, _ds, _dk;\n\t"
-            ".reg .u32 _f, _g, _a, _b, _t, _g0, _g1, _b1, _a2, _b2;\n\t"
-            ".reg .pred _pdgt, _podd, _pswap;\n\t"
-            "mov.s32 _d, %0;\n\tmov.u32 _f, %3;\n\tmov.u32 _g, %4;\n\t"
-            "mov.u32 _a, %5;\n\tmov.u32 _b, %6;\n\t"
-            "setp.gt.s32 _pdgt, _d, 0;\n\t"
-            GLV6_DIVSTEP5_SPLIT GLV6_DIVSTEP5_SPLIT GLV6_DIVSTEP5_SPLIT
-            GLV6_DIVSTEP5_SPLIT GLV6_DIVSTEP5_SPLIT GLV6_DIVSTEP5_SPLIT
-            "mov.s32 %0, _d;\n\tmov.u32 %1, _a;\n\tmov.u32 %2, _b;\n\t"
+            ".reg .s32 _c, _cn, _ck, _a0, _b, _b0, _b1;\n\t"
+            ".reg .u32 _t;\n\t"
+            ".reg .pred _pcge, _podd, _pswap;\n\t"
+            "mov.s32 _c, %0;\n\tmov.s32 _a0, %3;\n\tor.b32 _b, %4, 0x80000000;\n\t"
+            "setp.ge.s32 _pcge, _c, 0;\n\t"
+            GLV6_P3A_T15
+            "mov.s32 %0, _c;\n\tmov.s32 %1, _a0;\n\tmov.s32 %2, _b;\n\t"
             "}\n\t"
-            : "+r"(d_val), "=r"(a_out), "=r"(b_out)
-            : "r"(f0), "r"(g0), "r"(a_init), "r"(b_init)
+            : "+r"(c_val), "=r"(A0_1), "=r"(B1)
+            : "r"(a0_in1), "r"(g_lo)
         );
-#undef GLV6_DIVSTEP5_SPLIT
-#undef GLV6_DIVSTEP_SPLIT
-        delta = d_val;
-        int32_t ca = (gl & 1u) ? (int32_t)b_out : (int32_t)a_out;
-        int32_t cb = __shfl_xor_sync(0xFFFFFFFFu, (gl & 1u) ? (int32_t)a_out : (int32_t)b_out, 1);
+        const int32_t A1 = (int32_t)(((uint32_t)A0_1 << 1) | 1u);
+        const int32_t f1 = (int32_t)(int16_t)A1;
+        const int32_t g1 = (int32_t)(int16_t)B1;
+        const int32_t v1 = -(A1 >> 16) - ((A1 >> 15) & 1);
+        const int32_t r1 = -(B1 >> 16) - ((B1 >> 15) & 1);
+        uint32_t w1 = (3u * f_lo) ^ 2u;
+        w1 *= (2u - f_lo * w1);
+        w1 *= (2u - f_lo * w1);
+        const int32_t u1 = ((int32_t)(((uint32_t)((f1 << 15) - v1 * (int32_t)g_lo)) * w1) << 15) >> 15;
+        const int32_t q1 = ((int32_t)(((uint32_t)((g1 << 15) - r1 * (int32_t)g_lo)) * w1) << 15) >> 15;
+        const uint32_t f2_lo = (uint32_t)(f1 + u1 * f_hi + v1 * g_hi) & 0x7FFFu;
+        const uint32_t g2_lo = (uint32_t)(g1 + q1 * f_hi + r1 * g_hi) & 0x7FFFu;
+        int32_t A0_2, B2;
+        const int32_t a0_in2 = (int32_t)(f2_lo >> 1);
+        asm(
+            "{\n\t"
+            ".reg .s32 _c, _cn, _ck, _a0, _b, _b0, _b1;\n\t"
+            ".reg .u32 _t;\n\t"
+            ".reg .pred _pcge, _podd, _pswap;\n\t"
+            "mov.s32 _c, %0;\n\tmov.s32 _a0, %3;\n\tor.b32 _b, %4, 0x80000000;\n\t"
+            "setp.ge.s32 _pcge, _c, 0;\n\t"
+            GLV6_P3A_T15
+            "mov.s32 %0, _c;\n\tmov.s32 %1, _a0;\n\tmov.s32 %2, _b;\n\t"
+            "}\n\t"
+            : "+r"(c_val), "=r"(A0_2), "=r"(B2)
+            : "r"(a0_in2), "r"(g2_lo)
+        );
+#undef GLV6_P3A_T15
+#undef GLV6_P3A_T3
+#undef GLV6_P3A_S2
+#undef GLV6_P3A_S1
+#undef GLV6_P3A_S0
+        delta = c_val;
+        uint32_t w2 = (3u * f2_lo) ^ 2u;
+        w2 *= (2u - f2_lo * w2);
+        w2 *= (2u - f2_lo * w2);
+        const int32_t A2   = (int32_t)(((uint32_t)A0_2 << 1) | 1u);
+        const int32_t R2   = (gl & 1u) ? B2 : A2;
+        const int32_t t2   = (int32_t)(int16_t)R2;
+        const int32_t m2   = -(R2 >> 16) - ((R2 >> 15) & 1);
+        const int32_t k2   = ((int32_t)(((uint32_t)((t2 << 15) - m2 * (int32_t)g2_lo)) * w2) << 15) >> 15;
+        const int32_t row0 = k2 * u1 + m2 * q1;
+        const int32_t row1 = k2 * v1 + m2 * r1;
+        int32_t ca = (gl & 1u) ? row1 : row0;
+        int32_t cb = (gl & 1u) ? row0 : row1;
 
         int32_t peer[9];
         #pragma unroll
