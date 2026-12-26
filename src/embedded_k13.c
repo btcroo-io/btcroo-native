@@ -45,6 +45,26 @@ const uint8_t *kng_embedded_k13_bytes(size_t *out_len) {
     }
     return kng_embedded_k13_start;
 }
+#elif defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+__asm__(
+    ".section .rdata,\"dr\"\n"
+    ".balign 8\n"
+    ".globl kng_embedded_k13_start\n"
+    "kng_embedded_k13_start:\n"
+    ".incbin \"" KNG_EMBEDDED_K13_PATH "\"\n"
+    ".globl kng_embedded_k13_end\n"
+    "kng_embedded_k13_end:\n"
+    ".text\n"
+);
+extern const uint8_t kng_embedded_k13_start[];
+extern const uint8_t kng_embedded_k13_end[];
+
+const uint8_t *kng_embedded_k13_bytes(size_t *out_len) {
+    if (out_len) {
+        *out_len = (size_t)(kng_embedded_k13_end - kng_embedded_k13_start);
+    }
+    return kng_embedded_k13_start;
+}
 #else
 const uint8_t *kng_embedded_k13_bytes(size_t *out_len) {
     if (out_len) *out_len = 0u;

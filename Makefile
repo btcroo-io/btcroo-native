@@ -82,7 +82,7 @@ CLIENT_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
 	src/supervisor.c \
-	src/vulkan_amd_stub.c \
+	src/vulkan_backend.c \
 	src/cpu_kangaroo.c \
 	src/webui_bridge.c \
 	$(METAL_SRCS) \
@@ -101,7 +101,7 @@ CUDA_HOST_OBJS = \
 	build_checkpoint.o \
 	build_pool_client.o \
 	build_supervisor.o \
-	build_vulkan_amd_stub.o \
+	build_vulkan_backend.o \
 	build_cpu_kangaroo.o \
 	build_webui_bridge.o \
 	build_p71_engine.o \
@@ -140,9 +140,12 @@ else
   NVCC_REL_LD = -Xlinker -dead_strip
 endif
 
-.PHONY: all verify host bsgs p71 p71-cuda p71-cuda-fatbin glv6 cuda cuda-fatbin clean
+.PHONY: all verify host bsgs p71 p71-cuda p71-cuda-fatbin glv6 cuda cuda-fatbin vulkan-shaders clean
 
 all: verify host bsgs p71 glv6
+
+vulkan-shaders:
+	python3 scripts/compile_vulkan_shaders.py
 
 K13_ASSET = assets/sched_xiii_bal_7200_nb128.k13
 HDR_DEPS  = Makefile $(wildcard include/*.h include/*.cuh)

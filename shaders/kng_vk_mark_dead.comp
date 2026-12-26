@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "kng_vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.mark_count) return;
+    uint idx = params.mark_offset + gid;
+    if (idx < params.num_walkers) {
+        meta[KNG_META_FLAGS * params.num_walkers + idx] = kng_dead_flags();
+    }
+}

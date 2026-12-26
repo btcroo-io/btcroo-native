@@ -1,0 +1,375 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+/* ============================================================================
+ * BTCroo Puzzle #140 — Split Pass 2/3: Isolated Batch Inversion (shaderInt64)
+ *
+ * ZERO walk logic, ZERO pts/meta/lut access, ZERO LDS, ZERO barriers.
+ * Isolates 9-limb 30-bit SafeGCD30 VGPR footprint from prefix/step hot loops.
+ * ============================================================================ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+
+layout(constant_id = 2) const uint VK_USE_SUBGROUP_INV = 1u;
+
+const uint K_SOL_LO    = 977u;
+const uint KNG_P_INV30 = 0x12253531u;
+
+struct Fe256 {
+    uint d[8];
+};
+
+struct DivSteps30Out {
+    int delta;
+    int u;
+    int v;
+    int q;
+    int r;
+};
+
+layout(std430, set = 0, binding = 5) buffer ThreadAccBuf {
+    uvec4 thread_acc[];
+};
+
+Fe256 fe_zero() {
+    Fe256 r;
+    r.d[0] = 0u; r.d[1] = 0u; r.d[2] = 0u; r.d[3] = 0u;
+    r.d[4] = 0u; r.d[5] = 0u; r.d[6] = 0u; r.d[7] = 0u;
+    return r;
+}
+
+Fe256 fe_one() {
+    Fe256 r;
+    r.d[0] = 1u; r.d[1] = 0u; r.d[2] = 0u; r.d[3] = 0u;
+    r.d[4] = 0u; r.d[5] = 0u; r.d[6] = 0u; r.d[7] = 0u;
+    return r;
+}
+
+bool fe_is_zero(Fe256 a) {
+    return (a.d[0] | a.d[1] | a.d[2] | a.d[3] | a.d[4] | a.d[5] | a.d[6] | a.d[7]) == 0u;
+}
+
+Fe256 fe_norm(Fe256 a) {
+    if (a.d[7] != 0xFFFFFFFFu) return a;
+    if ((a.d[2] & a.d[3] & a.d[4] & a.d[5] & a.d[6]) != 0xFFFFFFFFu) return a;
+    uint64_t s0 = uint64_t(a.d[0]) + uint64_t(K_SOL_LO);
+    uint64_t s1 = uint64_t(a.d[1]) + uint64_t(1u) + (s0 >> 32);
+    if ((s1 >> 32) != uint64_t(0u)) {
+        Fe256 r;
+        r.d[0] = uint(s0); r.d[1] = uint(s1);
+        r.d[2] = 0u; r.d[3] = 0u; r.d[4] = 0u; r.d[5] = 0u; r.d[6] = 0u; r.d[7] = 0u;
+        return r;
+    }
+    return a;
+}
+
+Fe256 fe_reduce_512(
+    uint t0, uint t1, uint t2,  uint t3,  uint t4,  uint t5,  uint t6,  uint t7,
+    uint t8, uint t9, uint t10, uint t11, uint t12, uint t13, uint t14, uint t15
+) {
+    const uint64_t K977 = uint64_t(977u);
+    uint64_t v, c;
+    v = uint64_t(t0) + uint64_t(t8)  * K977;                      uint r0 = uint(v); c = v >> 32;
+    v = uint64_t(t1) + uint64_t(t9)  * K977 + uint64_t(t8)  + c;  uint r1 = uint(v); c = v >> 32;
+    v = uint64_t(t2) + uint64_t(t10) * K977 + uint64_t(t9)  + c;  uint r2 = uint(v); c = v >> 32;
+    v = uint64_t(t3) + uint64_t(t11) * K977 + uint64_t(t10) + c;  uint r3 = uint(v); c = v >> 32;
+    v = uint64_t(t4) + uint64_t(t12) * K977 + uint64_t(t11) + c;  uint r4 = uint(v); c = v >> 32;
+    v = uint64_t(t5) + uint64_t(t13) * K977 + uint64_t(t12) + c;  uint r5 = uint(v); c = v >> 32;
+    v = uint64_t(t6) + uint64_t(t14) * K977 + uint64_t(t13) + c;  uint r6 = uint(v); c = v >> 32;
+    v = uint64_t(t7) + uint64_t(t15) * K977 + uint64_t(t14) + c;  uint r7 = uint(v); c = v >> 32;
+    uint64_t hi = c + uint64_t(t15);
+    uint64_t f = uint64_t(r0) + hi * K977;                        r0 = uint(f);
+    f = (f >> 32) + uint64_t(r1) + hi;                            r1 = uint(f); f >>= 32;
+    f += uint64_t(r2); r2 = uint(f); f >>= 32;
+    f += uint64_t(r3); r3 = uint(f); f >>= 32;
+    f += uint64_t(r4); r4 = uint(f); f >>= 32;
+    f += uint64_t(r5); r5 = uint(f); f >>= 32;
+    f += uint64_t(r6); r6 = uint(f); f >>= 32;
+    f += uint64_t(r7); r7 = uint(f); f >>= 32;
+    if (f != uint64_t(0u)) {
+        uint64_t g = uint64_t(r0) + f * K977;                     r0 = uint(g);
+        g = (g >> 32) + uint64_t(r1) + f;                         r1 = uint(g); g >>= 32;
+        g += uint64_t(r2); r2 = uint(g); g >>= 32;
+        g += uint64_t(r3); r3 = uint(g); g >>= 32;
+        g += uint64_t(r4); r4 = uint(g); g >>= 32;
+        g += uint64_t(r5); r5 = uint(g); g >>= 32;
+        g += uint64_t(r6); r6 = uint(g); g >>= 32;
+        g += uint64_t(r7); r7 = uint(g);
+    }
+    Fe256 r;
+    r.d[0] = r0; r.d[1] = r1; r.d[2] = r2; r.d[3] = r3;
+    r.d[4] = r4; r.d[5] = r5; r.d[6] = r6; r.d[7] = r7;
+    return fe_norm(r);
+}
+
+#define KNG_MUL_ROW(ai, r0, r1, r2, r3, r4, r5, r6, r7, r8) \
+    { \
+        uint64_t _ai = uint64_t(ai); \
+        uint64_t _p = _ai * uint64_t(b0) + uint64_t(r0);          (r0) = uint(_p); uint64_t _c = _p >> 32; \
+        _p = _ai * uint64_t(b1) + (uint64_t(r1) + _c);            (r1) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b2) + (uint64_t(r2) + _c);            (r2) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b3) + (uint64_t(r3) + _c);            (r3) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b4) + (uint64_t(r4) + _c);            (r4) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b5) + (uint64_t(r5) + _c);            (r5) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b6) + (uint64_t(r6) + _c);            (r6) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b7) + (uint64_t(r7) + _c);            (r7) = uint(_p); (r8) = uint(_p >> 32); \
+    }
+
+Fe256 fe_mul(Fe256 a, Fe256 b) {
+    uint a0 = a.d[0], a1 = a.d[1], a2 = a.d[2], a3 = a.d[3];
+    uint a4 = a.d[4], a5 = a.d[5], a6 = a.d[6], a7 = a.d[7];
+    uint b0 = b.d[0], b1 = b.d[1], b2 = b.d[2], b3 = b.d[3];
+    uint b4 = b.d[4], b5 = b.d[5], b6 = b.d[6], b7 = b.d[7];
+
+    uint64_t a0w = uint64_t(a0);
+    uint64_t p, c;
+    p = a0w * uint64_t(b0);           uint t0 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b1) + c;       uint t1 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b2) + c;       uint t2 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b3) + c;       uint t3 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b4) + c;       uint t4 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b5) + c;       uint t5 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b6) + c;       uint t6 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b7) + c;       uint t7 = uint(p); uint t8 = uint(p >> 32);
+
+    uint t9, t10, t11, t12, t13, t14, t15;
+    KNG_MUL_ROW(a1, t1, t2, t3, t4, t5, t6, t7, t8,  t9);
+    KNG_MUL_ROW(a2, t2, t3, t4, t5, t6, t7, t8, t9,  t10);
+    KNG_MUL_ROW(a3, t3, t4, t5, t6, t7, t8, t9, t10, t11);
+    KNG_MUL_ROW(a4, t4, t5, t6, t7, t8, t9, t10, t11, t12);
+    KNG_MUL_ROW(a5, t5, t6, t7, t8, t9, t10, t11, t12, t13);
+    KNG_MUL_ROW(a6, t6, t7, t8, t9, t10, t11, t12, t13, t14);
+    KNG_MUL_ROW(a7, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+
+    return fe_reduce_512(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+}
+#undef KNG_MUL_ROW
+
+DivSteps30Out safegcd_divsteps30(int delta_in, uint f0_in, uint g0_in) {
+    int delta = delta_in;
+    uint f0 = f0_in, g0 = g0_in;
+    uint uu = 1u, vv = 0u, qq = 0u, rr = 1u;
+    for (uint s = 0u; s < 30u; ++s) {
+        uint g_odd = g0 & 1u;
+        uint mask  = 0u - g_odd;
+        bool swap  = (g_odd != 0u) && (delta > 0);
+        delta = swap ? (1 - delta) : (1 + delta);
+        uint nf  = swap ? g0 : f0;
+        uint f_m = f0 & mask;
+        uint u_m = uu & mask;
+        uint v_m = vv & mask;
+        g0 = (swap ? (g0 - f_m) : (g0 + f_m)) >> 1u;
+        f0 = nf;
+        uint nu = (swap ? qq : uu) << 1u;
+        uint nv = (swap ? rr : vv) << 1u;
+        qq = swap ? (qq - u_m) : (qq + u_m);
+        rr = swap ? (rr - v_m) : (rr + v_m);
+        uu = nu;
+        vv = nv;
+    }
+    return DivSteps30Out(delta, int(uu), int(vv), int(qq), int(rr));
+}
+
+Fe256 fe_inv_safegcd30(Fe256 a_in) {
+    Fe256 a = fe_norm(a_in);
+    if (fe_is_zero(a)) return fe_zero();
+
+    int f0 = 0x3FFFFC2F, f1 = 0x3FFFFFFB, f2 = 0x3FFFFFFF, f3 = 0x3FFFFFFF;
+    int f4 = 0x3FFFFFFF, f5 = 0x3FFFFFFF, f6 = 0x3FFFFFFF, f7 = 0x3FFFFFFF, f8 = 0xFFFF;
+
+    int g0 = int(a.d[0] & 0x3FFFFFFFu);
+    int g1 = int(((a.d[0] >> 30u) | (a.d[1] << 2u)) & 0x3FFFFFFFu);
+    int g2 = int(((a.d[1] >> 28u) | (a.d[2] << 4u)) & 0x3FFFFFFFu);
+    int g3 = int(((a.d[2] >> 26u) | (a.d[3] << 6u)) & 0x3FFFFFFFu);
+    int g4 = int(((a.d[3] >> 24u) | (a.d[4] << 8u)) & 0x3FFFFFFFu);
+    int g5 = int(((a.d[4] >> 22u) | (a.d[5] << 10u)) & 0x3FFFFFFFu);
+    int g6 = int(((a.d[5] >> 20u) | (a.d[6] << 12u)) & 0x3FFFFFFFu);
+    int g7 = int(((a.d[6] >> 18u) | (a.d[7] << 14u)) & 0x3FFFFFFFu);
+    int g8 = int(a.d[7] >> 16u);
+
+    int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0, d8 = 0;
+    int e0 = 1, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0, e8 = 0;
+    int delta = 1;
+
+    for (uint batch = 0u; batch < 25u; ++batch) {
+        if ((g0 | g1 | g2 | g3 | g4 | g5 | g6 | g7 | g8) == 0) break;
+
+        DivSteps30Out ds = safegcd_divsteps30(delta, uint(f0), uint(g0));
+        delta = ds.delta;
+        int64_t u = int64_t(ds.u), v = int64_t(ds.v);
+        int64_t q = int64_t(ds.q), r = int64_t(ds.r);
+
+        int64_t cf = (u * int64_t(f0) + v * int64_t(g0)) >> 30;
+        int64_t cg = (q * int64_t(f0) + r * int64_t(g0)) >> 30;
+        cf += u * int64_t(f1) + v * int64_t(g1); cg += q * int64_t(f1) + r * int64_t(g1); f0 = int(cf) & 0x3FFFFFFF; g0 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f2) + v * int64_t(g2); cg += q * int64_t(f2) + r * int64_t(g2); f1 = int(cf) & 0x3FFFFFFF; g1 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f3) + v * int64_t(g3); cg += q * int64_t(f3) + r * int64_t(g3); f2 = int(cf) & 0x3FFFFFFF; g2 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f4) + v * int64_t(g4); cg += q * int64_t(f4) + r * int64_t(g4); f3 = int(cf) & 0x3FFFFFFF; g3 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f5) + v * int64_t(g5); cg += q * int64_t(f5) + r * int64_t(g5); f4 = int(cf) & 0x3FFFFFFF; g4 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f6) + v * int64_t(g6); cg += q * int64_t(f6) + r * int64_t(g6); f5 = int(cf) & 0x3FFFFFFF; g5 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f7) + v * int64_t(g7); cg += q * int64_t(f7) + r * int64_t(g7); f6 = int(cf) & 0x3FFFFFFF; g6 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        cf += u * int64_t(f8) + v * int64_t(g8); cg += q * int64_t(f8) + r * int64_t(g8); f7 = int(cf) & 0x3FFFFFFF; g7 = int(cg) & 0x3FFFFFFF; cf >>= 30; cg >>= 30;
+        f8 = int(cf); g8 = int(cg);
+
+        int sd = (d8 < 0) ? -1 : 0;
+        int se = (e8 < 0) ? -1 : 0;
+        int64_t md_init = int64_t(ds.u & sd) + int64_t(ds.v & se);
+        int64_t me_init = int64_t(ds.q & sd) + int64_t(ds.r & se);
+        int64_t cd = u * int64_t(d0) + v * int64_t(e0);
+        int64_t ce = q * int64_t(d0) + r * int64_t(e0);
+        int64_t md_adj = int64_t((uint(md_init) - (KNG_P_INV30 * uint(cd))) & 0x3FFFFFFFu);
+        int64_t me_adj = int64_t((uint(me_init) - (KNG_P_INV30 * uint(ce))) & 0x3FFFFFFFu);
+        int64_t md = md_init - md_adj;
+        int64_t me = me_init - me_adj;
+        cd = (cd - md * int64_t(977)) >> 30;
+        ce = (ce - me * int64_t(977)) >> 30;
+
+        cd += u * int64_t(d1) + v * int64_t(e1) - md * int64_t(4);
+        ce += q * int64_t(d1) + r * int64_t(e1) - me * int64_t(4);
+        d0 = int(cd) & 0x3FFFFFFF; e0 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+
+        cd += u * int64_t(d2) + v * int64_t(e2); ce += q * int64_t(d2) + r * int64_t(e2); d1 = int(cd) & 0x3FFFFFFF; e1 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        cd += u * int64_t(d3) + v * int64_t(e3); ce += q * int64_t(d3) + r * int64_t(e3); d2 = int(cd) & 0x3FFFFFFF; e2 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        cd += u * int64_t(d4) + v * int64_t(e4); ce += q * int64_t(d4) + r * int64_t(e4); d3 = int(cd) & 0x3FFFFFFF; e3 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        cd += u * int64_t(d5) + v * int64_t(e5); ce += q * int64_t(d5) + r * int64_t(e5); d4 = int(cd) & 0x3FFFFFFF; e4 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        cd += u * int64_t(d6) + v * int64_t(e6); ce += q * int64_t(d6) + r * int64_t(e6); d5 = int(cd) & 0x3FFFFFFF; e5 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        cd += u * int64_t(d7) + v * int64_t(e7); ce += q * int64_t(d7) + r * int64_t(e7); d6 = int(cd) & 0x3FFFFFFF; e6 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+
+        cd += u * int64_t(d8) + v * int64_t(e8) + (md << 16);
+        ce += q * int64_t(d8) + r * int64_t(e8) + (me << 16);
+        d7 = int(cd) & 0x3FFFFFFF; e7 = int(ce) & 0x3FFFFFFF; cd >>= 30; ce >>= 30;
+        d8 = int(cd); e8 = int(ce);
+    }
+
+    if (f8 < 0) {
+        int64_t n = int64_t(0);
+        n -= int64_t(d0); d0 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d1); d1 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d2); d2 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d3); d3 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d4); d4 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d5); d5 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d6); d6 = int(n) & 0x3FFFFFFF; n >>= 30;
+        n -= int64_t(d7); d7 = int(n) & 0x3FFFFFFF; n >>= 30;
+        d8 = int(n - int64_t(d8));
+    }
+    while (d8 < 0) {
+        int64_t p = int64_t(d0) + int64_t(0x3FFFFC2F); d0 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d1) + int64_t(0x3FFFFFFB);        d1 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d2) + int64_t(0x3FFFFFFF);        d2 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d3) + int64_t(0x3FFFFFFF);        d3 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d4) + int64_t(0x3FFFFFFF);        d4 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d5) + int64_t(0x3FFFFFFF);        d5 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d6) + int64_t(0x3FFFFFFF);        d6 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d7) + int64_t(0x3FFFFFFF);        d7 = int(p) & 0x3FFFFFFF; p >>= 30;
+        d8 = int(p + int64_t(d8) + int64_t(0xFFFF));
+    }
+    while (d8 >= 0x10000) {
+        int64_t p = int64_t(d0) - int64_t(0x3FFFFC2F); d0 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d1) - int64_t(0x3FFFFFFB);        d1 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d2) - int64_t(0x3FFFFFFF);        d2 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d3) - int64_t(0x3FFFFFFF);        d3 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d4) - int64_t(0x3FFFFFFF);        d4 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d5) - int64_t(0x3FFFFFFF);        d5 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d6) - int64_t(0x3FFFFFFF);        d6 = int(p) & 0x3FFFFFFF; p >>= 30;
+        p += int64_t(d7) - int64_t(0x3FFFFFFF);        d7 = int(p) & 0x3FFFFFFF; p >>= 30;
+        d8 = int(p + int64_t(d8) - int64_t(0xFFFF));
+    }
+
+    Fe256 res;
+    res.d[0] = uint(d0) | (uint(d1) << 30u);
+    res.d[1] = (uint(d1) >> 2u)  | (uint(d2) << 28u);
+    res.d[2] = (uint(d2) >> 4u)  | (uint(d3) << 26u);
+    res.d[3] = (uint(d3) >> 6u)  | (uint(d4) << 24u);
+    res.d[4] = (uint(d4) >> 8u)  | (uint(d5) << 22u);
+    res.d[5] = (uint(d5) >> 10u) | (uint(d6) << 20u);
+    res.d[6] = (uint(d6) >> 12u) | (uint(d7) << 18u);
+    res.d[7] = (uint(d7) >> 14u) | (uint(d8) << 16u);
+    return fe_norm(res);
+}
+
+Fe256 fe_sg_shuffle_up(Fe256 v, uint delta) {
+    Fe256 r;
+    r.d[0] = subgroupShuffleUp(v.d[0], delta);
+    r.d[1] = subgroupShuffleUp(v.d[1], delta);
+    r.d[2] = subgroupShuffleUp(v.d[2], delta);
+    r.d[3] = subgroupShuffleUp(v.d[3], delta);
+    r.d[4] = subgroupShuffleUp(v.d[4], delta);
+    r.d[5] = subgroupShuffleUp(v.d[5], delta);
+    r.d[6] = subgroupShuffleUp(v.d[6], delta);
+    r.d[7] = subgroupShuffleUp(v.d[7], delta);
+    return r;
+}
+
+Fe256 fe_sg_shuffle_down(Fe256 v, uint delta) {
+    Fe256 r;
+    r.d[0] = subgroupShuffleDown(v.d[0], delta);
+    r.d[1] = subgroupShuffleDown(v.d[1], delta);
+    r.d[2] = subgroupShuffleDown(v.d[2], delta);
+    r.d[3] = subgroupShuffleDown(v.d[3], delta);
+    r.d[4] = subgroupShuffleDown(v.d[4], delta);
+    r.d[5] = subgroupShuffleDown(v.d[5], delta);
+    r.d[6] = subgroupShuffleDown(v.d[6], delta);
+    r.d[7] = subgroupShuffleDown(v.d[7], delta);
+    return r;
+}
+
+Fe256 fe_sg_broadcast_first(Fe256 v) {
+    Fe256 r;
+    r.d[0] = subgroupBroadcastFirst(v.d[0]);
+    r.d[1] = subgroupBroadcastFirst(v.d[1]);
+    r.d[2] = subgroupBroadcastFirst(v.d[2]);
+    r.d[3] = subgroupBroadcastFirst(v.d[3]);
+    r.d[4] = subgroupBroadcastFirst(v.d[4]);
+    r.d[5] = subgroupBroadcastFirst(v.d[5]);
+    r.d[6] = subgroupBroadcastFirst(v.d[6]);
+    r.d[7] = subgroupBroadcastFirst(v.d[7]);
+    return r;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uvec4 lo = thread_acc[t * 4u + 0u];
+    uvec4 hi = thread_acc[t * 4u + 1u];
+    Fe256 acc;
+    acc.d[0] = lo.x; acc.d[1] = lo.y; acc.d[2] = lo.z; acc.d[3] = lo.w;
+    acc.d[4] = hi.x; acc.d[5] = hi.y; acc.d[6] = hi.z; acc.d[7] = hi.w;
+
+    Fe256 inv_thread;
+    if (VK_USE_SUBGROUP_INV != 0u) {
+        const uint sg_lane = gl_SubgroupInvocationID;
+        const uint sg_size = gl_SubgroupSize;
+
+        Fe256 inc_pref = acc;
+        for (uint off = 1u; off < sg_size; off <<= 1u) {
+            Fe256 up = fe_sg_shuffle_up(inc_pref, off);
+            if (sg_lane >= off) inc_pref = fe_mul(inc_pref, up);
+        }
+        Fe256 sh_pref   = fe_sg_shuffle_up(inc_pref, 1u);
+        Fe256 excl_pref = (sg_lane == 0u) ? fe_one() : sh_pref;
+
+        Fe256 inc_suff = acc;
+        for (uint off = 1u; off < sg_size; off <<= 1u) {
+            Fe256 dn = fe_sg_shuffle_down(inc_suff, off);
+            if (sg_lane + off < sg_size) inc_suff = fe_mul(inc_suff, dn);
+        }
+        Fe256 sh_suff   = fe_sg_shuffle_down(inc_suff, 1u);
+        Fe256 excl_suff = (sg_lane + 1u == sg_size) ? fe_one() : sh_suff;
+
+        Fe256 inv_total = fe_zero();
+        if (sg_lane == 0u) {
+            inv_total = fe_inv_safegcd30(inc_suff);
+        }
+        inv_total  = fe_sg_broadcast_first(inv_total);
+        inv_thread = fe_mul(inv_total, fe_mul(excl_pref, excl_suff));
+    } else {
+        inv_thread = fe_inv_safegcd30(acc);
+    }
+
+    thread_acc[t * 4u + 0u] = uvec4(inv_thread.d[0], inv_thread.d[1], inv_thread.d[2], inv_thread.d[3]);
+    thread_acc[t * 4u + 1u] = uvec4(inv_thread.d[4], inv_thread.d[5], inv_thread.d[6], inv_thread.d[7]);
+}

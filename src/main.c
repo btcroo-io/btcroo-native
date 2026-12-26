@@ -1258,6 +1258,8 @@ int main(int argc, char **argv) {
             vt = kng_cuda_backend_vtable();
         } else if (kng_metal_backend_vtable()->list_devices(probe, 1) > 0) {
             vt = kng_metal_backend_vtable();
+        } else if (kng_vulkan_amd_backend_vtable()->list_devices(probe, 1) > 0) {
+            vt = kng_vulkan_amd_backend_vtable();
         } else {
             vt = kng_cpu_backend_vtable();
         }
@@ -1266,12 +1268,19 @@ int main(int argc, char **argv) {
     if (opts.list_devices) {
         kng_gpu_device_info_t devs[16];
         int n = vt->list_devices(devs, 16);
+        const bool is_cuda   = (strcmp(vt->engine_name, "cuda") == 0);
+        const bool is_vulkan = (strcmp(vt->engine_name, "vulkan") == 0);
+        const bool is_cpu    = (strcmp(vt->engine_name, "cpu") == 0);
+        const char *arch_pfx  = is_cuda ? "sm_" : (is_vulkan ? "vk_" : "v");
+        const char *arch_sep  = is_cuda ? "" : ".";
+        const char *unit_name = is_cuda ? "SMs" : (is_cpu ? "threads" : "CUs");
         printf("Detected %d '%s' GPU(s):\n", n, vt->engine_name);
         for (int i = 0; i < n; ++i) {
-            printf("  [%d] %s | sm_%u%u | %u SMs | %.2f GiB VRAM | PCI %s | rec_walkers=%u\n",
+            printf("  [%d] %s | %s%u%s%u | %u %s | %.2f GiB VRAM | PCI %s | rec_walkers=%u\n",
                    devs[i].device_index, devs[i].name,
-                   devs[i].compute_major, devs[i].compute_minor,
-                   devs[i].sm_count, (double)devs[i].vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                   arch_pfx, devs[i].compute_major, arch_sep, devs[i].compute_minor,
+                   devs[i].sm_count, unit_name,
+                   (double)devs[i].vram_bytes / (1024.0 * 1024.0 * 1024.0),
                    devs[i].pci_bus_id, devs[i].recommended_walkers);
         }
         return 0;

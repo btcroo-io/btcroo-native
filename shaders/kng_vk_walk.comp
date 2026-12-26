@@ -1,0 +1,309 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "kng_vk_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+
+layout(constant_id = 1) const uint VK_B_TH         = 16u;
+layout(constant_id = 2) const uint VK_USE_TREE_INV = 1u;
+
+shared Fe256 tg_jx[52];
+shared Fe256 tg_jy[52];
+shared uvec4 tg_jm[52];
+shared Fe256 s_tree[512];
+shared uint  s_stats[4];
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint local_x = gl_WorkGroupSize.x;
+
+    for (uint k = tid; k < KNG_LUT_TOT; k += local_x) {
+        Fe256 jx, jy;
+        uvec4 jm;
+        load_jump_lut(k, jx, jy, jm);
+        tg_jx[k] = jx;
+        tg_jy[k] = jy;
+        tg_jm[k] = jm;
+    }
+    if (tid < 4u) s_stats[tid] = 0u;
+    memoryBarrierShared();
+    barrier();
+
+    const uint stride         = params.num_walkers;
+    const uint walkers_per_tg = local_x * VK_B_TH;
+    const uint base           = gl_WorkGroupID.x * walkers_per_tg + tid;
+    const uint any_dp_hi      = (params.enable_micro_dp != 0u && params.micro_dp_hi > params.dp_thresh_hi)
+                              ? params.micro_dp_hi : params.dp_thresh_hi;
+    const uvec2 max_trail     = uvec2(params.max_trail_ticks_lo, params.max_trail_ticks_hi);
+
+    const uint g_id   = tid >> 5u;
+    const uint lane   = tid & 31u;
+    const uint base32 = g_id * 64u;
+
+    uint ord_local = 0u, esc_local = 0u, brent_local = 0u, ovf_local = 0u;
+
+    for (uint step = 0u; step < params.steps_per_dispatch; ++step) {
+        const bool do_rare = (((params.batch_base_lo + step) & params.k_br_mask) == 0u);
+
+        /* 1. Forward thread prefix pass (b = 0..VK_B_TH-1); store pref in pts_u4 planes 6..7 */
+        Fe256 acc = fe_one();
+        uint alive_lo = 0u, alive_hi = 0u;
+        uint zero_lo  = 0u, zero_hi  = 0u;
+        for (uint b = 0u; b < VK_B_TH; ++b) {
+            uint idx = base + b * local_x;
+            Fe256 dx = fe_one();
+            if (idx < stride) {
+                uint flags = meta[KNG_META_FLAGS * stride + idx];
+                if (kng_flag_mode(flags) != KNG_MODE_DEAD) {
+                    if (b < 32u) alive_lo |= (1u << b);
+                    else         alive_hi |= (1u << (b - 32u));
+                    uint jt = kng_flag_j_next(flags);
+                    Fe256 wx = pt_load(0u, stride, idx);
+                    dx = fe_sub(wx, tg_jx[jt]);
+                    if (fe_is_zero(dx)) {
+                        if (b < 32u) zero_lo |= (1u << b);
+                        else         zero_hi |= (1u << (b - 32u));
+                        dx = fe_one();
+                    }
+                }
+                if (b > 0u) pt_store(6u, stride, idx, acc);
+            }
+            acc = (b == 0u) ? dx : fe_mul(acc, dx);
+        }
+
+        /* 2. Batch inversion: 32-lane LDS binary tree or per-thread SafeGCD */
+        Fe256 inv_thread;
+        if (VK_USE_TREE_INV != 0u) {
+            s_tree[base32 + 32u + lane] = acc;
+            memoryBarrierShared();
+            barrier();
+
+            if (lane < 16u) {
+                s_tree[base32 + 16u + lane] = fe_mul(
+                    s_tree[base32 + 32u + 2u * lane],
+                    s_tree[base32 + 32u + 2u * lane + 1u]
+                );
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (lane < 8u) {
+                s_tree[base32 + 8u + lane] = fe_mul(
+                    s_tree[base32 + 16u + 2u * lane],
+                    s_tree[base32 + 16u + 2u * lane + 1u]
+                );
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (lane < 4u) {
+                s_tree[base32 + 4u + lane] = fe_mul(
+                    s_tree[base32 + 8u + 2u * lane],
+                    s_tree[base32 + 8u + 2u * lane + 1u]
+                );
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (lane < 2u) {
+                s_tree[base32 + 2u + lane] = fe_mul(
+                    s_tree[base32 + 4u + 2u * lane],
+                    s_tree[base32 + 4u + 2u * lane + 1u]
+                );
+            }
+            memoryBarrierShared();
+            barrier();
+
+            if (lane == 0u) {
+                Fe256 root = fe_mul(s_tree[base32 + 2u], s_tree[base32 + 3u]);
+                s_tree[base32 + 1u] = fe_inv_safegcd_vt(root);
+            }
+            memoryBarrierShared();
+            barrier();
+
+            /* 5-level down-sweep: sz = 1, 2, 4, 8, 16 */
+            for (uint sz = 1u; sz <= 16u; sz <<= 1u) {
+                if (lane < sz) {
+                    uint p_idx = base32 + sz + lane;
+                    uint l_idx = base32 + 2u * sz + 2u * lane;
+                    uint r_idx = l_idx + 1u;
+                    Fe256 inv_p = s_tree[p_idx];
+                    Fe256 left  = s_tree[l_idx];
+                    Fe256 right = s_tree[r_idx];
+                    s_tree[l_idx] = fe_mul(inv_p, right);
+                    s_tree[r_idx] = fe_mul(inv_p, left);
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+
+            inv_thread = s_tree[base32 + 32u + lane];
+        } else {
+            inv_thread = fe_inv_safegcd_vt(acc);
+        }
+
+        /* 3. Backward suffix & exact Wormhole V2 step pass (b = VK_B_TH-1..0) */
+        for (int bi = int(VK_B_TH) - 1; bi >= 0; --bi) {
+            uint b = uint(bi);
+            bool is_alive = (b < 32u)
+                ? ((alive_lo & (1u << b)) != 0u)
+                : ((alive_hi & (1u << (b - 32u))) != 0u);
+            if (!is_alive) continue;
+
+            uint idx = base + b * local_x;
+            bool is_zero = (b < 32u)
+                ? ((zero_lo & (1u << b)) != 0u)
+                : ((zero_hi & (1u << (b - 32u))) != 0u);
+            if (is_zero) {
+                meta[KNG_META_FLAGS * stride + idx] = kng_dead_flags();
+                ovf_local++;
+                continue;
+            }
+
+            uint flags    = meta[KNG_META_FLAGS * stride + idx];
+            uint mode     = kng_flag_mode(flags);
+            uint step_neg = kng_flag_step_neg(flags);
+            uint old_eps  = kng_flag_eps_neg(flags);
+            int  a0       = kng_flag_a0(flags);
+            uint esc_att  = kng_flag_esc_att(flags);
+            uint it       = kng_flag_i_cur(flags);
+            uint jt       = kng_flag_j_next(flags);
+
+            Fe256 old_wx = pt_load(0u, stride, idx);
+            Fe256 wlam   = pt_load(2u, stride, idx);
+            uvec4 old_dl = uvec4(
+                meta[KNG_META_DL0 * stride + idx],
+                meta[KNG_META_DL1 * stride + idx],
+                meta[KNG_META_DL2 * stride + idx],
+                meta[KNG_META_DL3 * stride + idx]
+            );
+
+            Fe256 jx_it = tg_jx[it], jy_it = tg_jy[it];
+            Fe256 jx_jt = tg_jx[jt], jy_jt = tg_jy[jt];
+            Fe256 dx = fe_sub(old_wx, jx_jt);
+            Fe256 pref_b = (b > 0u) ? pt_load(6u, stride, idx) : fe_one();
+            Fe256 inv_dx = fe_mul(inv_thread, pref_b);
+            if (b > 0u) inv_thread = fe_mul(inv_thread, dx);
+
+            Fe256 da = fe_sub(jx_jt, jx_it);
+            Fe256 db = (step_neg != 0u) ? fe_sub(jy_it, jy_jt) : fe_add(jy_it, jy_jt);
+            Fe256 lam_cur = fe_add(wlam, fe_mul(fe_add(fe_mul(wlam, da), db), inv_dx));
+            if (step_neg == 0u && !fe_is_zero(lam_cur)) lam_cur = fe_neg(lam_cur);
+            Fe256 rx = fe_sub(fe_sub(fe_sqr(lam_cur), old_wx), jx_jt);
+
+            int sgn = fe_limb7_msb_sign(jy_jt, lam_cur, fe_sub(rx, jx_jt));
+            if (sgn == 0) {
+                meta[KNG_META_FLAGS * stride + idx] = kng_dead_flags();
+                ovf_local++;
+                continue;
+            }
+            uint raw_neg = (sgn < 0) ? 1u : 0u;
+
+            if (jt < KNG_JUMP_COUNT) ord_local++;
+            else if (jt < KNG_HOT_JUMP_TOT) esc_local++;
+            else brent_local++;
+
+            uvec4 dl = u128_add(old_dl, tg_jm[jt]);
+            uint eps_step = old_eps ^ raw_neg;
+            if (raw_neg != 0u) dl = u128_neg(dl);
+
+            uint rx_d5 = rx.d[5];
+            if (rx_d5 <= any_dp_hi) {
+                uint rx_d4 = rx.d[4];
+                if ((rx_d5 < params.dp_thresh_hi) || (rx_d5 == params.dp_thresh_hi && rx_d4 < params.dp_thresh_lo)) {
+                    emit_dp_record(stride, idx, rx, eps_step, a0, dl, params.sched_L, params.k_br_mask, 0u);
+                    pt_store(0u, stride, idx, rx);
+                    pt_store(2u, stride, idx, lam_cur);
+                    meta[KNG_META_DL0 * stride + idx] = dl.x;
+                    meta[KNG_META_DL1 * stride + idx] = dl.y;
+                    meta[KNG_META_DL2 * stride + idx] = dl.z;
+                    meta[KNG_META_DL3 * stride + idx] = dl.w;
+                    meta[KNG_META_FLAGS * stride + idx] = kng_dead_flags();
+                    continue;
+                } else if (params.enable_micro_dp != 0u &&
+                           ((rx_d5 < params.micro_dp_hi) || (rx_d5 == params.micro_dp_hi && rx_d4 < params.micro_dp_lo))) {
+                    emit_dp_record(stride, idx, rx, eps_step, a0, dl, params.sched_L, params.k_br_mask, 1u);
+                }
+            }
+
+            uint jc = kng_wh_main_j(rx.d[2], rx.d[3]);
+            uint next_mode = mode;
+            Fe256 wx_out;
+            uvec4 dl_out;
+            uint step_neg_out, eps_out, esc_att_out, i_cur_out, j_next_out;
+
+            if (mode == KNG_MODE_CANON_ESC) {
+                wx_out = rx; dl_out = dl;
+                eps_out = eps_step; i_cur_out = jt; step_neg_out = raw_neg;
+                esc_att_out = 0u; j_next_out = jc;
+            } else if (raw_neg == 1u && jc == jt) {
+                if (jt < KNG_JUMP_COUNT && fe_cmp(old_wx, rx) < 0) {
+                    wx_out = old_wx; dl_out = old_dl;
+                    eps_out = old_eps; i_cur_out = jt; step_neg_out = 1u;
+                    esc_att_out = 1u;
+                    j_next_out = kng_wh_esc_j(old_wx.d[0], old_wx.d[1], 0u);
+                } else {
+                    wx_out = rx; dl_out = dl;
+                    eps_out = eps_step; i_cur_out = jt; step_neg_out = 1u;
+                    j_next_out = kng_wh_esc_j(rx.d[0], rx.d[1], esc_att);
+                    esc_att_out = (esc_att + 1u) & 3u;
+                }
+            } else {
+                wx_out = rx; dl_out = dl;
+                eps_out = eps_step; i_cur_out = jt; step_neg_out = raw_neg;
+                esc_att_out = 0u; j_next_out = jc;
+            }
+
+            if (mode != KNG_MODE_NORM || do_rare) {
+                uint r0 = meta[KNG_META_RARE_0 * stride + idx];
+                uint r1 = meta[KNG_META_RARE_1 * stride + idx];
+                uint r2 = meta[KNG_META_RARE_2 * stride + idx];
+                uint r3 = meta[KNG_META_RARE_3 * stride + idx];
+                uint r4 = meta[KNG_META_RARE_4 * stride + idx];
+                uint r5 = meta[KNG_META_RARE_5 * stride + idx];
+                uint r6 = meta[KNG_META_RARE_6 * stride + idx];
+                uint r7 = meta[KNG_META_RARE_7 * stride + idx];
+                uint r8 = meta[KNG_META_RARE_8 * stride + idx];
+                wh_step_rare(next_mode, j_next_out, r0, r1, r2, r3, r4, r5, r6, r7, r8,
+                             wx_out.d[0], wx_out.d[1], esc_att_out, do_rare, max_trail);
+                meta[KNG_META_RARE_0 * stride + idx] = r0;
+                meta[KNG_META_RARE_1 * stride + idx] = r1;
+                meta[KNG_META_RARE_2 * stride + idx] = r2;
+                meta[KNG_META_RARE_3 * stride + idx] = r3;
+                meta[KNG_META_RARE_4 * stride + idx] = r4;
+                meta[KNG_META_RARE_5 * stride + idx] = r5;
+                meta[KNG_META_RARE_6 * stride + idx] = r6;
+                meta[KNG_META_RARE_7 * stride + idx] = r7;
+                meta[KNG_META_RARE_8 * stride + idx] = r8;
+                if (next_mode == KNG_MODE_DEAD) ovf_local++;
+            }
+
+            pt_store(0u, stride, idx, wx_out);
+            pt_store(2u, stride, idx, lam_cur);
+            meta[KNG_META_DL0 * stride + idx] = dl_out.x;
+            meta[KNG_META_DL1 * stride + idx] = dl_out.y;
+            meta[KNG_META_DL2 * stride + idx] = dl_out.z;
+            meta[KNG_META_DL3 * stride + idx] = dl_out.w;
+            meta[KNG_META_FLAGS * stride + idx] = (next_mode == KNG_MODE_DEAD)
+                ? kng_dead_flags()
+                : kng_pack_flags_wh(next_mode, step_neg_out, eps_out, a0, esc_att_out, i_cur_out, j_next_out, 0u);
+        }
+    }
+
+    /* 4. Workgroup-level counter reduction -> at most 4 global atomicAdds per workgroup */
+    if (ord_local   != 0u) atomicAdd(s_stats[0], ord_local);
+    if (esc_local   != 0u) atomicAdd(s_stats[1], esc_local);
+    if (brent_local != 0u) atomicAdd(s_stats[2], brent_local);
+    if (ovf_local   != 0u) atomicAdd(s_stats[3], ovf_local);
+    memoryBarrierShared();
+    barrier();
+
+    if (tid == 0u) {
+        if (s_stats[0] != 0u) atomicAdd(dp_ring.ord_steps,    s_stats[0]);
+        if (s_stats[1] != 0u) atomicAdd(dp_ring.esc_steps,    s_stats[1]);
+        if (s_stats[2] != 0u) atomicAdd(dp_ring.brent_steps,  s_stats[2]);
+        if (s_stats[3] != 0u) atomicAdd(dp_ring.ovf_respawns, s_stats[3]);
+    }
+}

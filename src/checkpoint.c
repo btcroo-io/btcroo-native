@@ -430,8 +430,8 @@ static bool flush_and_sync_file(FILE *fp) {
 #endif
 }
 
-static void sync_parent_dir_best_effort(const char *file_path) {
 #if !defined(_WIN32)
+static void sync_parent_dir_best_effort(const char *file_path) {
     if (!file_path || !file_path[0]) return;
     char dir_buf[1024];
     const char *slash = strrchr(file_path, '/');
@@ -454,10 +454,8 @@ static void sync_parent_dir_best_effort(const char *file_path) {
         (void)fsync(dfd);
         close(dfd);
     }
-#else
-    (void)file_path;
-#endif
 }
+#endif
 
 static bool atomic_rename_file(const char *tmp_path, const char *dst_path) {
 #if defined(_WIN32)

@@ -4,8 +4,25 @@ project(btcroo_native LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/utf-8>)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
 option(KNG_ENABLE_CUDA "Build NVIDIA CUDA GPU backend (sm_61..sm_120)" ON)
 option(KNG_ENABLE_CURL "Use libcurl on POSIX hosts (Windows uses WinHTTP)" ON)
+
+if(APPLE)
+    enable_language(OBJC)
+    set(KNG_METAL_SOURCES src/metal_backend.m)
+    set_source_files_properties(src/metal_backend.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    find_library(APPLE_METAL_FW Metal REQUIRED)
+    find_library(APPLE_FOUNDATION_FW Foundation REQUIRED)
+    set(KNG_METAL_LIBS ${APPLE_METAL_FW} ${APPLE_FOUNDATION_FW})
+else()
+    set(KNG_METAL_SOURCES src/metal_stub.c)
+    set(KNG_METAL_LIBS)
+endif()
 
 set(KNG_CORE_SOURCES
     src/secp256k1_host.c
@@ -23,8 +40,10 @@ set(KNG_CLIENT_SOURCES
     ${KNG_CORE_SOURCES}
     src/pool_client.c
     src/supervisor.c
-    src/vulkan_amd_stub.c
+    src/vulkan_backend.c
     src/cpu_kangaroo.c
+    src/webui_bridge.c
+    ${KNG_METAL_SOURCES}
     src/p71_engine.c
     src/p71_main.c
     src/glv6_engine.c
@@ -37,12 +56,23 @@ if(NOT WIN32 AND KNG_ENABLE_CURL)
 endif()
 
 # Standalone host parity & safety verification binary (no CUDA required)
-add_executable(verify_parity ${KNG_CORE_SOURCES} src/pool_client.c src/supervisor.c src/bsgs_engine.c src/p71_engine.c src/glv6_engine.c src/verify_parity.c)
+add_executable(verify_parity
+    ${KNG_CORE_SOURCES}
+    src/pool_client.c
+    src/supervisor.c
+    src/cpu_kangaroo.c
+    src/webui_bridge.c
+    ${KNG_METAL_SOURCES}
+    src/bsgs_engine.c
+    src/p71_engine.c
+    src/glv6_engine.c
+    src/verify_parity.c
+)
 target_include_directories(verify_parity PRIVATE include)
 if(WIN32)
-    target_link_libraries(verify_parity PRIVATE winhttp)
+    target_link_libraries(verify_parity PRIVATE winhttp advapi32)
 else()
-    target_link_libraries(verify_parity PRIVATE m pthread)
+    target_link_libraries(verify_parity PRIVATE m pthread ${KNG_METAL_LIBS})
     if(UNIX AND NOT APPLE)
         target_link_libraries(verify_parity PRIVATE dl)
     endif()
@@ -52,7 +82,7 @@ else()
     endif()
 endif()
 if(NOT MSVC)
-    target_compile_options(verify_parity PRIVATE -O3 -Wall -Wextra -Werror)
+    target_compile_options(verify_parity PRIVATE $<$<COMPILE_LANGUAGE:C>:-O3 -Wall -Wextra -Werror>)
 endif()
 
 # Standalone Sub-70-Bit BSGS Engine binary (btcroo-bsgs)
@@ -62,7 +92,7 @@ if(NOT WIN32)
     target_link_libraries(btcroo-bsgs PRIVATE m pthread)
 endif()
 if(NOT MSVC)
-    target_compile_options(btcroo-bsgs PRIVATE -O3 -Wall -Wextra -Werror)
+    target_compile_options(btcroo-bsgs PRIVATE $<$<COMPILE_LANGUAGE:C>:-O3 -Wall -Wextra -Werror>)
 endif()
 
 # Native GPU Client binary
@@ -101,9 +131,9 @@ if(KNG_ENABLE_CUDA)
 endif()
 
 if(WIN32)
-    target_link_libraries(btcroo-native PRIVATE winhttp)
+    target_link_libraries(btcroo-native PRIVATE winhttp advapi32)
 else()
-    target_link_libraries(btcroo-native PRIVATE m pthread)
+    target_link_libraries(btcroo-native PRIVATE m pthread ${KNG_METAL_LIBS})
     if(UNIX AND NOT APPLE)
         target_link_libraries(btcroo-native PRIVATE dl)
     endif()

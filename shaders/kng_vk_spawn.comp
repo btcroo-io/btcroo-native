@@ -1,0 +1,183 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "kng_vk_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint VK_USE_W_HOT = 0u;
+
+layout(std430, set = 0, binding = 5) buffer HotBuf {
+    uvec4 w_hot_u4[];
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.spawn_count) return;
+    uint idx = params.spawn_offset + gid;
+    const uint stride = params.num_walkers;
+    if (idx >= stride) return;
+    if (kng_flag_mode(meta[KNG_META_FLAGS * stride + idx]) != KNG_MODE_DEAD) return;
+
+    const uint R     = params.sched_R;
+    const uint NbT   = params.sched_NbT;
+    const uint NbW   = params.sched_NbW;
+    const uint S     = params.sched_S;
+    const uint NV    = params.sched_NV;
+    const uint L     = params.sched_L;
+    const uint tmode = params.sched_tame_mode;
+
+    uint rlo = meta[KNG_META_RNG_LO * stride + idx];
+    uint rhi = meta[KNG_META_RNG_HI * stride + idx];
+    if (rlo == 0u && rhi == 0u) rlo = idx + 1u;
+
+    uint col = rng_step(rlo, rhi) % NV;
+    float u01 = float(rng_step(rlo, rhi)) * (1.0 / 4294967296.0);
+    uint snv = S * NV;
+    uint stg = (params.stage < S) ? params.stage : (S - 1u);
+    uint aoff = stg * NV + col;
+    float aprob = uintBitsToFloat(sched[KNG_SCHED_HDR + aoff]);
+    uint aidx = sched[KNG_SCHED_HDR + snv + aoff];
+    uint lo = (u01 < aprob) ? col : aidx;
+    if (lo >= NV) lo = col;
+
+    uint ia = 0u, p = 0u, d = 0u;
+    if (lo < NbT * R) {
+        ia = 0u; p = lo / R; d = lo % R;
+    } else {
+        uint t = lo - NbT * R;
+        uint sa = NbW * R;
+        ia = 1u + (t / sa);
+        if (ia >= 4u) ia = 3u;
+        uint rem = t % sa;
+        p = rem / R;
+        d = rem % R;
+    }
+
+    int ro_off = int(sched[124u + ia * R + d]);
+    int cnt    = int(sched[124u + ia * R + d + 1u]) - ro_off;
+    uint r_val = 0u;
+    uint r_rnd = rng_step(rlo, rhi);
+    if (cnt > 0) {
+        r_val = sched[KNG_SCHED_HDR + 2u * snv + uint(ro_off) + (r_rnd % uint(cnt))];
+    }
+
+    S192 U = s192_zero();
+    if (ia == 0u && (tmode == 0u || (tmode == 3u && p == 0u))) {
+        S192 H_T;
+        for (uint i = 0u; i < 6u; ++i) H_T.w[i] = sched[118u + i];
+        S192 n_pts = s192_udiv_u32(H_T, L);
+        S192 q_mag = s192_zero();
+        for (int att = 0; att < 8; ++att) {
+            S192 cand;
+            for (uint i = 0u; i < 6u; ++i) cand.w[i] = rng_step(rlo, rhi);
+            q_mag = s192_mask_below(cand, n_pts);
+            if (s192_cmp_u(q_mag, n_pts) < 0) break;
+        }
+        if (s192_cmp_u(q_mag, n_pts) >= 0) q_mag = s192_sub(q_mag, n_pts);
+        S192 mag = s192_add(s192_mul_u32(q_mag, L), s192_from_u32(r_val));
+        U = ((rng_step(rlo, rhi) & 1u) != 0u) ? s192_neg(mag) : mag;
+        if (s192_is_zero(U)) U = s192_from_u32(L);
+    } else {
+        uint p_sp = (ia > 0u || tmode != 3u) ? p : (p - 1u);
+        S192 B;
+        for (uint i = 0u; i < 6u; ++i) B.w[i] = sched[16u + ia * 6u + i];
+        S192 lo_u = s192_mul_u32(B, p_sp);
+        uint mod_lo = s192_umod_u32(lo_u, L);
+        uint adj = ((r_val + L) - mod_lo) % L;
+        S192 first = s192_add(lo_u, s192_from_u32(adj));
+        S192 n_pts = s192_udiv_u32(B, L);
+        S192 q_off = s192_zero();
+        for (int att = 0; att < 8; ++att) {
+            S192 cand;
+            for (uint i = 0u; i < 6u; ++i) cand.w[i] = rng_step(rlo, rhi);
+            q_off = s192_mask_below(cand, n_pts);
+            if (s192_cmp_u(q_off, n_pts) < 0) break;
+        }
+        if (s192_cmp_u(q_off, n_pts) >= 0) q_off = s192_sub(q_off, n_pts);
+        S192 mag = s192_add(first, s192_mul_u32(q_off, L));
+        if (s192_is_zero(mag)) mag = s192_from_u32(L);
+        U = ((rng_step(rlo, rhi) & 1u) != 0u) ? s192_neg(mag) : mag;
+    }
+
+    int a0 = int(sched[ia]);
+    bool ok = false;
+    Fe256 aff_x = fe_zero(), aff_y = fe_zero();
+    for (int att = 0; att < 2; ++att) {
+        JacPt jp = JacPt(fe_zero(), fe_zero(), fe_one(), 1u);
+        if (ia > 0u) {
+            jp.x = fe_load_lut(12160u + ia * 8u);
+            jp.y = fe_load_lut(12288u + ia * 8u);
+            jp.z = fe_one();
+            jp.inf = 0u;
+        }
+        bool neg_u = s192_is_neg(U);
+        S192 au = neg_u ? s192_neg(U) : U;
+        for (uint w = 0u; w < 6u; ++w) {
+            uint word = au.w[w];
+            for (uint b_off = 0u; b_off < 4u; ++b_off) {
+                uint nib = (word >> (b_off * 8u)) & 0xFFu;
+                if (nib != 0u) {
+                    uint gidx = (w * 4u + b_off) * 256u + nib;
+                    Fe256 gx = fe_load_lut(12416u + gidx * 8u);
+                    Fe256 gy = fe_load_lut(61568u + gidx * 8u);
+                    if (neg_u) gy = fe_neg(gy);
+                    jp = jac_madd(jp, gx, gy);
+                }
+            }
+        }
+        if (jp.inf == 0u && !fe_is_zero(jp.z)) {
+            Fe256 inv_z = fe_inv_safegcd_vt(jp.z);
+            Fe256 inv_z2 = fe_sqr(inv_z);
+            Fe256 inv_z3 = fe_mul(inv_z2, inv_z);
+            aff_x = fe_mul(jp.x, inv_z2);
+            aff_y = fe_mul(jp.y, inv_z3);
+            if (!fe_is_zero(aff_y)) { ok = true; break; }
+        }
+        U = s192_add(U, s192_from_u32(L));
+    }
+
+    meta[KNG_META_RNG_LO * stride + idx] = rlo;
+    meta[KNG_META_RNG_HI * stride + idx] = rhi;
+    if (!ok) { meta[KNG_META_FLAGS * stride + idx] = kng_dead_flags(); return; }
+
+    uint eps_neg = fe_le_half_p(aff_y) ? 0u : 1u;
+    Fe256 y_pos = (eps_neg != 0u) ? fe_neg(aff_y) : aff_y;
+    Fe256 jx0, jy0;
+    uvec4 jm0;
+    load_jump_lut(0u, jx0, jy0, jm0);
+    uint i_cur = fe_eq(aff_x, jx0) ? 1u : 0u;
+    if (i_cur != 0u) {
+        load_jump_lut(1u, jx0, jy0, jm0);
+        if (fe_eq(aff_x, jx0)) { meta[KNG_META_FLAGS * stride + idx] = kng_dead_flags(); return; }
+    }
+    Fe256 wlam = fe_mul(fe_sub(y_pos, jy0), fe_inv_safegcd_vt(fe_sub(aff_x, jx0)));
+    uint j_next = kng_wh_main_j(aff_x.d[2], aff_x.d[3]);
+
+    pt_store(0u, stride, idx, aff_x);
+    pt_store(2u, stride, idx, wlam);
+    if (VK_USE_W_HOT != 0u) {
+        uint tbase = (idx >> 5u) * 224u + (idx & 31u);
+        w_hot_u4[tbase +   0u] = uvec4(aff_x.d[0], aff_x.d[1], aff_x.d[2], aff_x.d[3]);
+        w_hot_u4[tbase +  32u] = uvec4(aff_x.d[4], aff_x.d[5], aff_x.d[6], aff_x.d[7]);
+        w_hot_u4[tbase +  64u] = uvec4(wlam.d[0],  wlam.d[1],  wlam.d[2],  wlam.d[3]);
+        w_hot_u4[tbase +  96u] = uvec4(wlam.d[4],  wlam.d[5],  wlam.d[6],  wlam.d[7]);
+        w_hot_u4[tbase + 128u] = uvec4(0u, 0u, 0u, 0u);
+    }
+    for (uint k = 0u; k < 6u; ++k) meta[(KNG_META_S0_0 + k) * stride + idx] = U.w[k];
+    meta[KNG_META_DL0 * stride + idx] = 0u;
+    meta[KNG_META_DL1 * stride + idx] = 0u;
+    meta[KNG_META_DL2 * stride + idx] = 0u;
+    meta[KNG_META_DL3 * stride + idx] = 0u;
+
+    uvec2 st64 = kng_wh_state64(aff_x.d[0], aff_x.d[1], j_next, 0u);
+    meta[KNG_META_FLAGS  * stride + idx] = kng_pack_flags_wh(KNG_MODE_NORM, 1u, eps_neg, a0, 0u, i_cur, j_next, 0u);
+    meta[KNG_META_RARE_0 * stride + idx] = st64.x;
+    meta[KNG_META_RARE_1 * stride + idx] = st64.y;
+    meta[KNG_META_RARE_2 * stride + idx] = st64.x;
+    meta[KNG_META_RARE_3 * stride + idx] = st64.y;
+    meta[KNG_META_RARE_4 * stride + idx] = (1u << 27u);
+    meta[KNG_META_RARE_5 * stride + idx] = 0u;
+    meta[KNG_META_RARE_6 * stride + idx] = 0u;
+    meta[KNG_META_RARE_7 * stride + idx] = 0u;
+    meta[KNG_META_RARE_8 * stride + idx] = 0u;
+}

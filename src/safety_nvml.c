@@ -18,6 +18,9 @@
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#    define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#  endif
 #else
 #  include <dirent.h>
 #  include <dlfcn.h>
@@ -60,6 +63,39 @@ typedef struct {
     fn_nvmlDeviceGetPowerUsage          get_power_fn;
     fn_nvmlDeviceGetUtilizationRates    get_util_fn;
 } kng_nvml_api_t;
+
+typedef enum {
+    TELEM_NVML            = 0,
+    TELEM_AMD_LINUX_SYSFS = 1,
+    TELEM_AMD_WIN_ADLX    = 2
+} kng_telem_kind_t;
+
+typedef struct kng_adlx_gpu kng_adlx_gpu_t;
+typedef struct kng_adlx_gpu_list kng_adlx_gpu_list_t;
+typedef struct kng_adlx_gpu_metrics kng_adlx_gpu_metrics_t;
+typedef struct kng_adlx_perf_mon kng_adlx_perf_mon_t;
+typedef struct kng_adlx_sys kng_adlx_sys_t;
+
+typedef struct {
+    kng_telem_kind_t kind;
+    union {
+        struct {
+            kng_nvml_api_t *api;
+            nvmlDevice_t    dev;
+        } nvml;
+        struct {
+            char hwmon_dir[512];
+            char device_dir[512];
+        } amd_sysfs;
+        struct {
+            void                 *lib_handle;
+            int (__cdecl         *terminate_fn)(void);
+            kng_adlx_sys_t       *sys;
+            kng_adlx_perf_mon_t  *perf;
+            kng_adlx_gpu_t       *gpu;
+        } amd_adlx;
+    } u;
+} kng_telem_ctx_t;
 
 /* ==================== Safety Profiles ==================== */
 
@@ -117,9 +153,6 @@ static void dyn_close(void *lib) {
 static kng_nvml_api_t *nvml_try_load(void) {
     void *lib = NULL;
 #if defined(_WIN32)
-#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#    define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
-#  endif
     char sys_dir[MAX_PATH];
     UINT slen = GetSystemDirectoryA(sys_dir, (UINT)sizeof(sys_dir));
     if (slen > 0u && slen < sizeof(sys_dir) - 16u) {
@@ -210,6 +243,403 @@ static bool wd_is_non_nvidia_host_managed(const char *pci_bus_id) {
            strncmp(pci_bus_id, "cpu", 3) == 0;
 }
 
+/* ==================== Dynamic Read-Only AMD Telemetry Loaders ==================== */
+
+#if defined(__linux__)
+static bool wd_looks_like_pci_bdf(const char *s) {
+    if (!s || !s[0]) return false;
+    bool has_colon = false;
+    bool has_dot = false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ':') {
+            has_colon = true;
+        } else if (c == '.') {
+            has_dot = true;
+        } else if (!isxdigit(c)) {
+            return false;
+        }
+    }
+    return has_colon && has_dot;
+}
+
+static bool sysfs_read_i64(const char *dir, const char *name, int64_t *out_val) {
+    char path[600];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    char buf[64];
+    bool ok = false;
+    if (fgets(buf, sizeof(buf), fp)) {
+        char *endp = NULL;
+        long long v = strtoll(buf, &endp, 10);
+        if (endp != buf) {
+            *out_val = (int64_t)v;
+            ok = true;
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static kng_telem_ctx_t *amd_linux_sysfs_try_open(const char *pci_bus_id, int32_t fallback_index) {
+    DIR *drm = opendir("/sys/class/drm");
+    if (!drm) return NULL;
+
+    typedef struct {
+        int  card_num;
+        char device_dir[512];
+        char pci_slot[64];
+    } amd_drm_card_t;
+
+    amd_drm_card_t cards[64];
+    int n_cards = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(drm)) != NULL && n_cards < 64) {
+        if (strncmp(ent->d_name, "card", 4) != 0 || !isdigit((unsigned char)ent->d_name[4])) {
+            continue;
+        }
+        bool digits_only = true;
+        for (const char *p = ent->d_name + 4; *p; ++p) {
+            if (!isdigit((unsigned char)*p)) {
+                digits_only = false;
+                break;
+            }
+        }
+        if (!digits_only) continue;
+
+        char dev_dir[512];
+        int dn = snprintf(dev_dir, sizeof(dev_dir), "/sys/class/drm/%s/device", ent->d_name);
+        if (dn <= 0 || (size_t)dn >= sizeof(dev_dir)) continue;
+
+        char vpath[560];
+        int vn = snprintf(vpath, sizeof(vpath), "%s/vendor", dev_dir);
+        if (vn <= 0 || (size_t)vn >= sizeof(vpath)) continue;
+        FILE *vfp = fopen(vpath, "r");
+        if (!vfp) continue;
+        char vbuf[64];
+        bool is_amd = false;
+        if (fgets(vbuf, sizeof(vbuf), vfp)) {
+            if (strtoul(vbuf, NULL, 16) == 0x1002UL) {
+                is_amd = true;
+            }
+        }
+        fclose(vfp);
+        if (!is_amd) continue;
+
+        amd_drm_card_t c;
+        memset(&c, 0, sizeof(c));
+        c.card_num = atoi(ent->d_name + 4);
+        snprintf(c.device_dir, sizeof(c.device_dir), "%s", dev_dir);
+
+        char upath[560];
+        int un = snprintf(upath, sizeof(upath), "%s/uevent", dev_dir);
+        if (un > 0 && (size_t)un < sizeof(upath)) {
+            FILE *ufp = fopen(upath, "r");
+            if (ufp) {
+                char uline[256];
+                while (fgets(uline, sizeof(uline), ufp)) {
+                    if (strncmp(uline, "PCI_SLOT_NAME=", 14) == 0) {
+                        const char *val = uline + 14;
+                        size_t len = strlen(val);
+                        while (len > 0u &&
+                               (val[len - 1u] == '\n' || val[len - 1u] == '\r' ||
+                                val[len - 1u] == ' ' || val[len - 1u] == '\t')) {
+                            len--;
+                        }
+                        if (len >= sizeof(c.pci_slot)) len = sizeof(c.pci_slot) - 1u;
+                        memcpy(c.pci_slot, val, len);
+                        c.pci_slot[len] = '\0';
+                        break;
+                    }
+                }
+                fclose(ufp);
+            }
+        }
+        cards[n_cards++] = c;
+    }
+    closedir(drm);
+
+    if (n_cards == 0) return NULL;
+
+    for (int i = 1; i < n_cards; ++i) {
+        amd_drm_card_t key = cards[i];
+        int j = i - 1;
+        while (j >= 0 && cards[j].card_num > key.card_num) {
+            cards[j + 1] = cards[j];
+            j--;
+        }
+        cards[j + 1] = key;
+    }
+
+    const amd_drm_card_t *sel = NULL;
+    if (wd_looks_like_pci_bdf(pci_bus_id)) {
+        size_t req_len = strlen(pci_bus_id);
+        for (int i = 0; i < n_cards; ++i) {
+            if (!cards[i].pci_slot[0]) continue;
+            if (str_eq_ci(cards[i].pci_slot, pci_bus_id)) {
+                sel = &cards[i];
+                break;
+            }
+            if (req_len == 7u && strlen(cards[i].pci_slot) == 12u &&
+                cards[i].pci_slot[4] == ':' && str_eq_ci(cards[i].pci_slot + 5, pci_bus_id)) {
+                sel = &cards[i];
+                break;
+            }
+        }
+    } else if (fallback_index >= 0 && fallback_index < n_cards) {
+        sel = &cards[fallback_index];
+    }
+    if (!sel) return NULL;
+
+    char hw_root[560];
+    int hn = snprintf(hw_root, sizeof(hw_root), "%s/hwmon", sel->device_dir);
+    if (hn <= 0 || (size_t)hn >= sizeof(hw_root)) return NULL;
+
+    DIR *hw = opendir(hw_root);
+    if (!hw) return NULL;
+
+    char chosen_hwmon[512] = "";
+    while ((ent = readdir(hw)) != NULL) {
+        if (strncmp(ent->d_name, "hwmon", 5) != 0 || !isdigit((unsigned char)ent->d_name[5])) {
+            continue;
+        }
+        char cand[512];
+        int cn = snprintf(cand, sizeof(cand), "%s/%s", hw_root, ent->d_name);
+        if (cn <= 0 || (size_t)cn >= sizeof(cand)) continue;
+        int64_t dummy = 0;
+        if (sysfs_read_i64(cand, "temp1_input", &dummy) ||
+            sysfs_read_i64(cand, "temp2_input", &dummy)) {
+            snprintf(chosen_hwmon, sizeof(chosen_hwmon), "%s", cand);
+            break;
+        }
+    }
+    closedir(hw);
+
+    if (!chosen_hwmon[0]) return NULL;
+
+    kng_telem_ctx_t *ctx = (kng_telem_ctx_t *)calloc(1u, sizeof(kng_telem_ctx_t));
+    if (!ctx) return NULL;
+    ctx->kind = TELEM_AMD_LINUX_SYSFS;
+    snprintf(ctx->u.amd_sysfs.hwmon_dir, sizeof(ctx->u.amd_sysfs.hwmon_dir), "%s", chosen_hwmon);
+    snprintf(ctx->u.amd_sysfs.device_dir, sizeof(ctx->u.amd_sysfs.device_dir), "%s", sel->device_dir);
+    return ctx;
+}
+#endif
+
+#if defined(_WIN32)
+/* Exact C ABI vtables from official GPUOpen ADLX headers (strictly read-only slots used) */
+#define KNG_ADLX_OK               0
+#define KNG_ADLX_GPUTYPE_DISCRETE 2
+
+typedef int (__cdecl *fn_ADLXQueryFullVersion)(uint64_t *fullVersion);
+typedef int (__cdecl *fn_ADLXInitialize)(uint64_t version, kng_adlx_sys_t **ppSystem);
+typedef int (__cdecl *fn_ADLXTerminate)(void);
+
+typedef struct {
+    long (__stdcall *Acquire)(kng_adlx_gpu_t *pThis);                  /* slot 0 */
+    long (__stdcall *Release)(kng_adlx_gpu_t *pThis);                  /* slot 1 */
+    int  (__stdcall *QueryInterface)(kng_adlx_gpu_t *, const wchar_t *, void **); /* slot 2 */
+    int  (__stdcall *VendorId)(kng_adlx_gpu_t *pThis, const char **);  /* slot 3 */
+    int  (__stdcall *ASICFamilyType)(kng_adlx_gpu_t *pThis, int *);    /* slot 4 */
+    int  (__stdcall *Type)(kng_adlx_gpu_t *pThis, int32_t *gpuType);   /* slot 5 */
+    int  (__stdcall *IsExternal)(kng_adlx_gpu_t *pThis, uint8_t *);    /* slot 6 */
+    int  (__stdcall *Name)(kng_adlx_gpu_t *pThis, const char **name);  /* slot 7 */
+    void *reserved_8_to_17[10];                                        /* slots 8..17 */
+    int  (__stdcall *UniqueId)(kng_adlx_gpu_t *pThis, int32_t *id);    /* slot 18 */
+} kng_adlx_gpu_vtbl_t;
+
+struct kng_adlx_gpu {
+    const kng_adlx_gpu_vtbl_t *pVtbl;
+};
+
+typedef struct {
+    long     (__stdcall *Acquire)(kng_adlx_gpu_list_t *pThis);         /* slot 0 */
+    long     (__stdcall *Release)(kng_adlx_gpu_list_t *pThis);         /* slot 1 */
+    int      (__stdcall *QueryInterface)(kng_adlx_gpu_list_t *, const wchar_t *, void **); /* slot 2 */
+    uint32_t (__stdcall *Size)(kng_adlx_gpu_list_t *pThis);            /* slot 3 */
+    void     *reserved_4_to_10[7];                                     /* slots 4..10 */
+    int      (__stdcall *At_GPUList)(kng_adlx_gpu_list_t *pThis, uint32_t loc, kng_adlx_gpu_t **ppItem); /* slot 11 */
+} kng_adlx_gpu_list_vtbl_t;
+
+struct kng_adlx_gpu_list {
+    const kng_adlx_gpu_list_vtbl_t *pVtbl;
+};
+
+typedef struct {
+    long (__stdcall *Acquire)(kng_adlx_gpu_metrics_t *pThis);                         /* slot 0 */
+    long (__stdcall *Release)(kng_adlx_gpu_metrics_t *pThis);                         /* slot 1 */
+    int  (__stdcall *QueryInterface)(kng_adlx_gpu_metrics_t *, const wchar_t *, void **); /* slot 2 */
+    int  (__stdcall *TimeStamp)(kng_adlx_gpu_metrics_t *pThis, int64_t *ms);          /* slot 3 */
+    int  (__stdcall *GPUUsage)(kng_adlx_gpu_metrics_t *pThis, double *data);          /* slot 4 */
+    void *reserved_5_6[2];                                                            /* slots 5..6 */
+    int  (__stdcall *GPUTemperature)(kng_adlx_gpu_metrics_t *pThis, double *data);    /* slot 7 */
+    int  (__stdcall *GPUHotspotTemperature)(kng_adlx_gpu_metrics_t *pThis, double *data); /* slot 8 */
+    int  (__stdcall *GPUPower)(kng_adlx_gpu_metrics_t *pThis, double *data);          /* slot 9 */
+    int  (__stdcall *GPUTotalBoardPower)(kng_adlx_gpu_metrics_t *pThis, double *data); /* slot 10 */
+    int  (__stdcall *GPUFanSpeed)(kng_adlx_gpu_metrics_t *pThis, int32_t *data);      /* slot 11 */
+} kng_adlx_gpu_metrics_vtbl_t;
+
+struct kng_adlx_gpu_metrics {
+    const kng_adlx_gpu_metrics_vtbl_t *pVtbl;
+};
+
+typedef struct {
+    long (__stdcall *Acquire)(kng_adlx_perf_mon_t *pThis);             /* slot 0 */
+    long (__stdcall *Release)(kng_adlx_perf_mon_t *pThis);             /* slot 1 */
+    int  (__stdcall *QueryInterface)(kng_adlx_perf_mon_t *, const wchar_t *, void **); /* slot 2 */
+    void *reserved_3_to_17[15];                                        /* slots 3..17 */
+    int  (__stdcall *GetCurrentGPUMetrics)(kng_adlx_perf_mon_t *pThis, kng_adlx_gpu_t *pGPU, kng_adlx_gpu_metrics_t **ppMetrics); /* slot 18 */
+} kng_adlx_perf_mon_vtbl_t;
+
+struct kng_adlx_perf_mon {
+    const kng_adlx_perf_mon_vtbl_t *pVtbl;
+};
+
+typedef struct {
+    void *reserved_0;                                                  /* slot 0 */
+    int  (__stdcall *GetGPUs)(kng_adlx_sys_t *pThis, kng_adlx_gpu_list_t **ppGPUs); /* slot 1 */
+    void *reserved_2_to_8[7];                                          /* slots 2..8 */
+    int  (__stdcall *GetPerformanceMonitoringServices)(kng_adlx_sys_t *pThis, kng_adlx_perf_mon_t **ppPerf); /* slot 9 */
+} kng_adlx_sys_vtbl_t;
+
+struct kng_adlx_sys {
+    const kng_adlx_sys_vtbl_t *pVtbl;
+};
+
+static kng_telem_ctx_t *amd_win_adlx_try_load(const char *pci_bus_id, int32_t fallback_index) {
+    (void)pci_bus_id;
+    void *lib = NULL;
+    char sys_dir[MAX_PATH];
+    UINT slen = GetSystemDirectoryA(sys_dir, (UINT)sizeof(sys_dir));
+    if (slen > 0u && slen < sizeof(sys_dir) - 20u) {
+        char adlx_path[MAX_PATH];
+        int pn = snprintf(adlx_path, sizeof(adlx_path), "%s\\amdadlx64.dll", sys_dir);
+        if (pn > 0 && (size_t)pn < sizeof(adlx_path)) {
+            lib = (void *)LoadLibraryExA(adlx_path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+    if (!lib) {
+        lib = (void *)LoadLibraryExA("amdadlx64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!lib) return NULL;
+
+    fn_ADLXQueryFullVersion query_ver = NULL;
+    fn_ADLXInitialize       init_fn   = NULL;
+    fn_ADLXTerminate        term_fn   = NULL;
+    void *p_ver  = dyn_sym(lib, "ADLXQueryFullVersion");
+    void *p_init = dyn_sym(lib, "ADLXInitialize");
+    void *p_term = dyn_sym(lib, "ADLXTerminate");
+    memcpy(&query_ver, &p_ver, sizeof(query_ver));
+    memcpy(&init_fn, &p_init, sizeof(init_fn));
+    memcpy(&term_fn, &p_term, sizeof(term_fn));
+
+    if (!query_ver || !init_fn || !term_fn) {
+        dyn_close(lib);
+        return NULL;
+    }
+
+    uint64_t full_ver = 0ULL;
+    if (query_ver(&full_ver) != KNG_ADLX_OK || (full_ver >> 48) != 1ULL) {
+        dyn_close(lib);
+        return NULL;
+    }
+
+    kng_adlx_sys_t *sys = NULL;
+    if (init_fn(full_ver, &sys) != KNG_ADLX_OK || !sys) {
+        dyn_close(lib);
+        return NULL;
+    }
+
+    kng_adlx_gpu_list_t *gpu_list = NULL;
+    kng_adlx_perf_mon_t *perf     = NULL;
+    kng_adlx_gpu_t      *sel_gpu  = NULL;
+
+    if (sys->pVtbl->GetGPUs(sys, &gpu_list) != KNG_ADLX_OK || !gpu_list) {
+        term_fn();
+        dyn_close(lib);
+        return NULL;
+    }
+
+    uint32_t n_gpus = gpu_list->pVtbl->Size(gpu_list);
+    if (n_gpus == 0u) {
+        gpu_list->pVtbl->Release(gpu_list);
+        term_fn();
+        dyn_close(lib);
+        return NULL;
+    }
+
+    uint32_t target_idx = 0u;
+    if (n_gpus > 1u) {
+        uint32_t req = (fallback_index >= 0) ? (uint32_t)fallback_index : 0u;
+        uint32_t discrete_indices[64];
+        uint32_t n_discrete = 0u;
+        for (uint32_t i = 0u; i < n_gpus && n_discrete < 64u; ++i) {
+            kng_adlx_gpu_t *g = NULL;
+            if (gpu_list->pVtbl->At_GPUList(gpu_list, i, &g) == KNG_ADLX_OK && g) {
+                int32_t gtype = 0;
+                if (g->pVtbl->Type(g, &gtype) == KNG_ADLX_OK && gtype == KNG_ADLX_GPUTYPE_DISCRETE) {
+                    discrete_indices[n_discrete++] = i;
+                }
+                g->pVtbl->Release(g);
+            }
+        }
+        if (n_discrete > 0u) {
+            target_idx = (req < n_discrete) ? discrete_indices[req] : discrete_indices[0];
+        } else {
+            target_idx = (req < n_gpus) ? req : 0u;
+        }
+    }
+
+    if (gpu_list->pVtbl->At_GPUList(gpu_list, target_idx, &sel_gpu) != KNG_ADLX_OK || !sel_gpu) {
+        gpu_list->pVtbl->Release(gpu_list);
+        term_fn();
+        dyn_close(lib);
+        return NULL;
+    }
+    gpu_list->pVtbl->Release(gpu_list);
+    gpu_list = NULL;
+
+    if (sys->pVtbl->GetPerformanceMonitoringServices(sys, &perf) != KNG_ADLX_OK || !perf) {
+        sel_gpu->pVtbl->Release(sel_gpu);
+        term_fn();
+        dyn_close(lib);
+        return NULL;
+    }
+
+    kng_telem_ctx_t *ctx = (kng_telem_ctx_t *)calloc(1u, sizeof(kng_telem_ctx_t));
+    if (!ctx) {
+        perf->pVtbl->Release(perf);
+        sel_gpu->pVtbl->Release(sel_gpu);
+        term_fn();
+        dyn_close(lib);
+        return NULL;
+    }
+
+    ctx->kind                     = TELEM_AMD_WIN_ADLX;
+    ctx->u.amd_adlx.lib_handle    = lib;
+    ctx->u.amd_adlx.terminate_fn  = term_fn;
+    ctx->u.amd_adlx.sys           = sys;
+    ctx->u.amd_adlx.perf          = perf;
+    ctx->u.amd_adlx.gpu           = sel_gpu;
+    return ctx;
+}
+#endif
+
+static kng_telem_ctx_t *amd_telem_try_open(const char *pci_bus_id, int32_t fallback_index) {
+#if defined(__linux__)
+    return amd_linux_sysfs_try_open(pci_bus_id, fallback_index);
+#elif defined(_WIN32)
+    return amd_win_adlx_try_load(pci_bus_id, fallback_index);
+#else
+    (void)pci_bus_id;
+    (void)fallback_index;
+    return NULL;
+#endif
+}
+
 /* ==================== Lifecycle ==================== */
 
 bool kng_watchdog_init(
@@ -250,10 +680,10 @@ bool kng_watchdog_init(
     }
 
     bool host_managed = wd_is_non_nvidia_host_managed(wd->pci_bus_id);
+    bool try_hw = (!host_managed && ((pci_bus_id && pci_bus_id[0]) || fallback_nvml_index >= 0));
 
-    /* Skip dlopen("libnvidia-ml.so.1") and /dev/nvidiactl ioctls when no physical NVIDIA GPU is bound */
-    kng_nvml_api_t *api = (!host_managed && ((pci_bus_id && pci_bus_id[0]) || fallback_nvml_index >= 0))
-        ? nvml_try_load() : NULL;
+    /* 1. Try read-only NVML first (skip dlopen/ioctls when no physical GPU is bound) */
+    kng_nvml_api_t *api = try_hw ? nvml_try_load() : NULL;
     if (api) {
         nvmlDevice_t dev = NULL;
         nvmlReturn_t rc = -1;
@@ -272,13 +702,33 @@ bool kng_watchdog_init(
             rc = api->by_index_fn((unsigned int)wd->nvml_device_idx, &dev);
         }
         if (rc == NVML_SUCCESS && dev != NULL) {
-            wd->nvml_lib    = api;
-            wd->nvml_dev    = dev;
-            wd->nvml_loaded = true;
+            kng_telem_ctx_t *ctx = (kng_telem_ctx_t *)calloc(1u, sizeof(kng_telem_ctx_t));
+            if (ctx) {
+                ctx->kind      = TELEM_NVML;
+                ctx->u.nvml.api = api;
+                ctx->u.nvml.dev = dev;
+                wd->nvml_lib    = ctx;
+                wd->nvml_dev    = dev;
+                wd->nvml_loaded = true;
+            } else {
+                if (api->shutdown_fn) api->shutdown_fn();
+                dyn_close(api->lib_handle);
+                free(api);
+            }
         } else {
             if (api->shutdown_fn) api->shutdown_fn();
             dyn_close(api->lib_handle);
             free(api);
+        }
+    }
+
+    /* 2. If NVML did not bind a device, try strictly read-only AMD telemetry */
+    if (!wd->nvml_loaded && try_hw) {
+        kng_telem_ctx_t *amd_ctx = amd_telem_try_open(wd->pci_bus_id, wd->nvml_device_idx);
+        if (amd_ctx) {
+            wd->nvml_lib    = amd_ctx;
+            wd->nvml_dev    = NULL;
+            wd->nvml_loaded = true;
         }
     }
 
@@ -289,7 +739,7 @@ bool kng_watchdog_init(
             ? wd->profile.max_duty : KNG_FAILSAFE_DUTY_CAP;
         wd->nvml_warned = true;
         fprintf(stderr,
-                "[safety] WARNING: Read-only NVML telemetry unavailable; "
+                "[safety] WARNING: Read-only NVML/AMD telemetry unavailable; "
                 "failing safe to <= %.0f%% duty cap.\n",
                 wd->current_duty * 100.0);
     }
@@ -303,10 +753,21 @@ bool kng_watchdog_init(
 void kng_watchdog_shutdown(kng_watchdog_t *wd) {
     if (!wd) return;
     if (wd->nvml_lib) {
-        kng_nvml_api_t *api = (kng_nvml_api_t *)wd->nvml_lib;
-        if (api->shutdown_fn) api->shutdown_fn();
-        dyn_close(api->lib_handle);
-        free(api);
+        kng_telem_ctx_t *ctx = (kng_telem_ctx_t *)wd->nvml_lib;
+        if (ctx->kind == TELEM_NVML && ctx->u.nvml.api) {
+            if (ctx->u.nvml.api->shutdown_fn) ctx->u.nvml.api->shutdown_fn();
+            dyn_close(ctx->u.nvml.api->lib_handle);
+            free(ctx->u.nvml.api);
+        }
+#if defined(_WIN32)
+        else if (ctx->kind == TELEM_AMD_WIN_ADLX) {
+            if (ctx->u.amd_adlx.gpu) ctx->u.amd_adlx.gpu->pVtbl->Release(ctx->u.amd_adlx.gpu);
+            if (ctx->u.amd_adlx.perf) ctx->u.amd_adlx.perf->pVtbl->Release(ctx->u.amd_adlx.perf);
+            if (ctx->u.amd_adlx.terminate_fn) ctx->u.amd_adlx.terminate_fn();
+            if (ctx->u.amd_adlx.lib_handle) dyn_close(ctx->u.amd_adlx.lib_handle);
+        }
+#endif
+        free(ctx);
         wd->nvml_lib = NULL;
         wd->nvml_dev = NULL;
         wd->nvml_loaded = false;
@@ -408,39 +869,149 @@ void kng_watchdog_poll_hw(kng_watchdog_t *wd, kng_telemetry_t *out_tel) {
     memset(out_tel, 0, sizeof(*out_tel));
     out_tel->on_battery = kng_watchdog_read_battery();
 
-    if (!wd || !wd->nvml_loaded || !wd->nvml_lib || !wd->nvml_dev) {
+    if (!wd || !wd->nvml_loaded || !wd->nvml_lib) {
         out_tel->nvml_ok = false;
         return;
     }
 
-    kng_nvml_api_t *api = (kng_nvml_api_t *)wd->nvml_lib;
-    nvmlDevice_t dev = wd->nvml_dev;
+    kng_telem_ctx_t *ctx = (kng_telem_ctx_t *)wd->nvml_lib;
+    if (ctx->kind == TELEM_NVML) {
+        kng_nvml_api_t *api = ctx->u.nvml.api;
+        nvmlDevice_t dev = ctx->u.nvml.dev;
+        if (!api || !dev) {
+            out_tel->nvml_ok = false;
+            return;
+        }
 
-    unsigned int temp = 0;
-    if (api->get_temp_fn && api->get_temp_fn(dev, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS) {
-        out_tel->nvml_ok = true;
-        out_tel->temp_supported = true;
-        out_tel->temp_c = (int32_t)temp;
+        unsigned int temp = 0;
+        if (api->get_temp_fn && api->get_temp_fn(dev, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS) {
+            out_tel->nvml_ok = true;
+            out_tel->temp_supported = true;
+            out_tel->temp_c = (int32_t)temp;
+        }
+
+        unsigned int fan = 0;
+        if (api->get_fan_fn && api->get_fan_fn(dev, &fan) == NVML_SUCCESS) {
+            out_tel->fan_supported = true;
+            out_tel->fan_pct = (int32_t)fan;
+        }
+
+        unsigned int power = 0;
+        if (api->get_power_fn && api->get_power_fn(dev, &power) == NVML_SUCCESS) {
+            out_tel->power_supported = true;
+            out_tel->power_mw = power;
+        }
+
+        nvmlUtilization_t util;
+        memset(&util, 0, sizeof(util));
+        if (api->get_util_fn && api->get_util_fn(dev, &util) == NVML_SUCCESS) {
+            out_tel->util_supported = true;
+            out_tel->gpu_util_pct = util.gpu;
+        }
+        return;
     }
 
-    unsigned int fan = 0;
-    if (api->get_fan_fn && api->get_fan_fn(dev, &fan) == NVML_SUCCESS) {
-        out_tel->fan_supported = true;
-        out_tel->fan_pct = (int32_t)fan;
-    }
+#if defined(__linux__)
+    if (ctx->kind == TELEM_AMD_LINUX_SYSFS) {
+        int64_t t_mdeg = 0;
+        if ((sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "temp1_input", &t_mdeg) ||
+             sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "temp2_input", &t_mdeg)) &&
+            t_mdeg > -50000LL && t_mdeg < 200000LL) {
+            out_tel->nvml_ok = true;
+            out_tel->temp_supported = true;
+            out_tel->temp_c = (int32_t)(t_mdeg / 1000LL);
+        }
 
-    unsigned int power = 0;
-    if (api->get_power_fn && api->get_power_fn(dev, &power) == NVML_SUCCESS) {
-        out_tel->power_supported = true;
-        out_tel->power_mw = power;
-    }
+        int64_t pwm1 = 0, pwm1_max = 255;
+        if (sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "pwm1", &pwm1) && pwm1 >= 0) {
+            if (!sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "pwm1_max", &pwm1_max) || pwm1_max <= 0) {
+                pwm1_max = 255;
+            }
+            int64_t pct = (pwm1 * 100LL) / pwm1_max;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            out_tel->fan_supported = true;
+            out_tel->fan_pct = (int32_t)pct;
+        } else {
+            int64_t fan_rpm = 0, fan_max = 0;
+            if (sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "fan1_input", &fan_rpm) &&
+                sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "fan1_max", &fan_max) &&
+                fan_rpm >= 0 && fan_max > 0) {
+                int64_t pct = (fan_rpm * 100LL) / fan_max;
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                out_tel->fan_supported = true;
+                out_tel->fan_pct = (int32_t)pct;
+            }
+        }
 
-    nvmlUtilization_t util;
-    memset(&util, 0, sizeof(util));
-    if (api->get_util_fn && api->get_util_fn(dev, &util) == NVML_SUCCESS) {
-        out_tel->util_supported = true;
-        out_tel->gpu_util_pct = util.gpu;
+        int64_t pwr_uw = 0;
+        if ((sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "power1_average", &pwr_uw) ||
+             sysfs_read_i64(ctx->u.amd_sysfs.hwmon_dir, "power1_input", &pwr_uw)) &&
+            pwr_uw >= 0) {
+            uint64_t mw = (uint64_t)pwr_uw / 1000ULL;
+            if (mw > (uint64_t)UINT32_MAX) mw = (uint64_t)UINT32_MAX;
+            out_tel->power_supported = true;
+            out_tel->power_mw = (uint32_t)mw;
+        }
+
+        int64_t busy = 0;
+        if (sysfs_read_i64(ctx->u.amd_sysfs.device_dir, "gpu_busy_percent", &busy) &&
+            busy >= 0 && busy <= 100) {
+            out_tel->util_supported = true;
+            out_tel->gpu_util_pct = (uint32_t)busy;
+        }
+        return;
     }
+#endif
+
+#if defined(_WIN32)
+    if (ctx->kind == TELEM_AMD_WIN_ADLX && ctx->u.amd_adlx.perf && ctx->u.amd_adlx.gpu) {
+        kng_adlx_gpu_metrics_t *m = NULL;
+        if (ctx->u.amd_adlx.perf->pVtbl->GetCurrentGPUMetrics(ctx->u.amd_adlx.perf,
+                                                              ctx->u.amd_adlx.gpu, &m) == KNG_ADLX_OK && m) {
+            double temp_c = 0.0;
+            if ((m->pVtbl->GPUTemperature(m, &temp_c) == KNG_ADLX_OK ||
+                 m->pVtbl->GPUHotspotTemperature(m, &temp_c) == KNG_ADLX_OK) &&
+                isfinite(temp_c) && temp_c > -50.0 && temp_c < 200.0) {
+                out_tel->nvml_ok = true;
+                out_tel->temp_supported = true;
+                out_tel->temp_c = (int32_t)llround(temp_c);
+            }
+
+            int32_t fan_rpm = -1;
+            if (m->pVtbl->GPUFanSpeed(m, &fan_rpm) == KNG_ADLX_OK && fan_rpm >= 0) {
+                int32_t pct = (fan_rpm == 0) ? 0 : ((fan_rpm * 100 + 1250) / 2500);
+                if (fan_rpm > 0 && pct < 1) pct = 1;
+                if (pct > 100) pct = 100;
+                out_tel->fan_supported = true;
+                out_tel->fan_pct = pct;
+            }
+
+            double watts = 0.0;
+            if ((m->pVtbl->GPUTotalBoardPower(m, &watts) == KNG_ADLX_OK ||
+                 m->pVtbl->GPUPower(m, &watts) == KNG_ADLX_OK) &&
+                isfinite(watts) && watts >= 0.0) {
+                double mw = watts * 1000.0;
+                if (mw > (double)UINT32_MAX) mw = (double)UINT32_MAX;
+                out_tel->power_supported = true;
+                out_tel->power_mw = (uint32_t)llround(mw);
+            }
+
+            double usage = 0.0;
+            if (m->pVtbl->GPUUsage(m, &usage) == KNG_ADLX_OK &&
+                isfinite(usage) && usage >= 0.0 && usage <= 100.0) {
+                out_tel->util_supported = true;
+                out_tel->gpu_util_pct = (uint32_t)llround(usage);
+            }
+
+            m->pVtbl->Release(m);
+        }
+        return;
+    }
+#endif
+
+    out_tel->nvml_ok = false;
 }
 
 /* ==================== Deterministic PI Thermal Governor ==================== */
@@ -653,6 +1224,20 @@ uint64_t kng_monotonic_ms(void) {
 void kng_sleep_ms(uint32_t ms) {
     if (ms == 0u) return;
 #if defined(_WIN32)
+#  ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#    define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#  endif
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)ms * 10000LL; /* relative 100-ns intervals */
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            CloseHandle(timer);
+            return;
+        }
+        CloseHandle(timer);
+    }
     Sleep(ms);
 #else
     struct timespec req;

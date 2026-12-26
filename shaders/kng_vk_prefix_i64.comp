@@ -1,0 +1,292 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* ============================================================================
+ * BTCroo Puzzle #140 — Split Pass 1/3: Ultra-Lean Forward Prefix (shaderInt64)
+ *
+ * ZERO SafeGCD30, ZERO rare-tick, ZERO DP emit, ZERO subgroup ops.
+ * Strictly 1,664 B LDS (tg_jx[52] only) for maximum RDNA 4 CU occupancy.
+ * ============================================================================ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+
+layout(constant_id = 1) const uint VK_B_TH = 16u;
+
+const uint K_SOL_LO         = 977u;
+const uint KNG_JUMP_COUNT   = 16u;
+const uint KNG_ESCAPE_COUNT = 4u;
+const uint KNG_BRENT_COUNT  = 32u;
+const uint KNG_HOT_JUMP_TOT = 20u;
+const uint KNG_LUT_TOT      = 52u;
+
+const uint KNG_META_FLAGS   = 4u;
+const uint KNG_MODE_DEAD    = 3u;
+
+struct Fe256 {
+    uint d[8];
+};
+
+layout(std430, set = 0, binding = 0) buffer PtsBuf {
+    uvec4 pts_u4[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer MetaBuf {
+    uint meta[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer LutBuf {
+    uint lut[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer ThreadAccBuf {
+    uvec4 thread_acc[];
+};
+
+layout(push_constant) uniform VkParams {
+    uint num_walkers;        /* offset  0 */
+    uint steps_per_dispatch; /* offset  4 */
+    uint dp_thresh_hi;       /* offset  8 */
+    uint dp_thresh_lo;       /* offset 12 */
+    uint micro_dp_hi;        /* offset 16 */
+    uint micro_dp_lo;        /* offset 20 */
+    uint enable_micro_dp;    /* offset 24 */
+    uint k_br_mask;          /* offset 28 */
+    uint batch_base_lo;      /* offset 32 */
+    uint batch_base_hi;      /* offset 36 */
+    uint max_trail_ticks_lo; /* offset 40 */
+    uint max_trail_ticks_hi; /* offset 44 */
+    uint sched_L;            /* offset 48 */
+    uint sched_R;            /* offset 52 */
+    uint sched_NbT;          /* offset 56 */
+    uint sched_NbW;          /* offset 60 */
+    uint sched_S;            /* offset 64 */
+    uint sched_NV;           /* offset 68 */
+    uint sched_tame_mode;    /* offset 72 */
+    uint stage;              /* offset 76 */
+    uint mark_offset;        /* offset 80 */
+    uint mark_count;         /* offset 84 */
+    uint spawn_offset;       /* offset 88 */
+    uint spawn_count;        /* offset 92 */
+} params;
+
+shared Fe256 tg_jx[52];
+
+uint kng_flag_mode(uint f)   { return f & 0x7u; }
+uint kng_flag_j_next(uint f) { return (f >> 18u) & 0x3Fu; }
+
+Fe256 fe_one() {
+    Fe256 r;
+    r.d[0] = 1u; r.d[1] = 0u; r.d[2] = 0u; r.d[3] = 0u;
+    r.d[4] = 0u; r.d[5] = 0u; r.d[6] = 0u; r.d[7] = 0u;
+    return r;
+}
+
+bool fe_is_zero(Fe256 a) {
+    return (a.d[0] | a.d[1] | a.d[2] | a.d[3] | a.d[4] | a.d[5] | a.d[6] | a.d[7]) == 0u;
+}
+
+Fe256 fe_norm(Fe256 a) {
+    if (a.d[7] != 0xFFFFFFFFu) return a;
+    if ((a.d[2] & a.d[3] & a.d[4] & a.d[5] & a.d[6]) != 0xFFFFFFFFu) return a;
+    uint64_t s0 = uint64_t(a.d[0]) + uint64_t(K_SOL_LO);
+    uint64_t s1 = uint64_t(a.d[1]) + uint64_t(1u) + (s0 >> 32);
+    if ((s1 >> 32) != uint64_t(0u)) {
+        Fe256 r;
+        r.d[0] = uint(s0); r.d[1] = uint(s1);
+        r.d[2] = 0u; r.d[3] = 0u; r.d[4] = 0u; r.d[5] = 0u; r.d[6] = 0u; r.d[7] = 0u;
+        return r;
+    }
+    return a;
+}
+
+Fe256 fe_sub(Fe256 a, Fe256 b) {
+    uint64_t s, bw;
+    s = uint64_t(a.d[0]) - uint64_t(b.d[0]);           uint r0 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[1]) - uint64_t(b.d[1]) - bw;      uint r1 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[2]) - uint64_t(b.d[2]) - bw;      uint r2 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[3]) - uint64_t(b.d[3]) - bw;      uint r3 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[4]) - uint64_t(b.d[4]) - bw;      uint r4 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[5]) - uint64_t(b.d[5]) - bw;      uint r5 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[6]) - uint64_t(b.d[6]) - bw;      uint r6 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    s = uint64_t(a.d[7]) - uint64_t(b.d[7]) - bw;      uint r7 = uint(s); bw = (s >> 63) & uint64_t(1u);
+    if (bw != uint64_t(0u)) {
+        uint64_t qb;
+        s = uint64_t(r0) - uint64_t(K_SOL_LO);         r0 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r1) - uint64_t(1u) - qb;          r1 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r2) - qb;                         r2 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r3) - qb;                         r3 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r4) - qb;                         r4 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r5) - qb;                         r5 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r6) - qb;                         r6 = uint(s); qb = (s >> 63) & uint64_t(1u);
+        s = uint64_t(r7) - qb;                         r7 = uint(s);
+    }
+    Fe256 r;
+    r.d[0] = r0; r.d[1] = r1; r.d[2] = r2; r.d[3] = r3;
+    r.d[4] = r4; r.d[5] = r5; r.d[6] = r6; r.d[7] = r7;
+    return fe_norm(r);
+}
+
+Fe256 fe_reduce_512(
+    uint t0, uint t1, uint t2,  uint t3,  uint t4,  uint t5,  uint t6,  uint t7,
+    uint t8, uint t9, uint t10, uint t11, uint t12, uint t13, uint t14, uint t15
+) {
+    const uint64_t K977 = uint64_t(977u);
+    uint64_t v, c;
+    v = uint64_t(t0) + uint64_t(t8)  * K977;                      uint r0 = uint(v); c = v >> 32;
+    v = uint64_t(t1) + uint64_t(t9)  * K977 + uint64_t(t8)  + c;  uint r1 = uint(v); c = v >> 32;
+    v = uint64_t(t2) + uint64_t(t10) * K977 + uint64_t(t9)  + c;  uint r2 = uint(v); c = v >> 32;
+    v = uint64_t(t3) + uint64_t(t11) * K977 + uint64_t(t10) + c;  uint r3 = uint(v); c = v >> 32;
+    v = uint64_t(t4) + uint64_t(t12) * K977 + uint64_t(t11) + c;  uint r4 = uint(v); c = v >> 32;
+    v = uint64_t(t5) + uint64_t(t13) * K977 + uint64_t(t12) + c;  uint r5 = uint(v); c = v >> 32;
+    v = uint64_t(t6) + uint64_t(t14) * K977 + uint64_t(t13) + c;  uint r6 = uint(v); c = v >> 32;
+    v = uint64_t(t7) + uint64_t(t15) * K977 + uint64_t(t14) + c;  uint r7 = uint(v); c = v >> 32;
+    uint64_t hi = c + uint64_t(t15);
+    uint64_t f = uint64_t(r0) + hi * K977;                        r0 = uint(f);
+    f = (f >> 32) + uint64_t(r1) + hi;                            r1 = uint(f); f >>= 32;
+    f += uint64_t(r2); r2 = uint(f); f >>= 32;
+    f += uint64_t(r3); r3 = uint(f); f >>= 32;
+    f += uint64_t(r4); r4 = uint(f); f >>= 32;
+    f += uint64_t(r5); r5 = uint(f); f >>= 32;
+    f += uint64_t(r6); r6 = uint(f); f >>= 32;
+    f += uint64_t(r7); r7 = uint(f); f >>= 32;
+    if (f != uint64_t(0u)) {
+        uint64_t g = uint64_t(r0) + f * K977;                     r0 = uint(g);
+        g = (g >> 32) + uint64_t(r1) + f;                         r1 = uint(g); g >>= 32;
+        g += uint64_t(r2); r2 = uint(g); g >>= 32;
+        g += uint64_t(r3); r3 = uint(g); g >>= 32;
+        g += uint64_t(r4); r4 = uint(g); g >>= 32;
+        g += uint64_t(r5); r5 = uint(g); g >>= 32;
+        g += uint64_t(r6); r6 = uint(g); g >>= 32;
+        g += uint64_t(r7); r7 = uint(g);
+    }
+    Fe256 r;
+    r.d[0] = r0; r.d[1] = r1; r.d[2] = r2; r.d[3] = r3;
+    r.d[4] = r4; r.d[5] = r5; r.d[6] = r6; r.d[7] = r7;
+    return fe_norm(r);
+}
+
+#define KNG_MUL_ROW(ai, r0, r1, r2, r3, r4, r5, r6, r7, r8) \
+    { \
+        uint64_t _ai = uint64_t(ai); \
+        uint64_t _p = _ai * uint64_t(b0) + uint64_t(r0);          (r0) = uint(_p); uint64_t _c = _p >> 32; \
+        _p = _ai * uint64_t(b1) + (uint64_t(r1) + _c);            (r1) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b2) + (uint64_t(r2) + _c);            (r2) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b3) + (uint64_t(r3) + _c);            (r3) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b4) + (uint64_t(r4) + _c);            (r4) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b5) + (uint64_t(r5) + _c);            (r5) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b6) + (uint64_t(r6) + _c);            (r6) = uint(_p); _c = _p >> 32; \
+        _p = _ai * uint64_t(b7) + (uint64_t(r7) + _c);            (r7) = uint(_p); (r8) = uint(_p >> 32); \
+    }
+
+Fe256 fe_mul(Fe256 a, Fe256 b) {
+    uint a0 = a.d[0], a1 = a.d[1], a2 = a.d[2], a3 = a.d[3];
+    uint a4 = a.d[4], a5 = a.d[5], a6 = a.d[6], a7 = a.d[7];
+    uint b0 = b.d[0], b1 = b.d[1], b2 = b.d[2], b3 = b.d[3];
+    uint b4 = b.d[4], b5 = b.d[5], b6 = b.d[6], b7 = b.d[7];
+
+    uint64_t a0w = uint64_t(a0);
+    uint64_t p, c;
+    p = a0w * uint64_t(b0);           uint t0 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b1) + c;       uint t1 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b2) + c;       uint t2 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b3) + c;       uint t3 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b4) + c;       uint t4 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b5) + c;       uint t5 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b6) + c;       uint t6 = uint(p); c = p >> 32;
+    p = a0w * uint64_t(b7) + c;       uint t7 = uint(p); uint t8 = uint(p >> 32);
+
+    uint t9, t10, t11, t12, t13, t14, t15;
+    KNG_MUL_ROW(a1, t1, t2, t3, t4, t5, t6, t7, t8,  t9);
+    KNG_MUL_ROW(a2, t2, t3, t4, t5, t6, t7, t8, t9,  t10);
+    KNG_MUL_ROW(a3, t3, t4, t5, t6, t7, t8, t9, t10, t11);
+    KNG_MUL_ROW(a4, t4, t5, t6, t7, t8, t9, t10, t11, t12);
+    KNG_MUL_ROW(a5, t5, t6, t7, t8, t9, t10, t11, t12, t13);
+    KNG_MUL_ROW(a6, t6, t7, t8, t9, t10, t11, t12, t13, t14);
+    KNG_MUL_ROW(a7, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+
+    return fe_reduce_512(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+}
+#undef KNG_MUL_ROW
+
+Fe256 load_jump_jx(uint j) {
+    uint x_off = 0u, idx = j;
+    if (j >= KNG_HOT_JUMP_TOT) {
+        idx = (j - KNG_HOT_JUMP_TOT) & (KNG_BRENT_COUNT - 1u);
+        x_off = 11520u;
+    } else if (j >= KNG_JUMP_COUNT) {
+        idx = (j - KNG_JUMP_COUNT) & (KNG_ESCAPE_COUNT - 1u);
+        x_off = 10240u;
+    } else {
+        idx = j & (KNG_JUMP_COUNT - 1u);
+    }
+    uint wo = x_off + idx * 8u;
+    Fe256 r;
+    r.d[0] = lut[wo + 0u]; r.d[1] = lut[wo + 1u];
+    r.d[2] = lut[wo + 2u]; r.d[3] = lut[wo + 3u];
+    r.d[4] = lut[wo + 4u]; r.d[5] = lut[wo + 5u];
+    r.d[6] = lut[wo + 6u]; r.d[7] = lut[wo + 7u];
+    return r;
+}
+
+Fe256 pt_load(uint plane, uint stride, uint idx) {
+    uvec4 lo = pts_u4[plane * stride + idx];
+    uvec4 hi = pts_u4[(plane + 1u) * stride + idx];
+    Fe256 r;
+    r.d[0] = lo.x; r.d[1] = lo.y; r.d[2] = lo.z; r.d[3] = lo.w;
+    r.d[4] = hi.x; r.d[5] = hi.y; r.d[6] = hi.z; r.d[7] = hi.w;
+    return r;
+}
+
+void pt_store(uint plane, uint stride, uint idx, Fe256 a) {
+    pts_u4[plane * stride + idx] = uvec4(a.d[0], a.d[1], a.d[2], a.d[3]);
+    pts_u4[(plane + 1u) * stride + idx] = uvec4(a.d[4], a.d[5], a.d[6], a.d[7]);
+}
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint local_x = gl_WorkGroupSize.x;
+
+    for (uint k = tid; k < KNG_LUT_TOT; k += local_x) {
+        tg_jx[k] = load_jump_jx(k);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    const uint stride         = params.num_walkers;
+    const uint walkers_per_tg = local_x * VK_B_TH;
+    const uint base           = gl_WorkGroupID.x * walkers_per_tg + tid;
+
+    Fe256 acc = fe_one();
+    uint64_t alive_mask = uint64_t(0u);
+    uint64_t zero_mask  = uint64_t(0u);
+
+    for (uint b = 0u; b < VK_B_TH; ++b) {
+        uint idx = base + b * local_x;
+        Fe256 dx = fe_one();
+        if (idx < stride) {
+            uint flags = meta[KNG_META_FLAGS * stride + idx];
+            if (kng_flag_mode(flags) != KNG_MODE_DEAD) {
+                alive_mask |= (uint64_t(1u) << b);
+                uint jt = kng_flag_j_next(flags);
+                Fe256 wx = pt_load(0u, stride, idx);
+                dx = fe_sub(wx, tg_jx[jt]);
+                if (fe_is_zero(dx)) {
+                    zero_mask |= (uint64_t(1u) << b);
+                    dx = fe_one();
+                }
+            }
+            if (b > 0u) pt_store(6u, stride, idx, acc);
+        }
+        acc = (b == 0u) ? dx : fe_mul(acc, dx);
+    }
+
+    const uint t = gl_GlobalInvocationID.x;
+    thread_acc[t * 4u + 0u] = uvec4(acc.d[0], acc.d[1], acc.d[2], acc.d[3]);
+    thread_acc[t * 4u + 1u] = uvec4(acc.d[4], acc.d[5], acc.d[6], acc.d[7]);
+    thread_acc[t * 4u + 2u] = uvec4(
+        uint(alive_mask), uint(alive_mask >> 32),
+        uint(zero_mask),  uint(zero_mask >> 32)
+    );
+    thread_acc[t * 4u + 3u] = uvec4(0u);
+}
