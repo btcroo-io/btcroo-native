@@ -185,7 +185,7 @@ static void print_usage(const char *prog) {
         "  --max-temp <C>        Lower thermal hard-pause ceiling (55..84, capped by profile)\n"
         "  --allow-battery       Allow running on laptop battery power\n"
         "  --ignore-fan-zero     Ignore 0-RPM fan fault (for water-cooled/passive GPUs; thermal cap stays active)\n"
-        "  --backend <name>      Compute backend: auto (default) | cuda | metal | cpu | vulkan\n"
+        "  --backend <name>      Compute backend: auto (default) | cuda | metal | cpu | vulkan | hip\n"
         "  --cpu                 Shorthand for --backend cpu (multi-threaded CPU Kangaroo)\n"
         "  --webui-bridge        Run local loopback HTTP/SSE bridge for btcroo.io web console\n"
         "  --bridge-port <port>  Loopback bridge port (default: %u, range 1024..65535)\n"
@@ -365,8 +365,9 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 strcmp(o->backend_name, "cuda") != 0 &&
                 strcmp(o->backend_name, "metal") != 0 &&
                 strcmp(o->backend_name, "cpu") != 0 &&
-                strcmp(o->backend_name, "vulkan") != 0) {
-                fprintf(stderr, "Unknown --backend \"%s\" (expected auto|cuda|metal|cpu|vulkan)\n", o->backend_name);
+                strcmp(o->backend_name, "vulkan") != 0 &&
+                strcmp(o->backend_name, "hip") != 0) {
+                fprintf(stderr, "Unknown --backend \"%s\" (expected auto|cuda|metal|cpu|vulkan|hip)\n", o->backend_name);
                 return false;
             }
         } else if (strcmp(arg, "--webui-bridge") == 0) {
@@ -1250,6 +1251,8 @@ int main(int argc, char **argv) {
         vt = kng_metal_backend_vtable();
     } else if (strcmp(opts.backend_name, "vulkan") == 0) {
         vt = kng_vulkan_amd_backend_vtable();
+    } else if (strcmp(opts.backend_name, "hip") == 0) {
+        vt = kng_hip_amd_backend_vtable();
     } else if (strcmp(opts.backend_name, "cpu") == 0) {
         vt = kng_cpu_backend_vtable();
     } else {
@@ -1258,6 +1261,8 @@ int main(int argc, char **argv) {
             vt = kng_cuda_backend_vtable();
         } else if (kng_metal_backend_vtable()->list_devices(probe, 1) > 0) {
             vt = kng_metal_backend_vtable();
+        } else if (kng_hip_amd_backend_vtable()->list_devices(probe, 1) > 0) {
+            vt = kng_hip_amd_backend_vtable();
         } else if (kng_vulkan_amd_backend_vtable()->list_devices(probe, 1) > 0) {
             vt = kng_vulkan_amd_backend_vtable();
         } else {
@@ -1270,8 +1275,9 @@ int main(int argc, char **argv) {
         int n = vt->list_devices(devs, 16);
         const bool is_cuda   = (strcmp(vt->engine_name, "cuda") == 0);
         const bool is_vulkan = (strcmp(vt->engine_name, "vulkan") == 0);
+        const bool is_hip    = (strcmp(vt->engine_name, "hip") == 0);
         const bool is_cpu    = (strcmp(vt->engine_name, "cpu") == 0);
-        const char *arch_pfx  = is_cuda ? "sm_" : (is_vulkan ? "vk_" : "v");
+        const char *arch_pfx  = is_cuda ? "sm_" : (is_vulkan ? "vk_" : (is_hip ? "hip_" : "v"));
         const char *arch_sep  = is_cuda ? "" : ".";
         const char *unit_name = is_cuda ? "SMs" : (is_cpu ? "threads" : "CUs");
         printf("Detected %d '%s' GPU(s):\n", n, vt->engine_name);

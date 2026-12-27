@@ -51,7 +51,7 @@ typedef struct {
 typedef struct kng_gpu_backend kng_gpu_backend_t;
 
 typedef struct {
-    const char *engine_name; /* "cuda" | "vulkan" | "cpu-ref" */
+    const char *engine_name; /* "cuda" | "vulkan" | "hip" | "cpu" */
 
     /* Enumerate devices (returns count written, up to max_devices) */
     int (*list_devices)(kng_gpu_device_info_t *out_devs, int max_devices);
@@ -150,6 +150,7 @@ struct kng_gpu_backend {
 /* Available backend registrations */
 const kng_gpu_vtable_t *kng_cuda_backend_vtable(void);
 const kng_gpu_vtable_t *kng_vulkan_amd_backend_vtable(void);
+const kng_gpu_vtable_t *kng_hip_amd_backend_vtable(void);
 const kng_gpu_vtable_t *kng_cpu_backend_vtable(void);
 const kng_gpu_vtable_t *kng_metal_backend_vtable(void);
 

@@ -214,6 +214,9 @@ static void br_map_backend_names(
     } else if (raw_engine && strcmp(raw_engine, "vulkan") == 0) {
         *out_backend = "vulkan";
         *out_client_engine = "vulkan";
+    } else if (raw_engine && strcmp(raw_engine, "hip") == 0) {
+        *out_backend = "hip";
+        *out_client_engine = "hip";
     } else {
         *out_backend = "cpu";
         *out_client_engine = "worker-fallback";

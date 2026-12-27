@@ -41,6 +41,7 @@ set(KNG_CLIENT_SOURCES
     src/pool_client.c
     src/supervisor.c
     src/vulkan_backend.c
+    src/hip_backend.c
     src/cpu_kangaroo.c
     src/webui_bridge.c
     ${KNG_METAL_SOURCES}
