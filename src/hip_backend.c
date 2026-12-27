@@ -40,7 +40,7 @@
 #define KNG_HIP_SPAWN_CHUNK_WALKERS 16384u
 #define KNG_HIP_MARK_CHUNK_WALKERS  65536u
 #define KNG_HIP_STAGING_BYTES       (16u * 1024u * 1024u)
-#define KNG_HIP_DEFAULT_WALKERS     819200u
+#define KNG_HIP_DEFAULT_WALKERS     786432u /* 512 WGs x 64 thr x 26 b_th (8 WGs/CU) */
 #define KNG_HIP_MAX_BATCH_COPIES    32u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -184,6 +184,7 @@ static uint32_t hip_resolve_variant_env(void) {
 
 static void hip_resolve_launch_config(
     int max_threads_per_block,
+    uint32_t variant_id,
     uint32_t *out_local_x,
     uint32_t *out_b_th
 ) {
@@ -192,10 +193,15 @@ static void hip_resolve_launch_config(
     uint32_t max_wg_x = (max_threads_per_block > 0) ? (uint32_t)max_threads_per_block : KNG_HIP_MAX_LOCAL_X;
     uint32_t v = 0u;
 
-    if (hip_parse_env_u32("KNG_HIP_BLOCK_THREADS", 64u, KNG_HIP_MAX_LOCAL_X, &v)) {
+    if (hip_parse_env_u32("KNG_HIP_BLOCK_THREADS", 64u, KNG_HIP_MAX_LOCAL_X, &v) ||
+        hip_parse_env_u32("KNG_HIP_LOCAL_X", 64u, KNG_HIP_MAX_LOCAL_X, &v)) {
         if (v < 96u) local_x = 64u;
         else if (v < 192u) local_x = 128u;
         else local_x = 256u;
+    }
+    /* Wave64 RDNA 4 kernels use amdgpu_flat_work_group_size(64, 64) and s_sg[512] (7,936 B LDS -> 8 WGs/CU). */
+    if (variant_id != KNG_HIP_VARIANT_HIP_REF && max_wg_x > 64u) {
+        max_wg_x = 64u;
     }
     while (local_x > 64u && local_x > max_wg_x) {
         local_x >>= 1u;
@@ -315,7 +321,7 @@ static uint32_t hip_enumerate_rdna4_devices(
         }
 
         uint32_t local_x = 0u, b_th = 0u;
-        hip_resolve_launch_config(max_threads, &local_x, &b_th);
+        hip_resolve_launch_config(max_threads, hip_resolve_variant_env(), &local_x, &b_th);
         entry.info.block_threads = local_x;
         entry.info.walkers_per_thread = b_th;
 
@@ -592,7 +598,7 @@ static void *hip_vt_create(
         return NULL;
     }
 
-    hip_resolve_launch_config(sel->max_threads_per_block, &ctx->local_x, &ctx->b_th);
+    hip_resolve_launch_config(sel->max_threads_per_block, ctx->variant_id, &ctx->local_x, &ctx->b_th);
     uint32_t walkers_per_wg = ctx->local_x * ctx->b_th;
 
     uint32_t req_nw = sel->info.recommended_walkers;

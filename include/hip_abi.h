@@ -28,8 +28,8 @@ extern "C" {
 
 #define KNG_HIP_MARK_DEAD_LOCAL_X  256u
 #define KNG_HIP_SPAWN_LOCAL_X       64u
-#define KNG_HIP_DEFAULT_LOCAL_X    128u
-#define KNG_HIP_DEFAULT_B_TH        25u
+#define KNG_HIP_DEFAULT_LOCAL_X     64u
+#define KNG_HIP_DEFAULT_B_TH        24u
 #define KNG_HIP_MAX_LOCAL_X        256u
 #define KNG_HIP_MAX_B_TH            64u
 #define KNG_HIP_WHOT_TILE_U4       224u

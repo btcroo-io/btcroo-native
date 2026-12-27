@@ -24,7 +24,7 @@
  *   - Default `TH_LOAD_RT` / `TH_STORE_RT` on `wx`/`wlam`/`dl`/`flags`,
  *     `TH_LOAD_LU` on Pass 3 `pref`, `TH_LOAD_NT`/`TH_STORE_NT` on cold `w_rare`/`S0`.
  *   - Single-burst `s_clause` + `s_wait_loadcnt 0x3` -> `0x0` async `wlam`/`dl` overlap.
- *   - Exact 9,984 B LDS (`s_sg[1024]`, 2 Wave64s x 64 slots) -> 6 WGs/CU!
+ *   - Exact 7,936 B LDS (`s_sg[512]`, 1 Wave64 x 64 slots) -> 8 WGs/CU (512 WGs)!
  * ============================================================================ */
 
 #include "hip_abi.h"
@@ -61,12 +61,12 @@ extern Fe256 kng_rdna4_fe_sqr_k1(Fe256 a);
 extern Fe256 kng_rdna4_fe_mul_comba(Fe256 a, Fe256 b);
 extern Fe256 kng_rdna4_fe_sqr_comba(Fe256 a);
 
-/* ==================== LDS Tables (Exact 9,984 B -> 6 WGs/CU in 64 KiB LDS) ==================== */
+/* ==================== LDS Tables (Exact 7,936 B -> 8 WGs/CU in 64 KiB LDS) ==================== */
 
 KNG_LDS_VAR static uint32_t tg_jx[416];   /* 8 limbs x 52 jumps = 1,664 B */
 KNG_LDS_VAR static uint32_t tg_jy_s[848]; /* +jy [0..415], -jy [432..847] = 3,392 B */
 KNG_LDS_VAR static uint32_t tg_jm[208];   /* 4 uint32s x 52 jumps = 832 B */
-KNG_LDS_VAR static uint32_t s_sg[1024];   /* 8 limbs x 128 slots (2 Wave64s x 64) = 4,096 B */
+KNG_LDS_VAR static uint32_t s_sg[512];    /* 8 limbs x 64 slots (1 Wave64 x 64) = 2,048 B */
 
 /* ==================== Carry-Chain & Wave64 Helpers ==================== */
 
@@ -86,9 +86,11 @@ KNG_DEV_INLINE uint32_t usub_borrow_in(uint32_t a, uint32_t b, uint32_t bw_in, u
     return __builtin_subc(a, b, bw_in, bw_out);
 }
 
+#if !defined(KNG_HAVE_INLINE_W64_H)
 KNG_DEV_INLINE uint32_t u32_mulhi(uint32_t x, uint32_t y) {
     return (uint32_t)(((uint64_t)x * (uint64_t)y) >> 32u);
 }
+#endif
 
 KNG_DEV_INLINE uint32_t sg_shuffle_xor(uint32_t val, uint32_t sg_lane, uint32_t mask) {
     return (uint32_t)__builtin_amdgcn_ds_bpermute((int)((sg_lane ^ mask) << 2u), (int)val);
@@ -247,6 +249,7 @@ KNG_DEV_INLINE Fe256 fe_cneg(Fe256 a, bool do_neg) {
     return r;
 }
 
+#if !defined(KNG_HAVE_INLINE_W64_H)
 KNG_DEV_INLINE kng_u32x4_t dl_step_update(kng_u32x4_t old_dl, kng_u32x4_t jm_jt, uint32_t raw_neg) {
     uint32_t dc = 0u;
     uint32_t dl0 = uadd_carry(old_dl[0], jm_jt[0], &dc);
@@ -261,9 +264,11 @@ KNG_DEV_INLINE kng_u32x4_t dl_step_update(kng_u32x4_t old_dl, kng_u32x4_t jm_jt,
     kng_u32x4_t out = { dl0, dl1, dl2, dl3 };
     return out;
 }
+#endif
 
 /* ==================== 1-Level Subtractive Karatsuba (for kng_rdna4_walk_tuned) ==================== */
 
+#if !defined(KNG_HAVE_INLINE_W64_H)
 KNG_DEV_INLINE void kng_mul128_c(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3,
@@ -557,10 +562,45 @@ KNG_DEV_INLINE Fe256 fe_sqr_k1_c(Fe256 a) {
     return fe_reduce_512_c(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15);
 #endif
 }
+#endif
 
 /* ==================== RDNA 4 (gfx1201) SADDR 32-bit Offset Async Memory Ops ==================== */
 
-/* Pass 1 single-burst SADDR load: flags + wx_lo + wx_hi (default TH_LOAD_RT!) */
+/* Pass 1 single-burst SADDR async issue: flags + wx_lo + wx_hi (default TH_LOAD_RT!) */
+KNG_DEV_INLINE void pass1_issue_flags_wx_saddr(
+    uint64_t fbase, uint32_t foff, uint64_t wbase, uint32_t toff,
+    uint32_t *out_flags, kng_u32x4_t *out_wx0, kng_u32x4_t *out_wx1
+) {
+    uint32_t fl = *out_flags;
+    kng_u32x4_t wx0 = *out_wx0;
+    kng_u32x4_t wx1 = *out_wx1;
+    __asm__ __volatile__(
+        "s_clause 0x2\n\t"
+        "global_load_b32  %[fl],  %[fo], %[fb]\n\t"
+        "global_load_b128 %[wx0], %[to], %[wb]\n\t"
+        "global_load_b128 %[wx1], %[to], %[wb] offset:512"
+        : [fl] "+v"(fl), [wx0] "+v"(wx0), [wx1] "+v"(wx1)
+        : [fb] "s"(fbase), [fo] "v"(foff), [wb] "s"(wbase), [to] "v"(toff)
+        : "memory"
+    );
+    *out_flags = fl;
+    *out_wx0 = wx0;
+    *out_wx1 = wx1;
+}
+
+/* Complete async Pass 1 flags + wx loads before first consumption */
+KNG_DEV_INLINE void pass1_wait_flags_wx(
+    uint32_t *fl, kng_u32x4_t *wx0, kng_u32x4_t *wx1
+) {
+    __asm__ __volatile__(
+        "s_wait_loadcnt 0x0"
+        : "+v"(*fl), "+v"(*wx0), "+v"(*wx1)
+        :
+        : "memory"
+    );
+}
+
+/* Pass 1 blocking SADDR load (used for peeled b = 0) */
 KNG_DEV_INLINE void pass1_load_flags_wx_saddr(
     uint64_t fbase, uint32_t foff, uint64_t wbase, uint32_t toff,
     uint32_t *out_flags, Fe256 *out_wx
@@ -582,16 +622,19 @@ KNG_DEV_INLINE void pass1_load_flags_wx_saddr(
     *out_wx = wx;
 }
 
-/* Pass 3 single-burst 8-load SADDR async issue (b > 0):
- * Default TH_LOAD_RT on flags/wx/wlam/dl, TH_LOAD_LU on pref -> s_wait_loadcnt 0x3! */
+/* Pass 3 single-burst 8-load SADDR async issue (b > 0), skipping the 2 TH_LOAD_LU
+ * pref loads when b >= b_pin (uniform wave check for on-chip VGPR-pinned pref[b_th-1 .. b_th-4]). */
 KNG_DEV_INLINE void pass3_load_burst_gt0_saddr(
     uint64_t fbase, uint32_t foff, uint64_t wbase, uint32_t toff,
+    uint32_t b, uint32_t b_pin,
     uint32_t *out_flags, Fe256 *out_wx, Fe256 *out_pref,
     kng_u32x4_t *out_wlam_lo, kng_u32x4_t *out_wlam_hi, kng_u32x4_t *out_dl
 ) {
     uint32_t fl;
     kng_u32x4_t wx0, wx1, pr0, pr1, lm0, lm1, dl;
     __asm__ __volatile__(
+        "s_cmp_ge_u32 %[b], %[b_pin]\n\t"
+        "s_cbranch_scc1 .Lp3_pin_%=\n\t"
         "s_clause 0x7\n\t"
         "global_load_b32  %[fl],  %[fo], %[fb]\n\t"
         "global_load_b128 %[wx0], %[to], %[wb]\n\t"
@@ -601,14 +644,25 @@ KNG_DEV_INLINE void pass3_load_burst_gt0_saddr(
         "global_load_b128 %[lm0], %[to], %[wb] offset:1024\n\t"
         "global_load_b128 %[lm1], %[to], %[wb] offset:1536\n\t"
         "global_load_b128 %[dl],  %[to], %[wb] offset:2048\n\t"
+        "s_branch .Lp3_wait_%=\n\t"
+        ".Lp3_pin_%=:\n\t"
+        "s_clause 0x5\n\t"
+        "global_load_b32  %[fl],  %[fo], %[fb]\n\t"
+        "global_load_b128 %[wx0], %[to], %[wb]\n\t"
+        "global_load_b128 %[wx1], %[to], %[wb] offset:512\n\t"
+        "global_load_b128 %[lm0], %[to], %[wb] offset:1024\n\t"
+        "global_load_b128 %[lm1], %[to], %[wb] offset:1536\n\t"
+        "global_load_b128 %[dl],  %[to], %[wb] offset:2048\n\t"
+        ".Lp3_wait_%=:\n\t"
         "s_wait_loadcnt 0x3"
         : [fl] "=&v"(fl),
           [wx0] "=&v"(wx0), [wx1] "=&v"(wx1),
           [pr0] "=&v"(pr0), [pr1] "=&v"(pr1),
           [lm0] "=&v"(lm0), [lm1] "=&v"(lm1),
           [dl]  "=&v"(dl)
-        : [fb] "s"(fbase), [fo] "v"(foff), [wb] "s"(wbase), [to] "v"(toff)
-        : "memory"
+        : [fb] "s"(fbase), [fo] "v"(foff), [wb] "s"(wbase), [to] "v"(toff),
+          [b] "s"(b), [b_pin] "s"(b_pin)
+        : "memory", "scc"
     );
     *out_flags = fl;
     Fe256 wx = { { wx0[0], wx0[1], wx0[2], wx0[3], wx1[0], wx1[1], wx1[2], wx1[3] } };
@@ -664,17 +718,23 @@ KNG_DEV_INLINE void pass3_wait_wlam_dl(
     );
 }
 
-/* SADDR regular-temporal store for Pass 1 pref */
-KNG_DEV_INLINE void whot_store_pref_saddr(uint64_t wbase, uint32_t toff, Fe256 a) {
+/* SADDR regular-temporal store for Pass 1 pref when b < b_pin (uniform scalar skip) */
+KNG_DEV_INLINE void whot_store_pref_saddr_lt(
+    uint64_t wbase, uint32_t toff, Fe256 a, uint32_t b, uint32_t b_pin
+) {
     kng_u32x4_t lo = { a.d[0], a.d[1], a.d[2], a.d[3] };
     kng_u32x4_t hi = { a.d[4], a.d[5], a.d[6], a.d[7] };
     __asm__ __volatile__(
+        "s_cmp_ge_u32 %[b], %[b_pin]\n\t"
+        "s_cbranch_scc1 .Lp1_skip_%=\n\t"
         "s_clause 0x1\n\t"
         "global_store_b128 %[to], %[lo], %[wb] offset:2560\n\t"
-        "global_store_b128 %[to], %[hi], %[wb] offset:3072"
+        "global_store_b128 %[to], %[hi], %[wb] offset:3072\n\t"
+        ".Lp1_skip_%=:"
         :
-        : [wb] "s"(wbase), [to] "v"(toff), [lo] "v"(lo), [hi] "v"(hi)
-        : "memory"
+        : [wb] "s"(wbase), [to] "v"(toff), [lo] "v"(lo), [hi] "v"(hi),
+          [b] "s"(b), [b_pin] "s"(b_pin)
+        : "memory", "scc"
     );
 }
 
@@ -736,7 +796,7 @@ KNG_DEV_INLINE void meta_rare_store_nt(uint32_t *meta, uint32_t plane, uint32_t 
     );
 }
 
-/* ==================== LDS Accessors (s_sg stride = 128) ==================== */
+/* ==================== LDS Accessors (s_sg stride = 64) ==================== */
 
 KNG_DEV_INLINE Fe256 lds_load_jx(KNG_LDS_PTR const uint32_t *lds_jx, uint32_t j) {
     Fe256 r = { {
@@ -770,17 +830,17 @@ KNG_DEV_INLINE kng_u32x4_t lds_load_jm4(KNG_LDS_PTR const uint32_t *lds_jm, uint
 
 KNG_DEV_INLINE Fe256 lds_load_sg(KNG_LDS_PTR const uint32_t *lds_sg, uint32_t slot) {
     Fe256 r = { {
-        lds_sg[  0u + slot], lds_sg[128u + slot], lds_sg[256u + slot], lds_sg[384u + slot],
-        lds_sg[512u + slot], lds_sg[640u + slot], lds_sg[768u + slot], lds_sg[896u + slot]
+        lds_sg[  0u + slot], lds_sg[ 64u + slot], lds_sg[128u + slot], lds_sg[192u + slot],
+        lds_sg[256u + slot], lds_sg[320u + slot], lds_sg[384u + slot], lds_sg[448u + slot]
     } };
     return r;
 }
 
 KNG_DEV_INLINE void lds_store_sg(KNG_LDS_PTR uint32_t *lds_sg, uint32_t slot, Fe256 a) {
-    lds_sg[  0u + slot] = a.d[0]; lds_sg[128u + slot] = a.d[1];
-    lds_sg[256u + slot] = a.d[2]; lds_sg[384u + slot] = a.d[3];
-    lds_sg[512u + slot] = a.d[4]; lds_sg[640u + slot] = a.d[5];
-    lds_sg[768u + slot] = a.d[6]; lds_sg[896u + slot] = a.d[7];
+    lds_sg[  0u + slot] = a.d[0]; lds_sg[ 64u + slot] = a.d[1];
+    lds_sg[128u + slot] = a.d[2]; lds_sg[192u + slot] = a.d[3];
+    lds_sg[256u + slot] = a.d[4]; lds_sg[320u + slot] = a.d[5];
+    lds_sg[384u + slot] = a.d[6]; lds_sg[448u + slot] = a.d[7];
 }
 
 KNG_DEV_INLINE Fe256 fe_load_lut(const uint32_t *lut, uint32_t word_off) {
@@ -813,11 +873,10 @@ KNG_DEV_INLINE void load_jump_lut(const uint32_t *lut, uint32_t j, Fe256 *jx, Fe
 /* ==================== Cold Out-of-Line Wave64 Leaf Helpers (0 B Scratch!) ==================== */
 
 /* 1. SafeGCD30 modular inversion (1x per 1,280 walker steps by sg_lane == 0).
- *    Stashes d[0..7] and e[0..7] in the 16 already-free words of s_sg[sg_base + 0..1]
- *    (0 extra LDS — total LDS stays exact 9,984 B -> 6 WGs/CU, and cuts fe_inv VGPRs
- *    well below 128 so all 3 Wave64 walk kernels hit Occupancy 6 = 6 Wave64s/SIMD!). */
+ *    Fully VGPR-resident d[0..8] and e[0..8] (0 LDS traffic, 0 B scratch spills,
+ *    well below the 192-VGPR cliff for 4 WGs/CU). */
 __attribute__((noinline))
-static Fe256 fe_inv_safegcd30_w64(Fe256 a_in, KNG_LDS_PTR uint32_t *inv_lds) {
+static Fe256 fe_inv_safegcd30_w64(Fe256 a_in) {
     Fe256 a = fe_norm(a_in);
     if (fe_is_zero(a)) return fe_zero();
 
@@ -834,41 +893,87 @@ static Fe256 fe_inv_safegcd30_w64(Fe256 a_in, KNG_LDS_PTR uint32_t *inv_lds) {
     int32_t g7 = (int32_t)(((a.d[6] >> 18u) | (a.d[7] << 14u)) & 0x3FFFFFFFu);
     int32_t g8 = (int32_t)(a.d[7] >> 16u);
 
-    #define KNG_D(k) inv_lds[0u + ((k) << 7u)]
-    #define KNG_E(k) inv_lds[1u + ((k) << 7u)]
-    KNG_D(0) = 0u; KNG_D(1) = 0u; KNG_D(2) = 0u; KNG_D(3) = 0u;
-    KNG_D(4) = 0u; KNG_D(5) = 0u; KNG_D(6) = 0u; KNG_D(7) = 0u;
-    KNG_E(0) = 1u; KNG_E(1) = 0u; KNG_E(2) = 0u; KNG_E(3) = 0u;
-    KNG_E(4) = 0u; KNG_E(5) = 0u; KNG_E(6) = 0u; KNG_E(7) = 0u;
-    int32_t d8 = 0, e8 = 0;
-    int32_t delta = 1;
+    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0, d8 = 0;
+    int32_t e0 = 1, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0, e8 = 0;
+    int32_t delta = 0;
 
+    /* Period-3 a0-only 1-column marker-packed SafeGCD30 (2 x 15 branchless steps, 23 batches <= 690 steps):
+     * Lean-proved exact convergence for 256-bit odd modulus p (ceil((188*256+1)/71) = 678 <= 690). */
     #pragma clang loop unroll(disable)
-    for (uint32_t batch = 0u; batch < 25u; ++batch) {
+    for (uint32_t batch = 0u; batch < 23u; ++batch) {
         if ((g0 | g1 | g2 | g3 | g4 | g5 | g6 | g7 | g8) == 0) break;
 
-        uint32_t ff0 = (uint32_t)f0, gg0 = (uint32_t)g0;
-        uint32_t uu = 1u, vv = 0u, qq = 0u, rr = 1u;
-        #pragma clang loop unroll(disable)
-        for (uint32_t s = 0u; s < 30u; ++s) {
-            uint32_t g_odd = gg0 & 1u;
-            uint32_t mask  = 0u - g_odd;
-            bool swap      = (g_odd != 0u) && (delta > 0);
-            delta = swap ? (1 - delta) : (1 + delta);
-            uint32_t nf  = swap ? gg0 : ff0;
-            uint32_t f_m = ff0 & mask;
-            uint32_t u_m = uu & mask;
-            uint32_t v_m = vv & mask;
-            gg0 = (swap ? (gg0 - f_m) : (gg0 + f_m)) >> 1u;
-            ff0 = nf;
-            uint32_t nu = (swap ? qq : uu) << 1u;
-            uint32_t nv = (swap ? rr : vv) << 1u;
-            qq = swap ? (qq - u_m) : (qq + u_m);
-            rr = swap ? (rr - v_m) : (rr + v_m);
-            uu = nu;
-            vv = nv;
+        uint32_t uf0 = (uint32_t)f0, ug0 = (uint32_t)g0;
+        uint32_t f_lo = uf0 & 0x7FFFu, g_lo = ug0 & 0x7FFFu;
+        int32_t  f_hi = (int32_t)(uf0 >> 15u), g_hi = (int32_t)(ug0 >> 15u);
+        int32_t A0_1, B1;
+#if defined(KNG_HAVE_INLINE_W64_H)
+        kng_p3a_divsteps15_w64_asm(f_lo, g_lo, &delta, &A0_1, &B1);
+#else
+        {
+            int32_t a0 = (int32_t)(f_lo >> 1u), b = (int32_t)(g_lo | 0x80000000u), c = delta;
+            for (int k = 0; k < 5; ++k) {
+                for (int ph = 0; ph < 3; ++ph) {
+                    uint32_t odd = (uint32_t)b & 1u;
+                    int32_t b0 = b >> 1;
+                    bool sw = (odd != 0u) && (c >= 0);
+                    int32_t b1 = (ph < 2) ? (b0 - a0) : (b0 + a0 + 1);
+                    a0 = sw ? b0 : a0;
+                    b  = odd ? b1 : b0;
+                    c  = (ph == 0) ? (sw ? -c : c) : (sw ? -c : (c + 1));
+                }
+            }
+            delta = c; A0_1 = a0; B1 = b;
         }
-        int32_t su = (int32_t)uu, sv = (int32_t)vv, sq = (int32_t)qq, sr = (int32_t)rr;
+#endif
+        int32_t A1   = (int32_t)(((uint32_t)A0_1 << 1u) | 1u);
+        int32_t f1_t = (int32_t)(int16_t)A1;
+        int32_t g1_t = (int32_t)(int16_t)B1;
+        int32_t v1   = -(A1 >> 16) - ((A1 >> 15) & 1);
+        int32_t r1   = -(B1 >> 16) - ((B1 >> 15) & 1);
+        uint32_t w1  = (3u * f_lo) ^ 2u;
+        w1 *= (2u - f_lo * w1);
+        w1 *= (2u - f_lo * w1);
+        int32_t u1 = (int32_t)((uint32_t)(((uint32_t)f1_t << 15u) - (uint32_t)(v1 * (int32_t)g_lo)) * w1 << 15u) >> 15;
+        int32_t q1 = (int32_t)((uint32_t)(((uint32_t)g1_t << 15u) - (uint32_t)(r1 * (int32_t)g_lo)) * w1 << 15u) >> 15;
+        uint32_t f2_lo = (uint32_t)(f1_t + u1 * f_hi + v1 * g_hi) & 0x7FFFu;
+        uint32_t g2_lo = (uint32_t)(g1_t + q1 * f_hi + r1 * g_hi) & 0x7FFFu;
+
+        int32_t A0_2, B2;
+#if defined(KNG_HAVE_INLINE_W64_H)
+        kng_p3a_divsteps15_w64_asm(f2_lo, g2_lo, &delta, &A0_2, &B2);
+#else
+        {
+            int32_t a0 = (int32_t)(f2_lo >> 1u), b = (int32_t)(g2_lo | 0x80000000u), c = delta;
+            for (int k = 0; k < 5; ++k) {
+                for (int ph = 0; ph < 3; ++ph) {
+                    uint32_t odd = (uint32_t)b & 1u;
+                    int32_t b0 = b >> 1;
+                    bool sw = (odd != 0u) && (c >= 0);
+                    int32_t b1 = (ph < 2) ? (b0 - a0) : (b0 + a0 + 1);
+                    a0 = sw ? b0 : a0;
+                    b  = odd ? b1 : b0;
+                    c  = (ph == 0) ? (sw ? -c : c) : (sw ? -c : (c + 1));
+                }
+            }
+            delta = c; A0_2 = a0; B2 = b;
+        }
+#endif
+        int32_t A2   = (int32_t)(((uint32_t)A0_2 << 1u) | 1u);
+        int32_t f2_t = (int32_t)(int16_t)A2;
+        int32_t g2_t = (int32_t)(int16_t)B2;
+        int32_t v2   = -(A2 >> 16) - ((A2 >> 15) & 1);
+        int32_t r2   = -(B2 >> 16) - ((B2 >> 15) & 1);
+        uint32_t w2  = (3u * f2_lo) ^ 2u;
+        w2 *= (2u - f2_lo * w2);
+        w2 *= (2u - f2_lo * w2);
+        int32_t u2 = (int32_t)((uint32_t)(((uint32_t)f2_t << 15u) - (uint32_t)(v2 * (int32_t)g2_lo)) * w2 << 15u) >> 15;
+        int32_t q2 = (int32_t)((uint32_t)(((uint32_t)g2_t << 15u) - (uint32_t)(r2 * (int32_t)g2_lo)) * w2 << 15u) >> 15;
+
+        int32_t su = u2 * u1 + v2 * q1;
+        int32_t sv = u2 * v1 + v2 * r1;
+        int32_t sq = q2 * u1 + r2 * q1;
+        int32_t sr = q2 * v1 + r2 * r1;
         int64_t u = (int64_t)su, v = (int64_t)sv, q = (int64_t)sq, r = (int64_t)sr;
 
         int64_t cf = (u * (int64_t)f0 + v * (int64_t)g0) >> 30;
@@ -887,44 +992,31 @@ static Fe256 fe_inv_safegcd30_w64(Fe256 a_in, KNG_LDS_PTR uint32_t *inv_lds) {
         int32_t se = (e8 < 0) ? -1 : 0;
         int64_t md_init = (int64_t)(su & sd) + (int64_t)(sv & se);
         int64_t me_init = (int64_t)(sq & sd) + (int64_t)(sr & se);
-        int64_t dk = (int64_t)(int32_t)KNG_D(0), ek = (int64_t)(int32_t)KNG_E(0);
-        int64_t cd = u * dk + v * ek;
-        int64_t ce = q * dk + r * ek;
+        int64_t cd = u * (int64_t)d0 + v * (int64_t)e0;
+        int64_t ce = q * (int64_t)d0 + r * (int64_t)e0;
         int64_t md = md_init - (int64_t)(((uint32_t)md_init - (KNG_P_INV30 * (uint32_t)cd)) & 0x3FFFFFFFu);
         int64_t me = me_init - (int64_t)(((uint32_t)me_init - (KNG_P_INV30 * (uint32_t)ce)) & 0x3FFFFFFFu);
         cd = (cd - md * (int64_t)977) >> 30;
         ce = (ce - me * (int64_t)977) >> 30;
 
-        dk = (int64_t)(int32_t)KNG_D(1); ek = (int64_t)(int32_t)KNG_E(1);
-        cd += u * dk + v * ek - md * (int64_t)4;
-        ce += q * dk + r * ek - me * (int64_t)4;
-        KNG_D(0) = (uint32_t)((int32_t)cd & 0x3FFFFFFF);
-        KNG_E(0) = (uint32_t)((int32_t)ce & 0x3FFFFFFF);
-        cd >>= 30; ce >>= 30;
-
-        #pragma clang loop unroll(disable)
-        for (uint32_t k = 2u; k < 8u; ++k) {
-            dk = (int64_t)(int32_t)KNG_D(k);
-            ek = (int64_t)(int32_t)KNG_E(k);
-            cd += u * dk + v * ek;
-            ce += q * dk + r * ek;
-            KNG_D(k - 1u) = (uint32_t)((int32_t)cd & 0x3FFFFFFF);
-            KNG_E(k - 1u) = (uint32_t)((int32_t)ce & 0x3FFFFFFF);
-            cd >>= 30; ce >>= 30;
-        }
-
-        cd += u * (int64_t)d8 + v * (int64_t)e8 + (md << 16);
-        ce += q * (int64_t)d8 + r * (int64_t)e8 + (me << 16);
-        KNG_D(7) = (uint32_t)((int32_t)cd & 0x3FFFFFFF);
-        KNG_E(7) = (uint32_t)((int32_t)ce & 0x3FFFFFFF);
-        cd >>= 30; ce >>= 30;
+        cd += u * (int64_t)d1 + v * (int64_t)e1 - md * (int64_t)4; d0 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d1 + r * (int64_t)e1 - me * (int64_t)4; e0 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d2 + v * (int64_t)e2; d1 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d2 + r * (int64_t)e2; e1 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d3 + v * (int64_t)e3; d2 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d3 + r * (int64_t)e3; e2 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d4 + v * (int64_t)e4; d3 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d4 + r * (int64_t)e4; e3 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d5 + v * (int64_t)e5; d4 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d5 + r * (int64_t)e5; e4 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d6 + v * (int64_t)e6; d5 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d6 + r * (int64_t)e6; e5 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d7 + v * (int64_t)e7; d6 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d7 + r * (int64_t)e7; e6 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
+        cd += u * (int64_t)d8 + v * (int64_t)e8 + (md << 16); d7 = (int32_t)cd & 0x3FFFFFFF; cd >>= 30;
+        ce += q * (int64_t)d8 + r * (int64_t)e8 + (me << 16); e7 = (int32_t)ce & 0x3FFFFFFF; ce >>= 30;
         d8 = (int32_t)cd; e8 = (int32_t)ce;
     }
-
-    int32_t d0 = (int32_t)KNG_D(0), d1 = (int32_t)KNG_D(1), d2 = (int32_t)KNG_D(2), d3 = (int32_t)KNG_D(3);
-    int32_t d4 = (int32_t)KNG_D(4), d5 = (int32_t)KNG_D(5), d6 = (int32_t)KNG_D(6), d7 = (int32_t)KNG_D(7);
-    #undef KNG_D
-    #undef KNG_E
 
     if (f8 < 0) {
         int64_t n = 0;
@@ -1259,17 +1351,43 @@ KNG_DEV_INLINE Fe256 call_fe_sqr_w64_asm(uint64_t fn_pc, Fe256 a) {
 #define KNG_WALK_MODE_ASM_COMBA 1
 #define KNG_WALK_MODE_TUNED     2
 
-#define KNG_HOT_MUL(mode, a, b)                                               \
-    (((mode) == KNG_WALK_MODE_TUNED) ? fe_mul_k1_c((a), (b))                  \
-                                     : call_fe_mul_w64_asm(fn_mul_pc, (a), (b)))
-
-#define KNG_HOT_SQR(mode, a)                                                  \
-    (((mode) == KNG_WALK_MODE_TUNED) ? fe_sqr_k1_c((a))                       \
-                                     : call_fe_sqr_w64_asm(fn_sqr_pc, (a)))
+#if defined(KNG_HAVE_INLINE_W64_H)
+/* Shared noinline full-CSA helper for Pass 2 half-wave/1-lane tree calls (<32 KiB L1I!) */
+__attribute__((noinline))
+static Fe256 fe_mul_comba_tree_w64(Fe256 a, Fe256 b) {
+    return fe_mul_comba_w64_inline(a, b);
+}
+#  define KNG_HOT_MUL(mode, a, b)                                               \
+      (((mode) == KNG_WALK_MODE_TUNED) ? fe_mul_comba_w64_inline_sk((a), (b), 977u) \
+                                       : call_fe_mul_w64_asm(fn_mul_pc, (a), (b)))
+#  define KNG_TREE_MUL(mode, a, b)                                              \
+      (((mode) == KNG_WALK_MODE_TUNED) ? fe_mul_comba_tree_w64((a), (b))        \
+                                       : call_fe_mul_w64_asm(fn_mul_pc, (a), (b)))
+#  define KNG_HOT_SQR(mode, a)                                                  \
+      (((mode) == KNG_WALK_MODE_TUNED) ? fe_sqr_comba_w64_inline_sk((a), 977u)  \
+                                       : call_fe_sqr_w64_asm(fn_sqr_pc, (a)))
+#else
+#  define KNG_HOT_MUL(mode, a, b)                                               \
+      (((mode) == KNG_WALK_MODE_TUNED) ? fe_mul_k1_c((a), (b))                  \
+                                       : call_fe_mul_w64_asm(fn_mul_pc, (a), (b)))
+#  define KNG_TREE_MUL(mode, a, b) KNG_HOT_MUL((mode), (a), (b))
+#  define KNG_HOT_SQR(mode, a)                                                  \
+      (((mode) == KNG_WALK_MODE_TUNED) ? fe_sqr_k1_c((a))                       \
+                                       : call_fe_sqr_w64_asm(fn_sqr_pc, (a)))
+#endif
 
 #define KNG_COOL_MUL(mode, a, b) call_fe_mul_w64_asm(fn_mul_pc, (a), (b))
 
 /* ==================== Shared Wave64 Walk Core ==================== */
+
+/* Cold-path opaque fe_one() sink so LLVM emits a branched else for dead/tail lanes
+ * instead of hoisting 8-16 hot v_mov_b32 (fe_one()) before Pass 1 branches. */
+KNG_DEV_INLINE Fe256 kng_fe_one_cold_sink(void) {
+    Fe256 r = fe_one();
+    __asm__ __volatile__("" : "+v"(r.d[0]), "+v"(r.d[1]), "+v"(r.d[2]), "+v"(r.d[3]),
+                              "+v"(r.d[4]), "+v"(r.d[5]), "+v"(r.d[6]), "+v"(r.d[7]));
+    return r;
+}
 
 KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
     uint32_t *w_hot,
@@ -1288,32 +1406,31 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
 
     const uint32_t tid     = __builtin_amdgcn_workitem_id_x();
     const uint32_t wgid    = __builtin_amdgcn_workgroup_id_x();
-    const uint32_t local_x = p.local_x;
+    const uint32_t local_x = 64u; /* Dedicated 1-Wave64/WG: amdgpu_flat_work_group_size(64, 64) */
     const uint32_t b_th    = p.b_th;
 
-    /* 0. Populate bank-conflict-free SoA LDS jump LUT */
-    #pragma clang loop unroll(disable)
-    for (uint32_t k = tid; k < KNG_LUT_TOT; k += local_x) {
+    /* 0. Populate bank-conflict-free SoA LDS jump LUT (1 Wave64/WG: tid 0..63 >= KNG_LUT_TOT=52) */
+    if (tid < KNG_LUT_TOT) {
         Fe256 jx, jy;
         kng_u32x4_t jm;
-        load_jump_lut(lut, k, &jx, &jy, &jm);
+        load_jump_lut(lut, tid, &jx, &jy, &jm);
         Fe256 jyn = fe_cneg(jy, true);
-        tg_jx[  0u + k] = jx.d[0]; tg_jx[ 52u + k] = jx.d[1];
-        tg_jx[104u + k] = jx.d[2]; tg_jx[156u + k] = jx.d[3];
-        tg_jx[208u + k] = jx.d[4]; tg_jx[260u + k] = jx.d[5];
-        tg_jx[312u + k] = jx.d[6]; tg_jx[364u + k] = jx.d[7];
-        tg_jy_s[  0u + k] = jy.d[0]; tg_jy_s[ 52u + k] = jy.d[1];
-        tg_jy_s[104u + k] = jy.d[2]; tg_jy_s[156u + k] = jy.d[3];
-        tg_jy_s[208u + k] = jy.d[4]; tg_jy_s[260u + k] = jy.d[5];
-        tg_jy_s[312u + k] = jy.d[6]; tg_jy_s[364u + k] = jy.d[7];
-        tg_jy_s[432u + k] = jyn.d[0]; tg_jy_s[484u + k] = jyn.d[1];
-        tg_jy_s[536u + k] = jyn.d[2]; tg_jy_s[588u + k] = jyn.d[3];
-        tg_jy_s[640u + k] = jyn.d[4]; tg_jy_s[692u + k] = jyn.d[5];
-        tg_jy_s[744u + k] = jyn.d[6]; tg_jy_s[796u + k] = jyn.d[7];
-        tg_jm[  0u + k] = jm[0]; tg_jm[ 52u + k] = jm[1];
-        tg_jm[104u + k] = jm[2]; tg_jm[156u + k] = jm[3];
+        tg_jx[  0u + tid] = jx.d[0]; tg_jx[ 52u + tid] = jx.d[1];
+        tg_jx[104u + tid] = jx.d[2]; tg_jx[156u + tid] = jx.d[3];
+        tg_jx[208u + tid] = jx.d[4]; tg_jx[260u + tid] = jx.d[5];
+        tg_jx[312u + tid] = jx.d[6]; tg_jx[364u + tid] = jx.d[7];
+        tg_jy_s[  0u + tid] = jy.d[0]; tg_jy_s[ 52u + tid] = jy.d[1];
+        tg_jy_s[104u + tid] = jy.d[2]; tg_jy_s[156u + tid] = jy.d[3];
+        tg_jy_s[208u + tid] = jy.d[4]; tg_jy_s[260u + tid] = jy.d[5];
+        tg_jy_s[312u + tid] = jy.d[6]; tg_jy_s[364u + tid] = jy.d[7];
+        tg_jy_s[432u + tid] = jyn.d[0]; tg_jy_s[484u + tid] = jyn.d[1];
+        tg_jy_s[536u + tid] = jyn.d[2]; tg_jy_s[588u + tid] = jyn.d[3];
+        tg_jy_s[640u + tid] = jyn.d[4]; tg_jy_s[692u + tid] = jyn.d[5];
+        tg_jy_s[744u + tid] = jyn.d[6]; tg_jy_s[796u + tid] = jyn.d[7];
+        tg_jm[  0u + tid] = jm[0]; tg_jm[ 52u + tid] = jm[1];
+        tg_jm[104u + tid] = jm[2]; tg_jm[156u + tid] = jm[3];
     }
-    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_wave_barrier();
 
     const uint32_t stride         = p.num_walkers;
     const uint32_t walkers_per_tg = local_x * b_th;
@@ -1321,12 +1438,12 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
     const uint32_t any_dp_hi      = (p.enable_micro_dp != 0u && p.micro_dp_hi > p.dp_thresh_hi)
                                   ? p.micro_dp_hi : p.dp_thresh_hi;
     const uint64_t max_trail      = ((uint64_t)p.max_trail_ticks_hi << 32u) | (uint64_t)p.max_trail_ticks_lo;
-    const uint32_t sg_lane        = __builtin_amdgcn_mbcnt_hi(~0u, __builtin_amdgcn_mbcnt_lo(~0u, 0u));
-    const uint32_t sg_base        = __builtin_amdgcn_readfirstlane(tid & ~63u);
+    const uint32_t sg_lane        = tid;
+    const uint32_t sg_base        = 0u;
     kng_hip_output_ring_t *ring   = (kng_hip_output_ring_t *)dp_ring;
 
     /* Wave-uniform SADDR bases (2 SGPR pairs) + 32-bit induction step constants!
-     * For local_x=128: tile_step=14336 B, flag_step=512 B (zero per-walker mul/shift!). */
+     * For local_x=64: tile_step=7168 B (2 tiles), flag_step=256 B (zero per-walker mul/shift!). */
     const uint64_t wbase     = (uint64_t)w_hot;
     const uint64_t fbase     = (uint64_t)(meta + (uint64_t)KNG_META_FLAGS * (uint64_t)stride);
     const uint32_t tile_step = (local_x >> 5u) * KNG_HIP_WHOT_TILE_BYTES;
@@ -1334,6 +1451,7 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
     const uint32_t tile_off0 = ((base >> 5u) * KNG_HIP_WHOT_TILE_U4 + (base & 31u)) << 4u;
     const uint32_t flag_off0 = base << 2u;
     const uint32_t b_last    = b_th - 1u;
+    const uint32_t b_pin     = (b_th >= 5u) ? (b_th - 4u) : 1u;
     const uint32_t idx_last  = base + b_last * local_x;
     const uint32_t tile_last = tile_off0 + b_last * tile_step;
     const uint32_t flag_last = flag_off0 + b_last * flag_step;
@@ -1344,44 +1462,97 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
     for (uint32_t step = 0u; step < p.steps_per_dispatch; ++step) {
         const uint32_t do_rare = (((p.batch_base_lo + step) & p.k_br_mask) == 0u) ? 1u : 0u;
 
-        /* 1. Forward thread prefix pass (b = 0..b_th-1): SADDR induction + 1-burst flags+wx */
+        /* 1. Forward thread prefix pass (b = 0..b_th-1): peeled b=0 + software-pipelined b=1..b_th-1 */
         Fe256 acc = fe_one();
+        Fe256 pref_p0 = { { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
+        Fe256 pref_p1 = { { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
+        Fe256 pref_p2 = { { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
+        Fe256 pref_p3 = { { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
         uint64_t alive_mask = 0ULL;
         uint64_t zero_mask  = 0ULL;
-        uint32_t idx = base;
+        uint32_t idx  = base;
         uint32_t toff = tile_off0;
         uint32_t foff = flag_off0;
-        #pragma clang loop unroll(disable)
-        for (uint32_t b = 0u; b < b_th; ++b, idx += local_x, toff += tile_step, foff += flag_step) {
-            Fe256 dx = fe_one();
-            if (idx < stride) {
-                uint32_t flags;
-                Fe256 wx;
-                pass1_load_flags_wx_saddr(fbase, foff, wbase, toff, &flags, &wx);
-                if (kng_flag_mode(flags) != KNG_MODE_DEAD) {
-                    alive_mask |= (1ULL << b);
-                    uint32_t jt = kng_flag_j_next(flags);
-                    dx = fe_sub(wx, lds_load_jx(tg_jx, jt));
-                    if (__builtin_expect(fe_is_zero(dx), 0)) {
-                        zero_mask |= (1ULL << b);
-                        dx = fe_one();
-                    }
+
+        uint32_t next_flags = 0u;
+        kng_u32x4_t next_wx0 = { 0u, 0u, 0u, 0u };
+        kng_u32x4_t next_wx1 = { 0u, 0u, 0u, 0u };
+
+        if (idx < stride) {
+            uint32_t flags0;
+            Fe256 wx0_fe;
+            pass1_load_flags_wx_saddr(fbase, foff, wbase, toff, &flags0, &wx0_fe);
+            if (kng_flag_mode(flags0) != KNG_MODE_DEAD) {
+                alive_mask |= 1ULL;
+                uint32_t jt0 = kng_flag_j_next(flags0);
+                acc = fe_sub(wx0_fe, lds_load_jx(tg_jx, jt0));
+                if (__builtin_expect(fe_is_zero(acc), 0)) {
+                    zero_mask |= 1ULL;
+                    acc = fe_one();
                 }
-                if (b > 0u) whot_store_pref_saddr(wbase, toff, acc);
             }
-            acc = (b == 0u) ? dx : KNG_HOT_MUL(mode, acc, dx);
+        }
+        idx  += local_x;
+        toff += tile_step;
+        foff += flag_step;
+        if (1u < b_th && idx < stride) {
+            pass1_issue_flags_wx_saddr(fbase, foff, wbase, toff, &next_flags, &next_wx0, &next_wx1);
+        }
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t b = 1u; b < b_th; ++b) {
+            Fe256 dx;
+            uint32_t idx_next  = idx  + local_x;
+            uint32_t toff_next = toff + tile_step;
+            uint32_t foff_next = foff + flag_step;
+
+            if (__builtin_expect(b >= b_pin, 0)) {
+                if (b == b_last)           pref_p0 = acc;
+                else if (b == b_last - 1u) pref_p1 = acc;
+                else if (b == b_last - 2u) pref_p2 = acc;
+                else                       pref_p3 = acc;
+            }
+            uint32_t fl_cur = KNG_MODE_DEAD;
+            if (idx < stride) {
+                whot_store_pref_saddr_lt(wbase, toff, acc, b, b_pin);
+                pass1_wait_flags_wx(&next_flags, &next_wx0, &next_wx1);
+                fl_cur = next_flags;
+            }
+            if (__builtin_expect(kng_flag_mode(fl_cur) != KNG_MODE_DEAD, 1)) {
+                alive_mask |= (1ULL << b);
+                uint32_t jt = kng_flag_j_next(fl_cur);
+                Fe256 wx = { { next_wx0[0], next_wx0[1], next_wx0[2], next_wx0[3],
+                               next_wx1[0], next_wx1[1], next_wx1[2], next_wx1[3] } };
+                dx = fe_sub(wx, lds_load_jx(tg_jx, jt));
+                if (__builtin_expect(fe_is_zero(dx), 0)) {
+                    zero_mask |= (1ULL << b);
+                    dx = kng_fe_one_cold_sink();
+                }
+            } else {
+                dx = kng_fe_one_cold_sink();
+            }
+
+            if ((b + 1u) < b_th && idx_next < stride) {
+                pass1_issue_flags_wx_saddr(fbase, foff_next, wbase, toff_next,
+                                           &next_flags, &next_wx0, &next_wx1);
+            }
+
+            acc = KNG_HOT_MUL(mode, acc, dx);
+            idx  = idx_next;
+            toff = toff_next;
+            foff = foff_next;
         }
 
         /* 2. Active-lane-gated Wave64 64->1 butterfly (ALL sz<=16 stages run as 1-cycle half-waves!) */
         Fe256 r0_shuf = fe_sg_shuffle_xor(acc, sg_lane, 1u);
         if ((sg_lane & 1u) == 0u) {
-            lds_store_sg(s_sg, sg_base + 32u + (sg_lane >> 1u), KNG_COOL_MUL(mode, acc, r0_shuf));
+            lds_store_sg(s_sg, sg_base + 32u + (sg_lane >> 1u), KNG_HOT_MUL(mode, acc, r0_shuf));
         }
         #pragma clang loop unroll(disable)
         for (uint32_t sz = 16u; sz >= 2u; sz >>= 1u) {
             __builtin_amdgcn_wave_barrier();
             if (sg_lane < sz) {
-                lds_store_sg(s_sg, sg_base + sz + sg_lane, KNG_COOL_MUL(mode,
+                lds_store_sg(s_sg, sg_base + sz + sg_lane, KNG_TREE_MUL(mode,
                     lds_load_sg(s_sg, sg_base + 2u * sz + 2u * sg_lane),
                     lds_load_sg(s_sg, sg_base + 2u * sz + 2u * sg_lane + 1u)
                 ));
@@ -1389,8 +1560,8 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
         }
         __builtin_amdgcn_wave_barrier();
         if (sg_lane == 0u) {
-            Fe256 root = KNG_COOL_MUL(mode, lds_load_sg(s_sg, sg_base + 2u), lds_load_sg(s_sg, sg_base + 3u));
-            lds_store_sg(s_sg, sg_base + 1u, fe_inv_safegcd30_w64(root, s_sg + sg_base));
+            Fe256 root = KNG_TREE_MUL(mode, lds_load_sg(s_sg, sg_base + 2u), lds_load_sg(s_sg, sg_base + 3u));
+            lds_store_sg(s_sg, sg_base + 1u, fe_inv_safegcd30_w64(root));
         }
         #pragma clang loop unroll(disable)
         for (uint32_t sz = 1u; sz <= 16u; sz <<= 1u) {
@@ -1402,12 +1573,16 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
                 Fe256 inv_p = lds_load_sg(s_sg, p_idx);
                 Fe256 l_val = lds_load_sg(s_sg, l_idx);
                 Fe256 r_val = lds_load_sg(s_sg, r_idx);
-                lds_store_sg(s_sg, l_idx, KNG_COOL_MUL(mode, inv_p, r_val));
-                lds_store_sg(s_sg, r_idx, KNG_COOL_MUL(mode, inv_p, l_val));
+                #pragma clang loop unroll(disable)
+                for (uint32_t side = 0u; side < 2u; ++side) {
+                    Fe256 op = (side == 0u) ? r_val : l_val;
+                    uint32_t dst_idx = (side == 0u) ? l_idx : r_idx;
+                    lds_store_sg(s_sg, dst_idx, KNG_TREE_MUL(mode, inv_p, op));
+                }
             }
         }
         __builtin_amdgcn_wave_barrier();
-        Fe256 inv_thread = KNG_COOL_MUL(mode, lds_load_sg(s_sg, sg_base + 32u + (sg_lane >> 1u)), r0_shuf);
+        Fe256 inv_thread = KNG_HOT_MUL(mode, lds_load_sg(s_sg, sg_base + 32u + (sg_lane >> 1u)), r0_shuf);
 
         /* 3. Backward suffix & exact Wormhole V2 step pass (b = b_th-1..0): SADDR decrement induction */
         idx  = idx_last;
@@ -1424,17 +1599,35 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
                 continue;
             }
 
-            /* 1-burst SADDR async load: flags + wx + pref(LU) + wlam + dl -> s_wait_loadcnt 0x3! */
+            /* 1-burst SADDR async load + uniform b > 0 inv_dx/inv_thread update (1 single branch):
+             * When b == 0, pref_b == 1 so skip both fe_mul(inv_thread, 1) and pref_b load! */
             uint32_t flags;
-            Fe256 old_wx, pref_b;
+            Fe256 old_wx, inv_dx;
             kng_u32x4_t wlam_lo, wlam_hi, old_dl;
-            if (b > 0u) {
-                pass3_load_burst_gt0_saddr(fbase, foff, wbase, toff, &flags, &old_wx, &pref_b,
+            if (__builtin_expect(b > 0u, 1)) {
+                Fe256 pref_b;
+                pass3_load_burst_gt0_saddr(fbase, foff, wbase, toff, b, b_pin,
+                                           &flags, &old_wx, &pref_b,
                                            &wlam_lo, &wlam_hi, &old_dl);
+                if (__builtin_expect(b >= b_pin, 0)) {
+                    uint32_t d = b_last - b;
+                    if (d == 0u)      pref_b = pref_p0;
+                    else if (d == 1u) pref_b = pref_p1;
+                    else if (d == 2u) pref_b = pref_p2;
+                    else              pref_b = pref_p3;
+                }
+                inv_dx = KNG_HOT_MUL(mode, inv_thread, pref_b);
+                uint32_t jt_dx = kng_flag_j_next(flags);
+#if defined(KNG_HAVE_INLINE_W64_H)
+                Fe256 dx = kng_fe_sub_w64_asm(old_wx, lds_load_jx(tg_jx, jt_dx));
+#else
+                Fe256 dx = fe_sub(old_wx, lds_load_jx(tg_jx, jt_dx));
+#endif
+                inv_thread = KNG_HOT_MUL(mode, inv_thread, dx);
             } else {
                 pass3_load_burst_eq0_saddr(fbase, foff, wbase, toff, &flags, &old_wx,
                                            &wlam_lo, &wlam_hi, &old_dl);
-                pref_b = fe_one();
+                inv_dx = inv_thread;
             }
 
             uint32_t mode_w   = kng_flag_mode(flags);
@@ -1444,13 +1637,6 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
             uint32_t esc_att  = kng_flag_esc_att(flags);
             uint32_t it       = kng_flag_i_cur(flags);
             uint32_t jt       = kng_flag_j_next(flags);
-
-            /* Straight-line SSA for inv_dx (Vulkan #45-#47 rule!) */
-            Fe256 inv_dx = KNG_HOT_MUL(mode, inv_thread, pref_b);
-            if (b > 0u) {
-                Fe256 dx = fe_sub(old_wx, lds_load_jx(tg_jx, jt));
-                inv_thread = KNG_HOT_MUL(mode, inv_thread, dx);
-            }
 
             /* Precompute da and db while async wlam & dl stream behind inv_dx/inv_thread */
             Fe256 jx_jt = lds_load_jx(tg_jx, jt);
@@ -1471,8 +1657,36 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
                              wlam_hi[0], wlam_hi[1], wlam_hi[2], wlam_hi[3] } };
 
             Fe256 t_mul = KNG_HOT_MUL(mode, wlam, da);
+#if defined(KNG_HAVE_INLINE_W64_H)
+            Fe256 t_num = kng_fe_add_w64_asm(t_mul, db);
+#else
             Fe256 t_num = fe_add(t_mul, db);
+#endif
             Fe256 t_div = KNG_HOT_MUL(mode, t_num, inv_dx);
+#if defined(KNG_HAVE_INLINE_W64_H)
+            uint32_t jy7 = tg_jy_s[364u + jt];
+            Fe256 lam_cur = kng_fe_add_cneg_w64_asm(wlam, t_div, step_neg ^ 1u);
+
+            Fe256 lam2 = KNG_HOT_SQR(mode, lam_cur);
+            Fe256 rx = kng_fe_sub_sub_w64_asm(lam2, old_wx, jx_jt);
+
+            /* 20-mul Limb-7 MSB oracle (tree-reduced v_add3_u32 ASM) with cold exact fallback */
+            Fe256 rx_m_jx = kng_fe_sub_w64_asm(rx, jx_jt);
+            uint32_t w7 = (mode == KNG_WALK_MODE_TUNED)
+                ? kng_limb7_oracle_w64_asm_sk(lam_cur, rx_m_jx, jy7, 977u)
+                : kng_limb7_oracle_w64_asm(lam_cur, rx_m_jx, jy7);
+            uint32_t raw_neg = (w7 < 0x80000000u) ? 1u : 0u;
+            if (__builtin_expect(((w7 + 2048u) & 0x7FFFFFFFu) <= 2048u, 0)) {
+                Fe256 prod = KNG_COOL_MUL(mode, lam_cur, rx_m_jx);
+                Fe256 y_ex = fe_cneg(fe_norm(fe_add(lds_load_jy(tg_jy_s, jt), prod)), true);
+                if (__builtin_expect(fe_is_zero(y_ex), 0)) {
+                    meta_flags_store_saddr(fbase, foff, kng_dead_flags());
+                    ovf_local++;
+                    continue;
+                }
+                raw_neg = fe_le_half_p(y_ex) ? 0u : 1u;
+            }
+#else
             Fe256 lam_cur = fe_cneg(fe_norm(fe_add(wlam, t_div)), step_neg == 0u);
 
             Fe256 lam2 = KNG_HOT_SQR(mode, lam_cur);
@@ -1507,6 +1721,7 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
                 continue;
             }
             uint32_t raw_neg = (sgn < 0) ? 1u : 0u;
+#endif
 
             uint32_t is_ord   = (uint32_t)(jt < KNG_JUMP_COUNT);
             uint32_t is_brent = (uint32_t)(jt >= KNG_HOT_JUMP_TOT);
@@ -1514,7 +1729,11 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
             esc_local   += (1u - is_ord - is_brent);
             brent_local += is_brent;
 
+#if defined(KNG_HAVE_INLINE_W64_H)
+            kng_u32x4_t dl_step = kng_dl_step_update_w64_asm(old_dl, lds_load_jm4(tg_jm, jt), raw_neg);
+#else
             kng_u32x4_t dl_step = dl_step_update(old_dl, lds_load_jm4(tg_jm, jt), raw_neg);
+#endif
             uint32_t eps_step = old_eps ^ raw_neg;
 
             uint32_t rx_d5 = rx.d[5];
@@ -1589,7 +1808,7 @@ KNG_DEV_INLINE void kng_rdna4_walk_core_w64(
 /* ==================== Exported Wave64 Entrypoints ==================== */
 
 __attribute__((amdgpu_kernel))
-__attribute__((amdgpu_flat_work_group_size(64, 128)))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
 void kng_rdna4_walk_asm_k1(
     uint32_t *w_hot,
     uint32_t *meta,
@@ -1601,7 +1820,7 @@ void kng_rdna4_walk_asm_k1(
 }
 
 __attribute__((amdgpu_kernel))
-__attribute__((amdgpu_flat_work_group_size(64, 128)))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
 void kng_rdna4_walk_asm_comba(
     uint32_t *w_hot,
     uint32_t *meta,
@@ -1613,7 +1832,7 @@ void kng_rdna4_walk_asm_comba(
 }
 
 __attribute__((amdgpu_kernel))
-__attribute__((amdgpu_flat_work_group_size(64, 128)))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
 void kng_rdna4_walk_tuned(
     uint32_t *w_hot,
     uint32_t *meta,

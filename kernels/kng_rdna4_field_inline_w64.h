@@ -431,189 +431,188 @@ KNG_RDNA4_W64_INLINE void kng_sqr128_w64_asm(
     *z4_out = r4; *z5_out = r5; *z6_out = r6; *z7_out = r7;
 }
 
-/* 1-Pass Combined Pipelined Solinas 512->256 Reduction (Wave64, <= 6 hot waits!)
- * 100% bit-exact match to fe_reduce_512 in kng_vk_walk_i64.comp. */
+/* Zero-Stage-1 Pipelined Solinas 512->256 Reduction (Wave64):
+ * Fuses l_i + (2^32 + 977)*h_i directly via 8 x pure-SSA v_mad_co_u64_u32 with lh_i = (h_i << 32) | l_i,
+ * folds ov8 * (2^32 + 977) via v_mad_co_u64_u32 with zero hot v_cndmask, and handles s_ov9|s0|vcc_r2 in cold .Lred_rare.
+ * `_sk` accepts a wave-uniform SGPR `s_k977 = 977u` already retired past depctr_sa_sdst(0). */
+KNG_RDNA4_W64_INLINE Fe256 fe_reduce_512_w64_asm_sk(
+    uint32_t t0, uint32_t t1, uint32_t t2,  uint32_t t3,
+    uint32_t t4, uint32_t t5, uint32_t t6,  uint32_t t7,
+    uint32_t t8, uint32_t t9, uint32_t t10, uint32_t t11,
+    uint32_t t12, uint32_t t13, uint32_t t14, uint32_t t15,
+    uint32_t s_k977
+) {
+    /* Stage 1 + 2 fused: 8 x 1-insn pure-SSA v_mad_co_u64_u32 -> (p_i, sc_i) */
+    uint64_t p0, p1, p2, p3, p4, p5, p6, p7;
+    uint64_t sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7;
+    uint64_t lh0 = ((uint64_t)t8  << 32u) | (uint64_t)t0;
+    uint64_t lh1 = ((uint64_t)t9  << 32u) | (uint64_t)t1;
+    uint64_t lh2 = ((uint64_t)t10 << 32u) | (uint64_t)t2;
+    uint64_t lh3 = ((uint64_t)t11 << 32u) | (uint64_t)t3;
+    uint64_t lh4 = ((uint64_t)t12 << 32u) | (uint64_t)t4;
+    uint64_t lh5 = ((uint64_t)t13 << 32u) | (uint64_t)t5;
+    uint64_t lh6 = ((uint64_t)t14 << 32u) | (uint64_t)t6;
+    uint64_t lh7 = ((uint64_t)t15 << 32u) | (uint64_t)t7;
+
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p0), [sc] "=s"(sc0) : [k] "s"(s_k977), [h] "v"(t8),  [lh] "v"(lh0));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p1), [sc] "=s"(sc1) : [k] "s"(s_k977), [h] "v"(t9),  [lh] "v"(lh1));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p2), [sc] "=s"(sc2) : [k] "s"(s_k977), [h] "v"(t10), [lh] "v"(lh2));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p3), [sc] "=s"(sc3) : [k] "s"(s_k977), [h] "v"(t11), [lh] "v"(lh3));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p4), [sc] "=s"(sc4) : [k] "s"(s_k977), [h] "v"(t12), [lh] "v"(lh4));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p5), [sc] "=s"(sc5) : [k] "s"(s_k977), [h] "v"(t13), [lh] "v"(lh5));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p6), [sc] "=s"(sc6) : [k] "s"(s_k977), [h] "v"(t14), [lh] "v"(lh6));
+    __asm__ ("v_mad_co_u64_u32 %[p], %[sc], %[k], %[h], %[lh]" : [p] "=v"(p7), [sc] "=s"(sc7) : [k] "s"(s_k977), [h] "v"(t15), [lh] "v"(lh7));
+
+    uint32_t r0 = (uint32_t)p0, c0 = (uint32_t)(p0 >> 32u);
+    uint32_t r1 = (uint32_t)p1, c1 = (uint32_t)(p1 >> 32u);
+    uint32_t r2 = (uint32_t)p2, c2 = (uint32_t)(p2 >> 32u);
+    uint32_t r3 = (uint32_t)p3, c3 = (uint32_t)(p3 >> 32u);
+    uint32_t r4 = (uint32_t)p4, c4 = (uint32_t)(p4 >> 32u);
+    uint32_t r5 = (uint32_t)p5, c5 = (uint32_t)(p5 >> 32u);
+    uint32_t r6 = (uint32_t)p6, c6 = (uint32_t)(p6 >> 32u);
+    uint32_t r7 = (uint32_t)p7, ov8 = (uint32_t)(p7 >> 32u);
+
+    /* Stage 3a + 3b: parallel column sums + carry propagation + pairwise-exclusive s_ov9 in sc7 */
+    uint32_t tmp0, tmp1, tmp2;
+    uint64_t ca1;
+
+    __asm__ (
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "v_add_co_u32        %[r1],  %[ca1], %[r1],  %[c0]\n\t"
+        "v_add_co_ci_u32_e64 %[r2],  %[sc0], %[r2],  %[c1],  %[sc0]\n\t"
+        "v_add_co_ci_u32_e64 %[r3],  %[sc1], %[r3],  %[c2],  %[sc1]\n\t"
+        "v_add_co_ci_u32_e64 %[r4],  %[sc2], %[r4],  %[c3],  %[sc2]\n\t"
+        "v_add_co_ci_u32_e64 %[r5],  %[sc3], %[r5],  %[c4],  %[sc3]\n\t"
+        "v_add_co_ci_u32_e64 %[r6],  %[sc4], %[r6],  %[c5],  %[sc4]\n\t"
+        "v_add_co_ci_u32_e64 %[r7],  %[sc5], %[r7],  %[c6],  %[sc5]\n\t"
+        "v_add_co_ci_u32_e64 %[ov8], %[sc6], 0,      %[ov8], %[sc6]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "v_add_co_ci_u32_e64 %[r2],  %[ca1], 0,      %[r2],  %[ca1]\n\t"
+        "v_add_co_ci_u32_e64 %[r3],  %[sc0], 0,      %[r3],  %[sc0]\n\t"
+        "v_add_co_ci_u32_e64 %[r4],  %[sc1], 0,      %[r4],  %[sc1]\n\t"
+        "v_add_co_ci_u32_e64 %[r5],  %[sc2], 0,      %[r5],  %[sc2]\n\t"
+        "v_add_co_ci_u32_e64 %[r6],  %[sc3], 0,      %[r6],  %[sc3]\n\t"
+        "v_add_co_ci_u32_e64 %[r7],  %[sc4], 0,      %[r7],  %[sc4]\n\t"
+        "v_add_co_ci_u32_e64 %[ov8], vcc,    0,      %[ov8], %[sc5]\n\t"
+        "s_or_b64            %[sc7], %[sc7], %[sc6]\n\t"
+        "s_or_b64            %[sc7], %[sc7], vcc\n\t"
+        "s_or_b64            %[sc5], %[ca1], %[sc0]\n\t"
+        "s_or_b64            %[sc5], %[sc5], %[sc1]\n\t"
+        "s_or_b64            %[sc5], %[sc5], %[sc2]\n\t"
+        "s_or_b64            %[sc5], %[sc5], %[sc3]\n\t"
+        "s_or_b64            %[sc5], %[sc5], %[sc4]\n\t"
+        "s_cbranch_scc0      .Lred_s4_%=\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "v_add_co_ci_u32_e64 %[r3],  vcc, 0,      %[r3],  %[ca1]\n\t"
+        "v_cndmask_b32_e64   %[t0],  0,   1,      %[sc0]\n\t"
+        "v_cndmask_b32_e64   %[t1],  0,   1,      %[sc1]\n\t"
+        "v_cndmask_b32_e64   %[t2],  0,   1,      %[sc2]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r4],  vcc, %[t0],  %[r4],  vcc\n\t"
+        "v_cndmask_b32_e64   %[t0],  0,   1,      %[sc3]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r5],  vcc, %[t1],  %[r5],  vcc\n\t"
+        "v_cndmask_b32_e64   %[t1],  0,   1,      %[sc4]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r6],  vcc, %[t2],  %[r6],  vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r7],  vcc, %[t0],  %[r7],  vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[ov8], vcc, %[t1],  %[ov8], vcc\n\t"
+        "s_or_b64            %[sc7], %[sc7], vcc\n\t"
+        ".Lred_s4_%=:"
+        : [r1] "+v"(r1), [r2] "+v"(r2), [r3] "+v"(r3), [r4] "+v"(r4),
+          [r5] "+v"(r5), [r6] "+v"(r6), [r7] "+v"(r7), [ov8] "+v"(ov8),
+          [t0] "=&v"(tmp0), [t1] "=&v"(tmp1), [t2] "=&v"(tmp2),
+          [ca1] "=&s"(ca1),
+          [sc0] "+s"(sc0), [sc1] "+s"(sc1), [sc2] "+s"(sc2),
+          [sc3] "+s"(sc3), [sc4] "+s"(sc4), [sc5] "+s"(sc5),
+          [sc6] "+s"(sc6), [sc7] "+s"(sc7)
+        : [c0] "v"(c0), [c1] "v"(c1), [c2] "v"(c2), [c3] "v"(c3),
+          [c4] "v"(c4), [c5] "v"(c5), [c6] "v"(c6)
+        : "vcc", "scc"
+    );
+
+    /* Stage 4a: fold ov8 * (2^32 + 977) directly into (r0, f1, s0) with zero hot v_cndmask */
+    uint64_t f, s0;
+    uint64_t r0_ov8 = ((uint64_t)ov8 << 32u) | (uint64_t)r0;
+    __asm__ (
+        "v_mad_co_u64_u32 %[f], %[s0], %[k977], %[ov8], %[r0_ov8]"
+        : [f] "=v"(f), [s0] "=s"(s0)
+        : [k977] "s"(s_k977), [ov8] "v"(ov8), [r0_ov8] "v"(r0_ov8)
+    );
+    r0 = (uint32_t)f;
+    uint32_t f1 = (uint32_t)(f >> 32u);
+
+    /* Stage 4b: add f1 to r1, absorb r1 carry in r2, and exit 99.997%+ via unified s_ov9|s0|vcc_r2 test */
+    uint64_t s_rare;
+    __asm__ (
+        "v_add_co_u32        %[r1], vcc, %[r1], %[f1]\n\t"
+        "s_wait_alu          depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r2], vcc, 0,     %[r2], vcc\n\t"
+        "s_or_b64            %[s_rare], %[sov9], %[s0]\n\t"
+        "s_or_b64            %[s_rare], %[s_rare], vcc\n\t"
+        "s_cbranch_scc0      .Lred_done_%=\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[t0], 0, %[k977], %[sov9]\n\t"
+        "v_cndmask_b32_e64   %[t1], 0, 1,       %[sov9]\n\t"
+        "v_add_co_ci_u32_e64 %[t1], null, 0,    %[t1], %[s0]\n\t"
+        "v_cndmask_b32_e64   %[t2], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[r1], vcc, %[r1], %[t0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r2], vcc, %[t1], %[r2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r3], vcc, %[t2], %[r3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r4], vcc, 0,     %[r4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r5], vcc, 0,     %[r5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r6], vcc, 0,     %[r6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r7], vcc, 0,     %[r7], vcc\n\t"
+        "s_cbranch_vccz      .Lred_done_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[t0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[t1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[r0], vcc, %[r0], %[t0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r1], vcc, %[t1], %[r1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r2], vcc, 0,     %[r2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r3], vcc, 0,     %[r3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r4], vcc, 0,     %[r4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r5], vcc, 0,     %[r5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r6], vcc, 0,     %[r6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r7], vcc, 0,     %[r7], vcc\n\t"
+        ".Lred_done_%=:"
+        : [r0] "+v"(r0), [r1] "+v"(r1), [r2] "+v"(r2), [r3] "+v"(r3),
+          [r4] "+v"(r4), [r5] "+v"(r5), [r6] "+v"(r6), [r7] "+v"(r7),
+          [t0] "=&v"(tmp0), [t1] "=&v"(tmp1), [t2] "=&v"(tmp2),
+          [s_rare] "=&s"(s_rare)
+        : [f1] "v"(f1), [sov9] "s"(sc7), [s0] "s"(s0), [k977] "s"(s_k977)
+        : "vcc", "scc"
+    );
+
+    Fe256 r = { { r0, r1, r2, r3, r4, r5, r6, r7 } };
+    return r;
+}
+
 KNG_RDNA4_W64_INLINE Fe256 fe_reduce_512_w64_asm(
     uint32_t t0, uint32_t t1, uint32_t t2,  uint32_t t3,
     uint32_t t4, uint32_t t5, uint32_t t6,  uint32_t t7,
     uint32_t t8, uint32_t t9, uint32_t t10, uint32_t t11,
     uint32_t t12, uint32_t t13, uint32_t t14, uint32_t t15
 ) {
-    uint32_t k1, k2, k3, k4, k5, k6, k7;
-    uint64_t s0, s1, s2;
-
-    /* Batch A: u[1..4] = t[1..4] + t[8..11] (1 hidden wait!) */
-    __asm__ (
-        "v_add_co_u32      %[t1], %[s0], %[t1], %[t8]\n\t"
-        "v_add_co_u32      %[t2], %[s1], %[t2], %[t9]\n\t"
-        "v_add_co_u32      %[t3], %[s2], %[t3], %[t10]\n\t"
-        "v_add_co_u32      %[t4], vcc,   %[t4], %[t11]\n\t"
-        "s_wait_alu        depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
-        "v_cndmask_b32_e64 %[k1], 0, 1, %[s0]\n\t"
-        "v_cndmask_b32_e64 %[k2], 0, 1, %[s1]\n\t"
-        "v_cndmask_b32_e64 %[k3], 0, 1, %[s2]\n\t"
-        "v_cndmask_b32_e64 %[k4], 0, 1, vcc"
-        : [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4),
-          [k1] "=&v"(k1), [k2] "=&v"(k2), [k3] "=&v"(k3), [k4] "=&v"(k4),
-          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2)
-        : [t8] "v"(t8), [t9] "v"(t9), [t10] "v"(t10), [t11] "v"(t11)
-        : "vcc"
-    );
-
-    uint64_t q0 = (uint64_t)t0 + (uint64_t)t8 * 977ULL;
-    uint64_t q1 = (((uint64_t)k1 << 32u) | (uint64_t)t1) + (uint64_t)t9  * 977ULL;
-    uint64_t q2 = (((uint64_t)k2 << 32u) | (uint64_t)t2) + (uint64_t)t10 * 977ULL;
-    uint64_t q3 = (((uint64_t)k3 << 32u) | (uint64_t)t3) + (uint64_t)t11 * 977ULL;
-    uint64_t q4 = (((uint64_t)k4 << 32u) | (uint64_t)t4) + (uint64_t)t12 * 977ULL;
-
-    /* Batch B: u[5..7] = t[5..7] + t[12..14] (1 hidden wait!) */
-    __asm__ (
-        "v_add_co_u32      %[t5], %[s0], %[t5], %[t12]\n\t"
-        "v_add_co_u32      %[t6], %[s1], %[t6], %[t13]\n\t"
-        "v_add_co_u32      %[t7], vcc,   %[t7], %[t14]\n\t"
-        "s_wait_alu        depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
-        "v_cndmask_b32_e64 %[k5], 0, 1, %[s0]\n\t"
-        "v_cndmask_b32_e64 %[k6], 0, 1, %[s1]\n\t"
-        "v_cndmask_b32_e64 %[k7], 0, 1, vcc"
-        : [t5] "+v"(t5), [t6] "+v"(t6), [t7] "+v"(t7),
-          [k5] "=&v"(k5), [k6] "=&v"(k6), [k7] "=&v"(k7),
-          [s0] "=&s"(s0), [s1] "=&s"(s1)
-        : [t12] "v"(t12), [t13] "v"(t13), [t14] "v"(t14)
-        : "vcc"
-    );
-
-    uint64_t q5 = (((uint64_t)k5 << 32u) | (uint64_t)t5) + (uint64_t)t13 * 977ULL;
-    uint64_t q6 = (((uint64_t)k6 << 32u) | (uint64_t)t6) + (uint64_t)t14 * 977ULL;
-    uint64_t q7 = (((uint64_t)k7 << 32u) | (uint64_t)t7) + (uint64_t)t15 * 977ULL;
-
-    uint32_t r0 = (uint32_t)q0, c0 = (uint32_t)(q0 >> 32u);
-    uint32_t r1 = (uint32_t)q1, c1 = (uint32_t)(q1 >> 32u);
-    uint32_t r2 = (uint32_t)q2, c2 = (uint32_t)(q2 >> 32u);
-    uint32_t r3 = (uint32_t)q3, c3 = (uint32_t)(q3 >> 32u);
-    uint32_t r4 = (uint32_t)q4, c4 = (uint32_t)(q4 >> 32u);
-    uint32_t r5 = (uint32_t)q5, c5 = (uint32_t)(q5 >> 32u);
-    uint32_t r6 = (uint32_t)q6, c6 = (uint32_t)(q6 >> 32u);
-    uint32_t r7 = (uint32_t)q7, c7 = (uint32_t)(q7 >> 32u);
-
-    /* Stage 3 + 4a: batched carry-add r[1..6] += c[0..5], fold + r7 += c6 + vcc,
-     * compute hi = c7 + t15 + carry(r7) -> (hi_lo, hi_hi, hi_hi_977)! */
-    uint32_t hi_lo = c7, hi_hi, hi_hi_977, tmp0, tmp1;
-    uint32_t k977 = 977u;
-    uint64_t s3, s4;
-
-    __asm__ (
-        "v_add_co_u32        %[r1], %[s0], %[r1], %[c0]\n\t"
-        "v_add_co_u32        %[r2], %[s1], %[r2], %[c1]\n\t"
-        "v_add_co_u32        %[r3], %[s2], %[r3], %[c2]\n\t"
-        "v_add_co_u32        %[r4], %[s3], %[r4], %[c3]\n\t"
-        "v_add_co_u32        %[r5], %[s4], %[r5], %[c4]\n\t"
-        "v_add_co_u32        %[r6], vcc,   %[r6], %[c5]\n\t"
-        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e64 %[r2], %[s0], 0,     %[r2], %[s0]\n\t"
-        "v_add_co_ci_u32_e64 %[r3], %[s1], 0,     %[r3], %[s1]\n\t"
-        "v_add_co_ci_u32_e64 %[r4], %[s2], 0,     %[r4], %[s2]\n\t"
-        "v_add_co_ci_u32_e64 %[r5], %[s3], 0,     %[r5], %[s3]\n\t"
-        "v_add_co_ci_u32_e64 %[r6], %[s4], 0,     %[r6], %[s4]\n\t"
-        "v_add_co_ci_u32_e64 %[r7], vcc,   %[c6], %[r7], vcc\n\t"
-        "s_cmp_lg_u64        %[s0], 0\n\t"
-        "s_cbranch_scc1      .Lred_rip_%=\n\t"
-        "s_cmp_lg_u64        %[s1], 0\n\t"
-        "s_cbranch_scc1      .Lred_rip_%=\n\t"
-        "s_cmp_lg_u64        %[s2], 0\n\t"
-        "s_cbranch_scc1      .Lred_rip_%=\n\t"
-        "s_cmp_lg_u64        %[s3], 0\n\t"
-        "s_cbranch_scc1      .Lred_rip_%=\n\t"
-        "s_cmp_lg_u64        %[s4], 0\n\t"
-        "s_cbranch_scc0      .Lred_s4_%=\n\t"
-        ".Lred_rip_%=:\n\t"
-        "s_wait_alu          depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e64 %[hi_lo], null, 0, %[hi_lo], vcc\n\t"
-        "v_add_co_ci_u32_e64 %[r3], vcc, 0, %[r3], %[s0]\n\t"
-        "v_cndmask_b32_e64   %[tmp0], 0, 1, %[s1]\n\t"
-        "v_cndmask_b32_e64   %[tmp1], 0, 1, %[s2]\n\t"
-        "v_cndmask_b32_e64   %[hi_hi], 0, 1, %[s3]\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r4], vcc, %[tmp0],  %[r4], vcc\n\t"
-        "v_cndmask_b32_e64   %[tmp0], 0, 1, %[s4]\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r5], vcc, %[tmp1],  %[r5], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r6], vcc, %[hi_hi], %[r6], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r7], vcc, %[tmp0],  %[r7], vcc\n\t"
-        ".Lred_s4_%=:\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[hi_lo], vcc, %[hi_lo], %[t15], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_cndmask_b32_e64   %[hi_hi],     0, 1,       vcc\n\t"
-        "v_cndmask_b32_e64   %[hi_hi_977], 0, %[k977], vcc"
-        : [r1] "+v"(r1), [r2] "+v"(r2), [r3] "+v"(r3), [r4] "+v"(r4),
-          [r5] "+v"(r5), [r6] "+v"(r6), [r7] "+v"(r7), [hi_lo] "+v"(hi_lo),
-          [hi_hi] "=&v"(hi_hi), [hi_hi_977] "=&v"(hi_hi_977),
-          [tmp0] "=&v"(tmp0), [tmp1] "=&v"(tmp1),
-          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3), [s4] "=&s"(s4)
-        : [c0] "v"(c0), [c1] "v"(c1), [c2] "v"(c2), [c3] "v"(c3),
-          [c4] "v"(c4), [c5] "v"(c5), [c6] "v"(c6), [t15] "v"(t15),
-          [k977] "s"(k977)
-        : "vcc", "scc"
-    );
-
-    /* f = r0 + hi * 977 (1 native v_mad_co_u64_u32, 0 waits!) */
-    uint64_t f = (((uint64_t)hi_hi_977 << 32u) | (uint64_t)r0) + (uint64_t)hi_lo * 977ULL;
-    r0 = (uint32_t)f;
-    uint32_t f_hi = (uint32_t)(f >> 32u);
-
-    /* Stage 4b: f2 = f_hi + r1 + hi, r2 += c32, cold ripple + ultra-cold Solinas fold */
-    __asm__ (
-        "v_add_co_u32        %[r1], %[s0], %[r1], %[f_hi]\n\t"
-        "v_add_co_u32        %[r1], %[s1], %[r1], %[hi_lo]\n\t"
-        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_sdst(0)\n\t"
-        "v_add_co_ci_u32_e64 %[hi_hi], null, 0, %[hi_hi], %[s0]\n\t"
-        "v_add_co_ci_u32_e64 %[hi_hi], null, 0, %[hi_hi], %[s1]\n\t"
-        "v_add_co_u32        %[r2], vcc, %[r2], %[hi_hi]\n\t"
-        "s_cmp_lg_u64        vcc, 0\n\t"
-        "s_cbranch_scc0      .Lred_done_%=\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r3], vcc, 0, %[r3], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r4], vcc, 0, %[r4], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r5], vcc, 0, %[r5], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r6], vcc, 0, %[r6], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r7], vcc, 0, %[r7], vcc\n\t"
-        "s_cmp_lg_u64        vcc, 0\n\t"
-        "s_cbranch_scc0      .Lred_done_%=\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_cndmask_b32_e64   %[tmp0], 0, %[k977], vcc\n\t"
-        "v_cndmask_b32_e64   %[tmp1], 0, 1,       vcc\n\t"
-        "v_add_co_u32        %[r0], vcc, %[r0], %[tmp0]\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r1], vcc, %[r1], %[tmp1], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r2], vcc, 0, %[r2], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r3], vcc, 0, %[r3], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r4], vcc, 0, %[r4], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r5], vcc, 0, %[r5], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r6], vcc, 0, %[r6], vcc\n\t"
-        "s_wait_alu          depctr_va_vcc(0)\n\t"
-        "v_add_co_ci_u32_e32 %[r7], vcc, 0, %[r7], vcc\n\t"
-        ".Lred_done_%=:"
-        : [r0] "+v"(r0), [r1] "+v"(r1), [r2] "+v"(r2), [r3] "+v"(r3),
-          [r4] "+v"(r4), [r5] "+v"(r5), [r6] "+v"(r6), [r7] "+v"(r7),
-          [hi_hi] "+v"(hi_hi), [tmp0] "=&v"(tmp0), [tmp1] "=&v"(tmp1),
-          [s0] "=&s"(s0), [s1] "=&s"(s1)
-        : [f_hi] "v"(f_hi), [hi_lo] "v"(hi_lo), [k977] "s"(k977)
-        : "vcc", "scc"
-    );
-
-    Fe256 r = { { r0, r1, r2, r3, r4, r5, r6, r7 } };
-    return r;
+    uint32_t s_k977 = 977u;
+    __asm__ ("s_wait_alu depctr_sa_sdst(0)" : "+s"(s_k977));
+    return fe_reduce_512_w64_asm_sk(t0, t1, t2, t3, t4, t5, t6, t7,
+                                    t8, t9, t10, t11, t12, t13, t14, t15, s_k977);
 }
 
 /* 3-Way Limb-Pipelined Karatsuba Finish (M = L + H +/- P) fused with Solinas Reduce!
@@ -924,5 +923,1140 @@ KNG_RDNA4_W64_INLINE void kng_fe_sub_add_pair_w64_asm(
     add_out->d[0] = p0; add_out->d[1] = p1; add_out->d[2] = p2; add_out->d[3] = p3;
     add_out->d[4] = p4; add_out->d[5] = p5; add_out->d[6] = p6; add_out->d[7] = p7;
 }
+
+/* Wave64 Solinas fe_sub(a, b) using s_cmp_lg_u64 (zero exec save/restore!) */
+KNG_RDNA4_W64_INLINE Fe256 kng_fe_sub_w64_asm(Fe256 a, Fe256 b) {
+    uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+    uint32_t m0, m1;
+    uint32_t k977 = 977u;
+
+    __asm__ (
+        "v_sub_co_u32        %[r0], vcc, %[a0], %[b0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r1], vcc, %[a1], %[b1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r2], vcc, %[a2], %[b2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r3], vcc, %[a3], %[b3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r4], vcc, %[a4], %[b4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r5], vcc, %[a5], %[b5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r6], vcc, %[a6], %[b6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r7], vcc, %[a7], %[b7], vcc\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_sub_co_u32        %[r0], vcc, %[r0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r1], vcc, %[r1], %[m1], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Lsub1_done_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r2], vcc, %[r2], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r3], vcc, %[r3], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r4], vcc, %[r4], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r5], vcc, %[r5], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r6], vcc, %[r6], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[r7], vcc, %[r7], 0, vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Lsub1_done_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_sub_co_u32        %[r0], vcc, %[r0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[r1], vcc, %[r1], %[m1], vcc\n\t"
+        ".Lsub1_done_%=:"
+        : [r0] "=&v"(r0), [r1] "=&v"(r1), [r2] "=&v"(r2), [r3] "=&v"(r3),
+          [r4] "=&v"(r4), [r5] "=&v"(r5), [r6] "=&v"(r6), [r7] "=&v"(r7),
+          [m0] "=&v"(m0), [m1] "=&v"(m1)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [k977] "s"(k977)
+        : "vcc", "scc"
+    );
+
+    Fe256 r = { { r0, r1, r2, r3, r4, r5, r6, r7 } };
+    return r;
+}
+
+/* Wave64 Solinas fe_add(a, b) using s_cmp_lg_u64 (zero exec save/restore!) */
+KNG_RDNA4_W64_INLINE Fe256 kng_fe_add_w64_asm(Fe256 a, Fe256 b) {
+    uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+    uint32_t m0, m1;
+    uint32_t k977 = 977u;
+
+    __asm__ (
+        "v_add_co_u32        %[r0], vcc, %[a0], %[b0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r1], vcc, %[a1], %[b1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r2], vcc, %[a2], %[b2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r3], vcc, %[a3], %[b3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r4], vcc, %[a4], %[b4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r5], vcc, %[a5], %[b5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r6], vcc, %[a6], %[b6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r7], vcc, %[a7], %[b7], vcc\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[r0], vcc, %[r0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r1], vcc, %[r1], %[m1], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Ladd1_done_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r2], vcc, 0, %[r2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r3], vcc, 0, %[r3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r4], vcc, 0, %[r4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r5], vcc, 0, %[r5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r6], vcc, 0, %[r6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r7], vcc, 0, %[r7], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Ladd1_done_%=\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[r0], vcc, %[r0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[r1], vcc, %[r1], %[m1], vcc\n\t"
+        ".Ladd1_done_%=:"
+        : [r0] "=&v"(r0), [r1] "=&v"(r1), [r2] "=&v"(r2), [r3] "=&v"(r3),
+          [r4] "=&v"(r4), [r5] "=&v"(r5), [r6] "=&v"(r6), [r7] "=&v"(r7),
+          [m0] "=&v"(m0), [m1] "=&v"(m1)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [k977] "s"(k977)
+        : "vcc", "scc"
+    );
+
+    Fe256 r = { { r0, r1, r2, r3, r4, r5, r6, r7 } };
+    return r;
+}
+
+/* Fused Wave64 double-subtract + normalize: fe_norm(fe_sub(fe_sub(a, b), c))
+ * Interleaves (a - b) on vcc with (- c) on s_sub: cuts 17 -> 10 wait_alu, 0 exec splits! */
+KNG_RDNA4_W64_INLINE Fe256 kng_fe_sub_sub_w64_asm(Fe256 a, Fe256 b, Fe256 c) {
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    uint32_t m0, m1, f0;
+    uint64_t s_sub, s_save;
+    uint32_t k977 = 977u;
+
+    __asm__ (
+        "v_sub_co_u32        %[t0], vcc,      %[a0], %[b0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t1], vcc,      %[a1], %[b1], vcc\n\t"
+        "v_sub_co_u32        %[t0], %[s_sub], %[t0], %[c0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t2], vcc,      %[a2], %[b2], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t1], %[s_sub], %[t1], %[c1], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t3], vcc,      %[a3], %[b3], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t2], %[s_sub], %[t2], %[c2], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t4], vcc,      %[a4], %[b4], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t3], %[s_sub], %[t3], %[c3], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t5], vcc,      %[a5], %[b5], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t4], %[s_sub], %[t4], %[c4], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t6], vcc,      %[a6], %[b6], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t5], %[s_sub], %[t5], %[c5], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t7], vcc,      %[a7], %[b7], vcc\n\t"
+        "v_sub_co_ci_u32_e64 %[t6], %[s_sub], %[t6], %[c6], %[s_sub]\n\t"
+        "s_wait_alu          depctr_va_vcc(0) & depctr_va_sdst(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t7], %[s_sub], %[t7], %[c7], %[s_sub]\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_cndmask_b32_e64   %[f0], 0, %[k977], %[s_sub]\n\t"
+        "v_add_nc_u32_e32    %[m0], %[m0], %[f0]\n\t"
+        "v_add_co_ci_u32_e64 %[m1], null,  0, %[m1], %[s_sub]\n\t"
+        "v_sub_co_u32        %[t0], vcc, %[t0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t1], vcc, %[t1], %[m1], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc1      .Lss_fold_%=\n\t"
+        ".Lss_after_fold_%=:\n\t"
+        "v_cmp_eq_u32_e32    vcc, -1, %[t7]\n\t"
+        "s_cbranch_vccnz     .Lss_norm_%=\n\t"
+        "s_branch            .Lss_done_%=\n\t"
+        ".Lss_fold_%=:\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t2], vcc, %[t2], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t3], vcc, %[t3], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t4], vcc, %[t4], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t5], vcc, %[t5], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t6], vcc, %[t6], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t7], vcc, %[t7], 0, vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Lss_after_fold_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_sub_co_u32        %[t0], vcc, %[t0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[t1], vcc, %[t1], %[m1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t2], vcc, %[t2], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t3], vcc, %[t3], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t4], vcc, %[t4], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t5], vcc, %[t5], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t6], vcc, %[t6], 0, vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e64 %[t7], vcc, %[t7], 0, vcc\n\t"
+        "s_branch            .Lss_after_fold_%=\n\t"
+        ".Lss_norm_%=:\n\t"
+        "s_and_saveexec_b64  %[s_save], vcc\n\t"
+        "v_and_b32_e32       %[m0], %[t2], %[t3]\n\t"
+        "v_and_b32_e32       %[m1], %[t4], %[t5]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[t6]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[m1]\n\t"
+        "v_cmp_eq_u32_e32    vcc, -1, %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[m0], vcc, %[t0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[m1], vcc, %[t1], %[m1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e32   %[t0], %[t0], %[m0], vcc\n\t"
+        "v_cndmask_b32_e32   %[t1], %[t1], %[m1], vcc\n\t"
+        "v_cndmask_b32_e64   %[t2], %[t2], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[t3], %[t3], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[t4], %[t4], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[t5], %[t5], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[t6], %[t6], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[t7], %[t7], 0,     vcc\n\t"
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "s_or_b64            exec, exec, %[s_save]\n\t"
+        ".Lss_done_%=:"
+        : [t0] "=&v"(t0), [t1] "=&v"(t1), [t2] "=&v"(t2), [t3] "=&v"(t3),
+          [t4] "=&v"(t4), [t5] "=&v"(t5), [t6] "=&v"(t6), [t7] "=&v"(t7),
+          [m0] "=&v"(m0), [m1] "=&v"(m1), [f0] "=&v"(f0),
+          [s_sub] "=&s"(s_sub), [s_save] "=&s"(s_save)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [c0] "v"(c.d[0]), [c1] "v"(c.d[1]), [c2] "v"(c.d[2]), [c3] "v"(c.d[3]),
+          [c4] "v"(c.d[4]), [c5] "v"(c.d[5]), [c6] "v"(c.d[6]), [c7] "v"(c.d[7]),
+          [k977] "s"(k977)
+        : "vcc", "scc"
+    );
+
+    Fe256 r = { { t0, t1, t2, t3, t4, t5, t6, t7 } };
+    return r;
+}
+
+/* Fused Wave64 add + normalize + conditional negate:
+ *   fe_cneg(fe_norm(fe_add(a, b)), do_neg != 0u)
+ * Eliminates fe_is_zero, redundant exec save/restores, and uses 4-byte v_cndmask_b32_e32! */
+KNG_RDNA4_W64_INLINE Fe256 kng_fe_add_cneg_w64_asm(Fe256 a, Fe256 b, uint32_t do_neg) {
+    uint32_t s0, s1, s2, s3, s4, s5, s6, s7;
+    uint32_t m0, m1;
+    uint64_t s_save;
+    uint32_t k977 = 977u;
+    uint32_t p0   = 0xFFFFFC2Fu;
+
+    __asm__ (
+        "v_add_co_u32        %[s0], vcc, %[a0], %[b0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s1], vcc, %[a1], %[b1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s2], vcc, %[a2], %[b2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s3], vcc, %[a3], %[b3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s4], vcc, %[a4], %[b4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s5], vcc, %[a5], %[b5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s6], vcc, %[a6], %[b6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s7], vcc, %[a7], %[b7], vcc\n\t"
+        "s_wait_alu          depctr_sa_sdst(0) & depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[s0], vcc, %[s0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s1], vcc, %[s1], %[m1], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc1      .Lac_fold_%=\n\t"
+        ".Lac_after_fold_%=:\n\t"
+        "v_cmp_eq_u32_e32    vcc, -1, %[s7]\n\t"
+        "s_cbranch_vccnz     .Lac_norm_s_%=\n\t"
+        ".Lac_after_norm_%=:\n\t"
+        /* p - s == ~(s + (1<<32 - 977)) = (p - s_low64) concatenated with ~s[2..7] whenever p0 >= s0 (or p1 - s1 - br >= 0 => no borrow into limb 2)!
+         * Only the rare case s[0..1] > (0xFFFFFC2F, 0xFFFFFFFE) borrows into limbs 2..7 (~2^-32). */
+        "v_sub_co_u32        %[m0], vcc, %[p0], %[s0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[m1], vcc, -2,    %[s1], vcc\n\t"
+        "s_cbranch_vccnz     .Lac_rare_b_%=\n\t"
+        "v_cmp_ne_u32_e32    vcc, 0, %[do_neg]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e32   %[s0], %[s0], %[m0], vcc\n\t"
+        "v_cndmask_b32_e32   %[s1], %[s1], %[m1], vcc\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, -1, vcc\n\t"
+        "v_xor_b32_e32       %[s2], %[m0], %[s2]\n\t"
+        "v_xor_b32_e32       %[s3], %[m0], %[s3]\n\t"
+        "v_xor_b32_e32       %[s4], %[m0], %[s4]\n\t"
+        "v_xor_b32_e32       %[s5], %[m0], %[s5]\n\t"
+        "v_xor_b32_e32       %[s6], %[m0], %[s6]\n\t"
+        "v_xor_b32_e32       %[s7], %[m0], %[s7]\n\t"
+        ".Lac_rare_b_done_%=:\n\t"
+        ".Lac_zero_chk_%=:\n\t"
+        "v_cmp_eq_u32_e32    vcc, %[p0], %[s0]\n\t"
+        "s_cbranch_vccnz     .Lac_zero_fix_%=\n\t"
+        "s_branch            .Lac_done_%=\n\t"
+        ".Lac_rare_b_%=:\n\t"
+        "v_cmp_ne_u32_e32    vcc, 0, %[do_neg]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "s_and_saveexec_b64  %[s_save], vcc\n\t"
+        "s_cbranch_execz     .Lac_rare_b_exit_%=\n\t"
+        "v_sub_co_u32        %[s0], vcc, %[p0], %[s0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s1], vcc, -2,    %[s1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s2], vcc, -1,    %[s2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s3], vcc, -1,    %[s3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s4], vcc, -1,    %[s4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s5], vcc, -1,    %[s5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s6], vcc, -1,    %[s6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_sub_co_ci_u32_e32 %[s7], vcc, -1,    %[s7], vcc\n\t"
+        ".Lac_rare_b_exit_%=:\n\t"
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "s_or_b64            exec, exec, %[s_save]\n\t"
+        "s_branch            .Lac_rare_b_done_%=\n\t"
+        ".Lac_fold_%=:\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s2], vcc, 0, %[s2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s3], vcc, 0, %[s3], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s4], vcc, 0, %[s4], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s5], vcc, 0, %[s5], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s6], vcc, 0, %[s6], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s7], vcc, 0, %[s7], vcc\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Lac_after_fold_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[s0], vcc, %[s0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[s1], vcc, %[s1], %[m1], vcc\n\t"
+        "s_branch            .Lac_after_fold_%=\n\t"
+        ".Lac_norm_s_%=:\n\t"
+        "s_and_saveexec_b64  %[s_save], vcc\n\t"
+        "v_and_b32_e32       %[m0], %[s2], %[s3]\n\t"
+        "v_and_b32_e32       %[m1], %[s4], %[s5]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[s6]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[m1]\n\t"
+        "v_cmp_eq_u32_e32    vcc, -1, %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[m0], 0, %[k977], vcc\n\t"
+        "v_cndmask_b32_e64   %[m1], 0, 1,       vcc\n\t"
+        "v_add_co_u32        %[m0], vcc, %[s0], %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[m1], vcc, %[s1], %[m1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e32   %[s0], %[s0], %[m0], vcc\n\t"
+        "v_cndmask_b32_e32   %[s1], %[s1], %[m1], vcc\n\t"
+        "v_cndmask_b32_e64   %[s2], %[s2], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[s3], %[s3], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[s4], %[s4], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[s5], %[s5], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[s6], %[s6], 0,     vcc\n\t"
+        "v_cndmask_b32_e64   %[s7], %[s7], 0,     vcc\n\t"
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "s_or_b64            exec, exec, %[s_save]\n\t"
+        "s_branch            .Lac_after_norm_%=\n\t"
+        ".Lac_zero_fix_%=:\n\t"
+        "v_and_b32_e32       %[m0], %[s2], %[s3]\n\t"
+        "v_and_b32_e32       %[m1], %[s4], %[s5]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[s6]\n\t"
+        "v_and_b32_e32       %[m1], %[m1], %[s7]\n\t"
+        "v_and_b32_e32       %[m0], %[m0], %[m1]\n\t"
+        "v_xor_b32_e32       %[m1], -2, %[s1]\n\t"
+        "v_not_b32_e32       %[m0], %[m0]\n\t"
+        "v_or_b32_e32        %[m0], %[m0], %[m1]\n\t"
+        "v_xor_b32_e32       %[m1], %[p0], %[s0]\n\t"
+        "v_or_b32_e32        %[m0], %[m0], %[m1]\n\t"
+        "v_cmp_eq_u32_e32    vcc, 0, %[m0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_cndmask_b32_e64   %[s0], %[s0], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s1], %[s1], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s2], %[s2], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s3], %[s3], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s4], %[s4], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s5], %[s5], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s6], %[s6], 0, vcc\n\t"
+        "v_cndmask_b32_e64   %[s7], %[s7], 0, vcc\n\t"
+        ".Lac_done_%=:"
+        : [s0] "=&v"(s0), [s1] "=&v"(s1), [s2] "=&v"(s2), [s3] "=&v"(s3),
+          [s4] "=&v"(s4), [s5] "=&v"(s5), [s6] "=&v"(s6), [s7] "=&v"(s7),
+          [m0] "=&v"(m0), [m1] "=&v"(m1), [s_save] "=&s"(s_save)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [do_neg] "v"(do_neg), [k977] "s"(k977), [p0] "s"(p0)
+        : "vcc", "scc"
+    );
+
+    Fe256 r = { { s0, s1, s2, s3, s4, s5, s6, s7 } };
+    return r;
+}
+
+/* Tree-reduced Wave64 20-mul Limb-7 MSB oracle using v_mul_lo_u32 + v_mul_hi_u32 + v_add3_u32
+ * Zero carry chains, zero s_wait_alu, balanced 3-to-1 reduction tree! */
+#define KNG_LIMB7_ORACLE_W64_ASM_STR(K977_OP)       \
+    "v_mul_lo_u32 %[t0], %[a0], %[b7]\n\t"          \
+    "v_mul_lo_u32 %[t1], %[a1], %[b6]\n\t"          \
+    "v_mul_lo_u32 %[t2], %[a2], %[b5]\n\t"          \
+    "v_mul_lo_u32 %[t3], %[a3], %[b4]\n\t"          \
+    "v_add3_u32   %[s0], %[t0], %[t1], %[t2]\n\t"   \
+    "v_mul_lo_u32 %[t0], %[a4], %[b3]\n\t"          \
+    "v_mul_lo_u32 %[t1], %[a5], %[b2]\n\t"          \
+    "v_mul_lo_u32 %[t2], %[a6], %[b1]\n\t"          \
+    "v_add3_u32   %[s1], %[t3], %[t0], %[t1]\n\t"   \
+    "v_mul_lo_u32 %[t0], %[a7], %[b0]\n\t"          \
+    "v_mul_hi_u32 %[t1], %[a0], %[b6]\n\t"          \
+    "v_mul_hi_u32 %[t3], %[a1], %[b5]\n\t"          \
+    "v_add3_u32   %[s2], %[t2], %[t0], %[t1]\n\t"   \
+    "v_mul_hi_u32 %[t0], %[a2], %[b4]\n\t"          \
+    "v_mul_hi_u32 %[t1], %[a3], %[b3]\n\t"          \
+    "v_mul_hi_u32 %[t2], %[a4], %[b2]\n\t"          \
+    "v_add3_u32   %[s3], %[t3], %[t0], %[t1]\n\t"   \
+    "v_mul_hi_u32 %[t0], %[a5], %[b1]\n\t"          \
+    "v_mul_hi_u32 %[t1], %[a6], %[b0]\n\t"          \
+    "v_mul_hi_u32 %[t3], %[a6], %[b7]\n\t"          \
+    "v_add3_u32   %[t2], %[t2], %[t0], %[t1]\n\t"   \
+    "v_mul_hi_u32 %[t0], %[a7], %[b6]\n\t"          \
+    "v_mul_lo_u32 %[t1], " K977_OP ", %[p77_hi]\n\t" \
+    "v_add3_u32   %[s0], %[s0], %[t3], %[t0]\n\t"   \
+    "v_mul_hi_u32 %[t0], " K977_OP ", %[p77_lo]\n\t" \
+    "v_add3_u32   %[s1], %[s1], %[t2], %[jy7]\n\t"  \
+    "v_add3_u32   %[s2], %[s2], %[p77_lo], %[t1]\n\t" \
+    "v_add3_u32   %[s3], %[s3], %[s0], %[t0]\n\t"   \
+    "v_add3_u32   %[w7], %[s1], %[s2], %[s3]"
+
+KNG_RDNA4_W64_INLINE uint32_t kng_limb7_oracle_w64_asm_sk(Fe256 a, Fe256 b, uint32_t jy7, uint32_t s_k977) {
+    uint64_t p77 = (uint64_t)a.d[7] * (uint64_t)b.d[7];
+    uint32_t p77_lo = (uint32_t)p77;
+    uint32_t p77_hi = (uint32_t)(p77 >> 32u);
+    uint32_t t0, t1, t2, t3, s0, s1, s2, s3, w7;
+
+    __asm__ (
+        KNG_LIMB7_ORACLE_W64_ASM_STR("%[k977]")
+        : [t0] "=&v"(t0), [t1] "=&v"(t1), [t2] "=&v"(t2), [t3] "=&v"(t3),
+          [s0] "=&v"(s0), [s1] "=&v"(s1), [s2] "=&v"(s2), [s3] "=&v"(s3),
+          [w7] "=&v"(w7)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [jy7] "v"(jy7), [p77_lo] "v"(p77_lo), [p77_hi] "v"(p77_hi),
+          [k977] "s"(s_k977)
+    );
+
+    return w7;
+}
+
+KNG_RDNA4_W64_INLINE uint32_t kng_limb7_oracle_w64_asm(Fe256 a, Fe256 b, uint32_t jy7) {
+    uint64_t p77 = (uint64_t)a.d[7] * (uint64_t)b.d[7];
+    uint32_t p77_lo = (uint32_t)p77;
+    uint32_t p77_hi = (uint32_t)(p77 >> 32u);
+    uint32_t t0, t1, t2, t3, s0, s1, s2, s3, w7;
+
+    __asm__ (
+        KNG_LIMB7_ORACLE_W64_ASM_STR("0x3d1")
+        : [t0] "=&v"(t0), [t1] "=&v"(t1), [t2] "=&v"(t2), [t3] "=&v"(t3),
+          [s0] "=&v"(s0), [s1] "=&v"(s1), [s2] "=&v"(s2), [s3] "=&v"(s3),
+          [w7] "=&v"(w7)
+        : [a0] "v"(a.d[0]), [a1] "v"(a.d[1]), [a2] "v"(a.d[2]), [a3] "v"(a.d[3]),
+          [a4] "v"(a.d[4]), [a5] "v"(a.d[5]), [a6] "v"(a.d[6]), [a7] "v"(a.d[7]),
+          [b0] "v"(b.d[0]), [b1] "v"(b.d[1]), [b2] "v"(b.d[2]), [b3] "v"(b.d[3]),
+          [b4] "v"(b.d[4]), [b5] "v"(b.d[5]), [b6] "v"(b.d[6]), [b7] "v"(b.d[7]),
+          [jy7] "v"(jy7), [p77_lo] "v"(p77_lo), [p77_hi] "v"(p77_hi)
+    );
+
+    return w7;
+}
+
+/* Wave64 ASM 128-bit signed delta step update with 99.999998% cold negate ripple */
+typedef uint32_t kng_w64_u32x4_t __attribute__((ext_vector_type(4), aligned(16)));
+
+KNG_RDNA4_W64_INLINE kng_w64_u32x4_t kng_dl_step_update_w64_asm(
+    kng_w64_u32x4_t old_dl, kng_w64_u32x4_t jm_jt, uint32_t raw_neg
+) {
+    uint32_t d0 = old_dl[0], d1 = old_dl[1], d2 = old_dl[2], d3 = old_dl[3];
+    uint32_t nm;
+    __asm__ (
+        "v_sub_nc_u32_e32    %[nm], 0, %[rn]\n\t"
+        "v_add_co_u32        %[d0], vcc, %[d0], %[j0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[d1], vcc, %[d1], %[j1], vcc\n\t"
+        "v_xor_b32_e32       %[d0], %[nm], %[d0]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[d2], vcc, %[d2], %[j2], vcc\n\t"
+        "v_xor_b32_e32       %[d1], %[nm], %[d1]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e64 %[d3], null, %[d3], %[j3], vcc\n\t"
+        "v_xor_b32_e32       %[d2], %[nm], %[d2]\n\t"
+        "v_add_co_u32        %[d0], vcc, %[d0], %[rn]\n\t"
+        "v_xor_b32_e32       %[d3], %[nm], %[d3]\n\t"
+        "s_cmp_lg_u64        vcc, 0\n\t"
+        "s_cbranch_scc0      .Ldl_done_%=\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[d1], vcc, 0, %[d1], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[d2], vcc, 0, %[d2], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e64 %[d3], null, 0, %[d3], vcc\n\t"
+        ".Ldl_done_%=:"
+        : [d0] "+v"(d0), [d1] "+v"(d1), [d2] "+v"(d2), [d3] "+v"(d3), [nm] "=&v"(nm)
+        : [j0] "v"(jm_jt[0]), [j1] "v"(jm_jt[1]), [j2] "v"(jm_jt[2]), [j3] "v"(jm_jt[3]),
+          [rn] "v"(raw_neg)
+        : "vcc", "scc"
+    );
+    kng_w64_u32x4_t out = { d0, d1, d2, d3 };
+    return out;
+}
+
+/* ==================== Single-Block Inline Wave64 Pure-ASM Comba ==================== */
+
+KNG_RDNA4_W64_INLINE void kng_comba_col1_1c(
+    uint32_t x0, uint32_t y0, uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0;
+    __asm__ (
+        "v_mad_co_u64_u32  %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "s_wait_alu        depctr_va_sdst(0)\n\t"
+        "v_cndmask_b32_e64 %[c2], 0, 1, %[s0]"
+        : [acc] "+v"(acc), [c2] "=&v"(c2), [s0] "=&s"(s0)
+        : [x0] "v"(x0), [y0] "v"(y0)
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+KNG_RDNA4_W64_INLINE void kng_comba_col2_1c(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0;
+    __asm__ (
+        "v_mad_co_u64_u32  %[acc], null,  %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32  %[acc], %[s0], %[x1], %[y1], %[acc]\n\t"
+        "s_wait_alu        depctr_va_sdst(0)\n\t"
+        "v_cndmask_b32_e64 %[c2], 0, 1, %[s0]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [s0] "=&s"(s0)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1)
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+KNG_RDNA4_W64_INLINE void kng_comba_col2(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0, s1;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 1, %[s0]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, 0, %[c2], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [s0] "=&s"(s0), [s1] "=&s"(s1)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1)
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 2 carries (s0,s1) with proven c_out <= 1 (s0+s1 == s0|s1) -> 1 VALU op! */
+KNG_RDNA4_W64_INLINE void kng_comba_col2_or(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0, s1;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "s_or_b64            %[s0], %[s0], %[s1]\n\t"
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 1, %[s0]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [s0] "=&s"(s0), [s1] "=&s"(s1)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1)
+        : "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 3 terms with proven first-MAD carry s0 == 0 (c_in <= 2^33 - 2): 0 SALU, 1 wait, 2 VALU ops! */
+KNG_RDNA4_W64_INLINE void kng_comba_col3_2c(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0, s1;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], null,  %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x2], %[y2], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 1, %[s0]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, 0, %[c2], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [s0] "=&s"(s0), [s1] "=&s"(s1)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2)
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 3 carries (s0..s2) -> 1 FA in SALU (b1,b0) -> 2 VALU ops instead of 3! */
+KNG_RDNA4_W64_INLINE void kng_comba_col3(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0, s1, s2, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s2]\n\t" /* s1=b0 (wt 1) */
+        "s_and_b64           %[s2], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t" /* s0=b1 (wt 2) */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 2, %[s0]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, 0, %[c2], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2)
+        : "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 4 carries (s0..s3) -> 1 FA(s0,s1,s2)->(g0,p0) + s3 -> 3 VALU ops instead of 4 (0 extra VGPR)! */
+KNG_RDNA4_W64_INLINE void kng_comba_col4(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    uint32_t x2, uint32_t y2, uint32_t x3, uint32_t y3,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2;
+    uint64_t s0, s1, s2, s3, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s3], %[x3], %[y3], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[s2], %[s3]\n\t"
+        "s_and_b64           %[s2], %[s2], %[s3]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t"
+        "s_xor_b64           %[s3], %[st], %[s1]\n\t" /* s3=b0 (c_out<=3 -> b2==0) */
+        "s_and_b64           %[st], %[st], %[s1]\n\t"
+        "s_or_b64            %[s0], %[s0], %[st]\n\t" /* s0=b1 */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 2, %[s0]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, 0, %[c2], %[s3]"
+        : [acc] "+v"(acc), [c2] "=v"(c2),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1),
+          [x2] "v"(x2), [y2] "v"(y2), [x3] "v"(x3), [y3] "v"(y3)
+        : "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 5 carries (s0..s4) -> 2 FA + 1 HA in SALU -> (b2,b1,b0) -> 3 VALU ops instead of 5! */
+KNG_RDNA4_W64_INLINE void kng_comba_col5(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint32_t x3, uint32_t y3, uint32_t x4, uint32_t y4,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2, ct;
+    uint64_t s0, s1, s2, s3, s4, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s3], %[x3], %[y3], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s4], %[x4], %[y4], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s2]\n\t"
+        "s_and_b64           %[s2], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t" /* s0=g0, s1=p0 */
+        "s_xor_b64           %[st], %[s1], %[s3]\n\t"
+        "s_and_b64           %[s2], %[s1], %[s3]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s4]\n\t" /* s1=b0 */
+        "s_and_b64           %[s4], %[st], %[s4]\n\t"
+        "s_or_b64            %[s2], %[s2], %[s4]\n\t" /* s2=g1 */
+        "s_and_b64           %[s3], %[s0], %[s2]\n\t" /* s3=b2 */
+        "s_xor_b64           %[s0], %[s0], %[s2]\n\t" /* s0=b1 */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 4, %[s3]\n\t"
+        "v_cndmask_b32_e64   %[ct], 0, 2, %[s0]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, %[c2], %[ct], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [ct] "=v"(ct),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3),
+          [s4] "=&s"(s4), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2),
+          [x3] "v"(x3), [y3] "v"(y3), [x4] "v"(x4), [y4] "v"(y4)
+        : "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 6 carries (s0..s4, vcc) -> 3 FA + 1 HA in SALU -> (b2,b1,b0) -> 3 VALU ops instead of 6! */
+KNG_RDNA4_W64_INLINE void kng_comba_col6(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint32_t x3, uint32_t y3, uint32_t x4, uint32_t y4, uint32_t x5, uint32_t y5,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2, ct;
+    uint64_t s0, s1, s2, s3, s4, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s3], %[x3], %[y3], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s4], %[x4], %[y4], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], vcc,   %[x5], %[y5], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s2]\n\t"
+        "s_and_b64           %[s2], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t" /* s0=g0, s1=p0 */
+        "s_xor_b64           %[st], %[s3], %[s4]\n\t"
+        "s_and_b64           %[s3], %[s3], %[s4]\n\t"
+        "s_xor_b64           %[s2], %[st], vcc\n\t"   /* s2=p1 */
+        "s_and_b64           %[s4], %[st], vcc\n\t"
+        "s_or_b64            %[s3], %[s3], %[s4]\n\t" /* s3=g1 */
+        "s_and_b64           %[s4], %[s1], %[s2]\n\t" /* s4=g2 */
+        "s_xor_b64           %[s1], %[s1], %[s2]\n\t" /* s1=b0 */
+        "s_xor_b64           %[st], %[s0], %[s3]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s3]\n\t"
+        "s_xor_b64           %[s3], %[st], %[s4]\n\t" /* s3=b1 */
+        "s_and_b64           %[s4], %[st], %[s4]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s4]\n\t" /* s0=b2 */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 4, %[s0]\n\t"
+        "v_cndmask_b32_e64   %[ct], 0, 2, %[s3]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, %[c2], %[ct], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [ct] "=v"(ct),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3),
+          [s4] "=&s"(s4), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2),
+          [x3] "v"(x3), [y3] "v"(y3), [x4] "v"(x4), [y4] "v"(y4), [x5] "v"(x5), [y5] "v"(y5)
+        : "vcc", "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 1-batch 7-carry column with 7:3 SALU Carry-Save Compression (s0..s5, vcc -> b2, b1, b0 -> 3 VALU!) */
+KNG_RDNA4_W64_INLINE void kng_comba_col7(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint32_t x3, uint32_t y3, uint32_t x4, uint32_t y4, uint32_t x5, uint32_t y5,
+    uint32_t x6, uint32_t y6,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2, ct;
+    uint64_t s0, s1, s2, s3, s4, s5, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s3], %[x3], %[y3], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s4], %[x4], %[y4], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s5], %[x5], %[y5], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], vcc,   %[x6], %[y6], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s2]\n\t"
+        "s_and_b64           %[s2], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t" /* s0=g0, s1=p0 */
+        "s_xor_b64           %[st], %[s3], %[s4]\n\t"
+        "s_and_b64           %[s3], %[s3], %[s4]\n\t"
+        "s_xor_b64           %[s2], %[st], %[s5]\n\t" /* s2=p1 */
+        "s_and_b64           %[s5], %[st], %[s5]\n\t"
+        "s_or_b64            %[s3], %[s3], %[s5]\n\t" /* s3=g1 */
+        "s_xor_b64           %[st], %[s1], %[s2]\n\t"
+        "s_and_b64           %[s4], %[s1], %[s2]\n\t"
+        "s_xor_b64           %[s1], %[st], vcc\n\t"   /* s1=b0 */
+        "s_and_b64           %[s5], %[st], vcc\n\t"
+        "s_or_b64            %[s4], %[s4], %[s5]\n\t" /* s4=g2 */
+        "s_xor_b64           %[st], %[s0], %[s3]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s3]\n\t"
+        "s_xor_b64           %[s3], %[st], %[s4]\n\t" /* s3=b1 */
+        "s_and_b64           %[s4], %[st], %[s4]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s4]\n\t" /* s0=b2 */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 4, %[s0]\n\t"
+        "v_cndmask_b32_e64   %[ct], 0, 2, %[s3]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, %[c2], %[ct], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [ct] "=v"(ct),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3),
+          [s4] "=&s"(s4), [s5] "=&s"(s5), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2),
+          [x3] "v"(x3), [y3] "v"(y3), [x4] "v"(x4), [y4] "v"(y4), [x5] "v"(x5), [y5] "v"(y5),
+          [x6] "v"(x6), [y6] "v"(y6)
+        : "vcc", "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* 1-batch 8-carry column with 7:3 SALU Carry-Save Compression + vcc (8 carries -> 4 VALU!) */
+KNG_RDNA4_W64_INLINE void kng_comba_col8(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2,
+    uint32_t x3, uint32_t y3, uint32_t x4, uint32_t y4, uint32_t x5, uint32_t y5,
+    uint32_t x6, uint32_t y6, uint32_t x7, uint32_t y7,
+    uint64_t *acc_p, uint32_t *z_out
+) {
+    uint64_t acc = *acc_p;
+    uint32_t c2, ct;
+    uint64_t s0, s1, s2, s3, s4, s5, s6, st;
+    __asm__ (
+        "v_mad_co_u64_u32    %[acc], %[s0], %[x0], %[y0], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s1], %[x1], %[y1], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s2], %[x2], %[y2], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s3], %[x3], %[y3], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s4], %[x4], %[y4], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s5], %[x5], %[y5], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], %[s6], %[x6], %[y6], %[acc]\n\t"
+        "v_mad_co_u64_u32    %[acc], vcc,   %[x7], %[y7], %[acc]\n\t"
+        "s_wait_alu          depctr_va_sdst(0) & depctr_va_vcc(0)\n\t"
+        "s_xor_b64           %[st], %[s0], %[s1]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s1]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s2]\n\t"
+        "s_and_b64           %[s2], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s2]\n\t" /* s0=g0, s1=p0 */
+        "s_xor_b64           %[st], %[s3], %[s4]\n\t"
+        "s_and_b64           %[s3], %[s3], %[s4]\n\t"
+        "s_xor_b64           %[s2], %[st], %[s5]\n\t" /* s2=p1 */
+        "s_and_b64           %[s5], %[st], %[s5]\n\t"
+        "s_or_b64            %[s3], %[s3], %[s5]\n\t" /* s3=g1 */
+        "s_xor_b64           %[s4], %[s6], vcc\n\t"    /* s4=p2 */
+        "s_and_b64           %[s5], %[s6], vcc\n\t"    /* s5=g2 */
+        "s_xor_b64           %[st], %[s1], %[s2]\n\t"
+        "s_and_b64           %[s6], %[s1], %[s2]\n\t"
+        "s_xor_b64           %[s1], %[st], %[s4]\n\t" /* s1=b0 (wt 1) */
+        "s_and_b64           %[s4], %[st], %[s4]\n\t"
+        "s_or_b64            %[s6], %[s6], %[s4]\n\t" /* s6=g3 (wt 2) */
+        "s_xor_b64           %[st], %[s0], %[s3]\n\t"
+        "s_and_b64           %[s0], %[s0], %[s3]\n\t"
+        "s_xor_b64           %[s2], %[s5], %[s6]\n\t"
+        "s_and_b64           %[s5], %[s5], %[s6]\n\t"
+        "s_or_b64            %[s0], %[s0], %[s5]\n\t"
+        "s_xor_b64           %[s3], %[st], %[s2]\n\t" /* s3=b1 (wt 2; c_out<=7 -> b3==0) */
+        "s_and_b64           %[st], %[st], %[s2]\n\t"
+        "s_or_b64            %[s0], %[s0], %[st]\n\t" /* s0=b2 (wt 4) */
+        "s_wait_alu          depctr_sa_sdst(0)\n\t"
+        "v_cndmask_b32_e64   %[c2], 0, 4, %[s0]\n\t"
+        "v_cndmask_b32_e64   %[ct], 0, 2, %[s3]\n\t"
+        "v_add_co_ci_u32_e64 %[c2], null, %[c2], %[ct], %[s1]"
+        : [acc] "+v"(acc), [c2] "=v"(c2), [ct] "=v"(ct),
+          [s0] "=&s"(s0), [s1] "=&s"(s1), [s2] "=&s"(s2), [s3] "=&s"(s3),
+          [s4] "=&s"(s4), [s5] "=&s"(s5), [s6] "=&s"(s6), [st] "=&s"(st)
+        : [x0] "v"(x0), [y0] "v"(y0), [x1] "v"(x1), [y1] "v"(y1), [x2] "v"(x2), [y2] "v"(y2),
+          [x3] "v"(x3), [y3] "v"(y3), [x4] "v"(x4), [y4] "v"(y4), [x5] "v"(x5), [y5] "v"(y5),
+          [x6] "v"(x6), [y6] "v"(y6), [x7] "v"(x7), [y7] "v"(y7)
+        : "vcc", "scc"
+    );
+    *z_out = (uint32_t)acc;
+    *acc_p = ((uint64_t)c2 << 32u) | (acc >> 32u);
+}
+
+/* Zero-s_swappc Inlined Wave64 256x256 Comba Multiply + 1-Pass Solinas Reduce */
+KNG_RDNA4_W64_INLINE Fe256 fe_mul_comba_w64_inline_sk(Fe256 a, Fe256 b, uint32_t s_k977) {
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15;
+    uint64_t acc = (uint64_t)a.d[0] * (uint64_t)b.d[0];
+    t0 = (uint32_t)acc;
+    acc >>= 32u;
+
+    kng_comba_col2_1c(a.d[0], b.d[1], a.d[1], b.d[0], &acc, &t1);
+    kng_comba_col3_2c(a.d[0], b.d[2], a.d[1], b.d[1], a.d[2], b.d[0], &acc, &t2);
+    kng_comba_col4(a.d[0], b.d[3], a.d[1], b.d[2], a.d[2], b.d[1], a.d[3], b.d[0], &acc, &t3);
+    kng_comba_col5(a.d[0], b.d[4], a.d[1], b.d[3], a.d[2], b.d[2], a.d[3], b.d[1], a.d[4], b.d[0], &acc, &t4);
+    kng_comba_col6(a.d[0], b.d[5], a.d[1], b.d[4], a.d[2], b.d[3], a.d[3], b.d[2], a.d[4], b.d[1], a.d[5], b.d[0], &acc, &t5);
+    kng_comba_col7(a.d[0], b.d[6], a.d[1], b.d[5], a.d[2], b.d[4], a.d[3], b.d[3], a.d[4], b.d[2], a.d[5], b.d[1], a.d[6], b.d[0], &acc, &t6);
+    kng_comba_col8(a.d[0], b.d[7], a.d[1], b.d[6], a.d[2], b.d[5], a.d[3], b.d[4], a.d[4], b.d[3], a.d[5], b.d[2], a.d[6], b.d[1], a.d[7], b.d[0], &acc, &t7);
+    kng_comba_col7(a.d[1], b.d[7], a.d[2], b.d[6], a.d[3], b.d[5], a.d[4], b.d[4], a.d[5], b.d[3], a.d[6], b.d[2], a.d[7], b.d[1], &acc, &t8);
+    kng_comba_col6(a.d[2], b.d[7], a.d[3], b.d[6], a.d[4], b.d[5], a.d[5], b.d[4], a.d[6], b.d[3], a.d[7], b.d[2], &acc, &t9);
+    kng_comba_col5(a.d[3], b.d[7], a.d[4], b.d[6], a.d[5], b.d[5], a.d[6], b.d[4], a.d[7], b.d[3], &acc, &t10);
+    kng_comba_col4(a.d[4], b.d[7], a.d[5], b.d[6], a.d[6], b.d[5], a.d[7], b.d[4], &acc, &t11);
+    kng_comba_col3(a.d[5], b.d[7], a.d[6], b.d[6], a.d[7], b.d[5], &acc, &t12);
+    kng_comba_col2_or(a.d[6], b.d[7], a.d[7], b.d[6], &acc, &t13);
+
+    acc += (uint64_t)a.d[7] * (uint64_t)b.d[7];
+    t14 = (uint32_t)acc;
+    t15 = (uint32_t)(acc >> 32u);
+
+    return fe_reduce_512_w64_asm_sk(t0, t1, t2, t3, t4, t5, t6, t7,
+                                    t8, t9, t10, t11, t12, t13, t14, t15, s_k977);
+}
+
+KNG_RDNA4_W64_INLINE Fe256 fe_mul_comba_w64_inline(Fe256 a, Fe256 b) {
+    uint32_t s_k977 = 977u;
+    __asm__ ("s_wait_alu depctr_sa_sdst(0)" : "+s"(s_k977));
+    return fe_mul_comba_w64_inline_sk(a, b, s_k977);
+}
+
+/* Zero-s_swappc Inlined Wave64 256-bit Comba Squaring + 1-Pass Solinas Reduce */
+KNG_RDNA4_W64_INLINE Fe256 fe_sqr_comba_w64_inline_sk(Fe256 a, uint32_t s_k977) {
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15;
+    uint64_t acc = (uint64_t)a.d[0] * (uint64_t)a.d[1];
+    t1 = (uint32_t)acc;
+    acc >>= 32u;
+
+    acc += (uint64_t)a.d[0] * (uint64_t)a.d[2];
+    t2 = (uint32_t)acc;
+    acc >>= 32u;
+
+    kng_comba_col2_1c(a.d[0], a.d[3], a.d[1], a.d[2], &acc, &t3);
+    kng_comba_col2_1c(a.d[0], a.d[4], a.d[1], a.d[3], &acc, &t4);
+    kng_comba_col3_2c(a.d[0], a.d[5], a.d[1], a.d[4], a.d[2], a.d[3], &acc, &t5);
+    kng_comba_col3(a.d[0], a.d[6], a.d[1], a.d[5], a.d[2], a.d[4], &acc, &t6);
+    kng_comba_col4(a.d[0], a.d[7], a.d[1], a.d[6], a.d[2], a.d[5], a.d[3], a.d[4], &acc, &t7);
+    kng_comba_col3(a.d[1], a.d[7], a.d[2], a.d[6], a.d[3], a.d[5], &acc, &t8);
+    kng_comba_col3(a.d[2], a.d[7], a.d[3], a.d[6], a.d[4], a.d[5], &acc, &t9);
+    kng_comba_col2_or(a.d[3], a.d[7], a.d[4], a.d[6], &acc, &t10);
+    kng_comba_col2_1c(a.d[4], a.d[7], a.d[5], a.d[6], &acc, &t11);
+    acc += (uint64_t)a.d[5] * (uint64_t)a.d[7]; /* <= 2^64 - 2 strictly (0 carry!) */
+    t12 = (uint32_t)acc;
+    acc >>= 32u;
+
+    acc += (uint64_t)a.d[6] * (uint64_t)a.d[7];
+    t13 = (uint32_t)acc;
+    t14 = (uint32_t)(acc >> 32u);
+
+    t15 = t14 >> 31u;
+    t14 = (t14 << 1u) | (t13 >> 31u);
+    t13 = (t13 << 1u) | (t12 >> 31u);
+    t12 = (t12 << 1u) | (t11 >> 31u);
+    t11 = (t11 << 1u) | (t10 >> 31u);
+    t10 = (t10 << 1u) | (t9 >> 31u);
+    t9  = (t9  << 1u) | (t8 >> 31u);
+    t8  = (t8  << 1u) | (t7 >> 31u);
+    t7  = (t7  << 1u) | (t6 >> 31u);
+    t6  = (t6  << 1u) | (t5 >> 31u);
+    t5  = (t5  << 1u) | (t4 >> 31u);
+    t4  = (t4  << 1u) | (t3 >> 31u);
+    t3  = (t3  << 1u) | (t2 >> 31u);
+    t2  = (t2  << 1u) | (t1 >> 31u);
+    t1  = (t1  << 1u);
+
+    /* Add a0^2..a7^2 cleanly with zero branches, zero v_movs, zero SGPR carries! */
+    uint64_t p0 = (uint64_t)a.d[0] * (uint64_t)a.d[0];
+    uint64_t p1 = (uint64_t)a.d[1] * (uint64_t)a.d[1];
+    uint64_t p2 = (uint64_t)a.d[2] * (uint64_t)a.d[2];
+    uint64_t p3 = (uint64_t)a.d[3] * (uint64_t)a.d[3];
+    uint64_t p4 = (uint64_t)a.d[4] * (uint64_t)a.d[4];
+    uint64_t p5 = (uint64_t)a.d[5] * (uint64_t)a.d[5];
+    uint64_t p6 = (uint64_t)a.d[6] * (uint64_t)a.d[6];
+    uint64_t p7 = (uint64_t)a.d[7] * (uint64_t)a.d[7];
+    t0 = (uint32_t)p0;
+
+    __asm__ (
+        "v_add_co_u32        %[t1],  vcc, %[t1],  %[p0h]\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t2],  vcc, %[t2],  %[p1l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t3],  vcc, %[t3],  %[p1h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t4],  vcc, %[t4],  %[p2l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t5],  vcc, %[t5],  %[p2h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t6],  vcc, %[t6],  %[p3l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t7],  vcc, %[t7],  %[p3h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t8],  vcc, %[t8],  %[p4l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t9],  vcc, %[t9],  %[p4h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t10], vcc, %[t10], %[p5l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t11], vcc, %[t11], %[p5h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t12], vcc, %[t12], %[p6l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t13], vcc, %[t13], %[p6h], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t14], vcc, %[t14], %[p7l], vcc\n\t"
+        "s_wait_alu          depctr_va_vcc(0)\n\t"
+        "v_add_co_ci_u32_e32 %[t15], vcc, %[t15], %[p7h], vcc"
+        : [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4),
+          [t5] "+v"(t5), [t6] "+v"(t6), [t7] "+v"(t7), [t8] "+v"(t8),
+          [t9] "+v"(t9), [t10] "+v"(t10), [t11] "+v"(t11), [t12] "+v"(t12),
+          [t13] "+v"(t13), [t14] "+v"(t14), [t15] "+v"(t15)
+        : [p0h] "v"((uint32_t)(p0 >> 32u)),
+          [p1l] "v"((uint32_t)p1), [p1h] "v"((uint32_t)(p1 >> 32u)),
+          [p2l] "v"((uint32_t)p2), [p2h] "v"((uint32_t)(p2 >> 32u)),
+          [p3l] "v"((uint32_t)p3), [p3h] "v"((uint32_t)(p3 >> 32u)),
+          [p4l] "v"((uint32_t)p4), [p4h] "v"((uint32_t)(p4 >> 32u)),
+          [p5l] "v"((uint32_t)p5), [p5h] "v"((uint32_t)(p5 >> 32u)),
+          [p6l] "v"((uint32_t)p6), [p6h] "v"((uint32_t)(p6 >> 32u)),
+          [p7l] "v"((uint32_t)p7), [p7h] "v"((uint32_t)(p7 >> 32u))
+        : "vcc"
+    );
+
+    return fe_reduce_512_w64_asm_sk(t0, t1, t2, t3, t4, t5, t6, t7,
+                                    t8, t9, t10, t11, t12, t13, t14, t15, s_k977);
+}
+
+KNG_RDNA4_W64_INLINE Fe256 fe_sqr_comba_w64_inline(Fe256 a) {
+    uint32_t s_k977 = 977u;
+    __asm__ ("s_wait_alu depctr_sa_sdst(0)" : "+s"(s_k977));
+    return fe_sqr_comba_w64_inline_sk(a, s_k977);
+}
+
+/* ==================== Branchless Period-3 SafeGCD30 (15 Inner Divsteps) ==================== */
+/* Marker-packed a0-only Period-3 divsteps (5 x 3 phases = 15 steps, 0 waits, 0 branches).
+ * Computes (delta, A0, B) matching PTX KNG_P3A_S0..S2 100% bit-exact. */
+#define KNG_W64_P3A_S0 \
+    "v_ashrrev_i32_e32 %[b0],  1,  %[b]\n\t" \
+    "v_bfe_i32         %[odd], %[b], 0, 1\n\t" \
+    "v_ashrrev_i32_e32 %[sw],  31, %[c]\n\t" \
+    "v_not_b32_e32     %[sw],  %[sw]\n\t" \
+    "v_and_b32_e32     %[sw],  %[odd], %[sw]\n\t" \
+    "v_and_b32_e32     %[t1],  %[a0], %[odd]\n\t" \
+    "v_xor_b32_e32     %[t2],  %[b0], %[a0]\n\t" \
+    "v_sub_nc_u32_e32  %[b],   %[b0], %[t1]\n\t" \
+    "v_and_b32_e32     %[t2],  %[t2], %[sw]\n\t" \
+    "v_xor_b32_e32     %[c],   %[c],  %[sw]\n\t" \
+    "v_xor_b32_e32     %[a0],  %[a0], %[t2]\n\t" \
+    "v_sub_nc_u32_e32  %[c],   %[c],  %[sw]\n\t"
+
+#define KNG_W64_P3A_S1 \
+    "v_ashrrev_i32_e32 %[b0],  1,  %[b]\n\t" \
+    "v_bfe_i32         %[odd], %[b], 0, 1\n\t" \
+    "v_ashrrev_i32_e32 %[sw],  31, %[c]\n\t" \
+    "v_not_b32_e32     %[sw],  %[sw]\n\t" \
+    "v_and_b32_e32     %[sw],  %[odd], %[sw]\n\t" \
+    "v_and_b32_e32     %[t1],  %[a0], %[odd]\n\t" \
+    "v_xor_b32_e32     %[t2],  %[b0], %[a0]\n\t" \
+    "v_sub_nc_u32_e32  %[b],   %[b0], %[t1]\n\t" \
+    "v_and_b32_e32     %[t2],  %[t2], %[sw]\n\t" \
+    "v_xor_b32_e32     %[c],   %[c],  %[sw]\n\t" \
+    "v_xor_b32_e32     %[a0],  %[a0], %[t2]\n\t" \
+    "v_add_nc_u32_e32  %[c],   1,     %[c]\n\t"
+
+#define KNG_W64_P3A_S2 \
+    "v_ashrrev_i32_e32 %[b0],  1,  %[b]\n\t" \
+    "v_bfe_i32         %[odd], %[b], 0, 1\n\t" \
+    "v_ashrrev_i32_e32 %[sw],  31, %[c]\n\t" \
+    "v_not_b32_e32     %[sw],  %[sw]\n\t" \
+    "v_and_b32_e32     %[sw],  %[odd], %[sw]\n\t" \
+    "v_and_b32_e32     %[t1],  %[a0], %[odd]\n\t" \
+    "v_sub_nc_u32_e32  %[b],   %[b0], %[odd]\n\t" \
+    "v_xor_b32_e32     %[t2],  %[b0], %[a0]\n\t" \
+    "v_add_nc_u32_e32  %[b],   %[b],  %[t1]\n\t" \
+    "v_and_b32_e32     %[t2],  %[t2], %[sw]\n\t" \
+    "v_xor_b32_e32     %[c],   %[c],  %[sw]\n\t" \
+    "v_xor_b32_e32     %[a0],  %[a0], %[t2]\n\t" \
+    "v_add_nc_u32_e32  %[c],   1,     %[c]\n\t"
+
+#define KNG_W64_P3A_T3  KNG_W64_P3A_S0 KNG_W64_P3A_S1 KNG_W64_P3A_S2
+#define KNG_W64_P3A_T15 KNG_W64_P3A_T3 KNG_W64_P3A_T3 KNG_W64_P3A_T3 KNG_W64_P3A_T3 KNG_W64_P3A_T3
+
+KNG_RDNA4_W64_INLINE void kng_p3a_divsteps15_w64_asm(
+    uint32_t f_lo, uint32_t g_lo, int32_t *delta_io, int32_t *a0_out, int32_t *b_out
+) {
+    int32_t a0 = (int32_t)(f_lo >> 1u);
+    int32_t b  = (int32_t)(g_lo | 0x80000000u);
+    int32_t c  = *delta_io;
+    int32_t b0, odd, sw, t1, t2;
+    __asm__ (
+        KNG_W64_P3A_T15
+        : [a0] "+v"(a0), [b] "+v"(b), [c] "+v"(c),
+          [b0] "=&v"(b0), [odd] "=&v"(odd), [sw] "=&v"(sw), [t1] "=&v"(t1), [t2] "=&v"(t2)
+    );
+    *delta_io = c;
+    *a0_out = a0;
+    *b_out = b;
+}
+
+#undef KNG_W64_P3A_T15
+#undef KNG_W64_P3A_T3
+#undef KNG_W64_P3A_S2
+#undef KNG_W64_P3A_S1
+#undef KNG_W64_P3A_S0
 
 #endif /* KNG_RDNA4_FIELD_INLINE_W64_H */
