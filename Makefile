@@ -142,7 +142,30 @@ else
   NVCC_REL_LD = -Xlinker -dead_strip
 endif
 
-.PHONY: all verify host bsgs p71 p71-cuda p71-cuda-fatbin glv6 cuda cuda-fatbin vulkan-shaders hip-hsaco clean
+.PHONY: all verify host bsgs p71 p71-cuda p71-cuda-fatbin glv6 cuda cuda-fatbin cuda-asm cuda-asm-stub cuda-asm-maybe vulkan-shaders hip-hsaco clean
+
+CUDA_ASM_EMPTY :=
+CUDA_ASM_SPACE := $(CUDA_ASM_EMPTY) $(CUDA_ASM_EMPTY)
+CUDA_ASM_COMMA := ,
+CUDA_ASM_ARCHS  = $(subst $(CUDA_ASM_SPACE),$(CUDA_ASM_COMMA),$(strip $(ARCHS)))
+CUDA_ASM_PREBUILT ?= 0
+
+cuda-asm:
+	python3 scripts/build_cuda_asm.py --archs "$(CUDA_ASM_ARCHS)"
+
+cuda-asm-stub:
+	python3 scripts/build_cuda_asm.py --empty-stub
+
+cuda-asm-maybe:
+ifeq ($(CUDA_ASM_PREBUILT),1)
+	@test -f include/cuda_asm_embedded.h || python3 scripts/build_cuda_asm.py --empty-stub
+else
+	@if command -v ptxas >/dev/null 2>&1 && ls kernels/cuda_asm/*.ptx >/dev/null 2>&1; then \
+		python3 scripts/build_cuda_asm.py --archs "$(CUDA_ASM_ARCHS)"; \
+	else \
+		python3 scripts/build_cuda_asm.py --empty-stub; \
+	fi
+endif
 
 all: verify host bsgs p71 glv6
 
@@ -189,11 +212,11 @@ build_p71_engine_sa.o: src/p71_engine.c $(HDR_DEPS)
 build_p71_main_sa.o: src/p71_main.c $(HDR_DEPS)
 	$(CC) $(CFLAGS) $(REL_CFLAGS) -DP71_STANDALONE_MAIN -DP71_ENABLE_CUDA -c $< -o $@
 
-build_p71_single_cuda.o: src/p71_cuda.cu $(HDR_DEPS)
-	$(NVCC) $(NVCC_FLAGS) -DP71_ENABLE_CUDA -c $< -o $@
+build_p71_single_cuda.o: src/p71_cuda.cu $(HDR_DEPS) | cuda-asm-maybe
+	$(NVCC) $(NVCC_FLAGS) -DP71_ENABLE_CUDA -DKNG_CUDA_ASM_EMBEDDED -c $< -o $@
 
-build_p71_fatbin_cuda.o: src/p71_cuda.cu $(HDR_DEPS)
-	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -c $< -o $@
+build_p71_fatbin_cuda.o: src/p71_cuda.cu $(HDR_DEPS) | cuda-asm-maybe
+	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -DKNG_CUDA_ASM_EMBEDDED -c $< -o $@
 
 P71_CUDA_HOST_OBJS = build_p71_secp.o build_p71_addr.o build_p71_nvml.o build_p71_engine_sa.o build_p71_main_sa.o
 
@@ -219,11 +242,11 @@ build_metal_stub.o: src/metal_stub.c $(HDR_DEPS)
 
 build_embedded_k13.o: $(K13_ASSET)
 
-$(CUDA_SINGLE_OBJS): build_single_%.o: src/%.cu $(HDR_DEPS)
-	$(NVCC) $(NVCC_FLAGS) -DP71_ENABLE_CUDA -DKNG_ENABLE_CUDA -c $< -o $@
+$(CUDA_SINGLE_OBJS): build_single_%.o: src/%.cu $(HDR_DEPS) | cuda-asm-maybe
+	$(NVCC) $(NVCC_FLAGS) -DP71_ENABLE_CUDA -DKNG_ENABLE_CUDA -DKNG_CUDA_ASM_EMBEDDED -c $< -o $@
 
-$(CUDA_FATBIN_OBJS): build_%.o: src/%.cu $(HDR_DEPS)
-	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -DKNG_ENABLE_CUDA -c $< -o $@
+$(CUDA_FATBIN_OBJS): build_%.o: src/%.cu $(HDR_DEPS) | cuda-asm-maybe
+	$(NVCC) $(NVCC_FATBIN_FLAGS) -DP71_ENABLE_CUDA -DKNG_ENABLE_CUDA -DKNG_CUDA_ASM_EMBEDDED -c $< -o $@
 
 cuda: $(CUDA_HOST_OBJS) $(METAL_OBJ) $(CUDA_SINGLE_OBJS)
 	$(NVCC) -arch=$(ARCH) -Xfatbin=-compress-all $(NVCC_LINK_EXTRA) $(NVCC_REL_LD) \

@@ -22,6 +22,13 @@ docker run --rm \
     cd /tmp/build-src
     rm -rf dist .git .auto build_*.o btcroo btcroo-native btcroo-native-host btcroo-bsgs btcroo-p71 btcroo-p71-cuda btcroo-glv6 kangaroo-native kangaroo-native-host verify_parity
     export PATH="/usr/local/cuda/bin:$PATH"
+    if ! command -v python3 >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y --no-install-recommends python3 >/dev/null
+      rm -rf /var/lib/apt/lists/*
+    fi
+    python3 --version
     nvcc --version | tail -n 2
     ldd --version | awk 'NR==1'
 
@@ -34,9 +41,14 @@ docker run --rm \
       make PORTABLE=1 SANFLAGS="" verify
     fi
 
-    # 2. Portable 9-arch CUDA 12.8 fatbin (0 link-time libcurl, static libstdc++/libgcc)
+    # 2. Pure-ASM PTX build + spill gate, then portable 9-arch CUDA 12.8 fatbin
     make clean >/dev/null
-    make -j"$(nproc)" PORTABLE=1 cuda-fatbin 2>&1 | tee /tmp/ptxas_fatbin.log
+    make PORTABLE=1 cuda-asm 2>&1 | tee /tmp/ptxas_cuda_asm.log
+    grep -qF "[cuda-asm] PASS: embedded 26 entries (18 cubins)" /tmp/ptxas_cuda_asm.log || {
+      echo "[release] FAIL: expected 26 embedded pure-ASM entries (18 cubins)" >&2
+      exit 1
+    }
+    make -j"$(nproc)" PORTABLE=1 CUDA_ASM_PREBUILT=1 cuda-fatbin 2>&1 | tee /tmp/ptxas_fatbin.log
 
     # 3. Hard gate: 0 B / 0 B spills across all 9 active 512-thread kernels + promoted onchip kernels (pure awk)
     awk '\''

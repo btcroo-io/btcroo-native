@@ -59,6 +59,7 @@ typedef struct {
     char        checkpoint_path[512];
     uint32_t    threads;            /* CPU threads (0 = auto-detect) */
     bool        use_cuda;           /* Prefer CUDA backend when compiled in */
+    int32_t     cuda_engine_mode;   /* 0 = auto (env KNG_CUDA_ENGINE), 1 = asm, 2 = cuda */
     int32_t     cuda_device;        /* -1 = multi-GPU (all / cuda_devices_spec), >= 0 = specific GPU ordinal */
     char        cuda_devices_spec[128]; /* Optional "all", "0,1", or substring spec */
     uint32_t    cuda_blocks;        /* 0 = auto (SMs * occupancy) */

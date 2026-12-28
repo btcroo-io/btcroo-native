@@ -1,4 +1,4 @@
-# BTCroo Native Client (CUDA, Apple Silicon Metal & WebUI Bridge)
+# BTCroo Native Client (CUDA Pure-ASM, AMD HIP/Vulkan, Apple Silicon Metal & WebUI Bridge)
 
 Open-source native GPU/CPU solver for **BTCroo** — a collaborative Pollard Kangaroo pool targeting **Bitcoin Puzzle #140** (`14 BTC`, address `1QKBaU6WAeycb3DbKbLBkX7vJiaS8r42Xo`). Runs standalone from the terminal or pairs locally (`127.0.0.1`) with **[btcroo.io](https://btcroo.io)** via `--webui-bridge` so the browser UI drives full bare-metal CUDA or Apple Silicon Metal throughput.
 
@@ -9,9 +9,9 @@ Open-source native GPU/CPU solver for **BTCroo** — a collaborative Pollard Kan
 
 ## Requirements
 
-- **Linux `x86_64`:** `GLIBC 2.34+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.) with an NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`), or multi-core `x86_64` CPU (`--cpu`). Uses standard `libcurl.so.4` at runtime for standalone pool mode (zero `libcurl` needed in `--webui-bridge` mode).
+- **Linux `x86_64`:** `GLIBC 2.35+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.) with an NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`), or multi-core `x86_64` CPU (`--cpu`). Uses standard `libcurl.so.4` at runtime for standalone pool mode (zero `libcurl` needed in `--webui-bridge` mode).
 - **macOS `arm64` (Apple Silicon):** macOS 13+ on M1 / M2 / M3 / M4 / Pro / Max / Ultra GPUs via native Metal (`--backend metal`, selected automatically) or multi-core ARM64 CPU (`--cpu`).
-- **Windows / AMD:** Use the zero-install browser WebGPU solver at **[btcroo.io](https://btcroo.io)** (or compile from source with `--cpu`).
+- **AMD RDNA 4 (Windows / Linux source build):** Bare-metal Wave64 HIP assembly (`--backend hip`, `2.84 Gops/s` active / `2.71 Gops/s` rig on RX 9070 XT `gfx1201`) or Vulkan Compute (`--backend vulkan`, `2.35 Gops/s` active / `2.22 Gops/s` rig). For zero-install browser use, visit **[btcroo.io](https://btcroo.io)**.
 
 ---
 
@@ -22,21 +22,21 @@ Keep **100% of the [btcroo.io](https://btcroo.io) WebUI** (live speed, power lim
 ### macOS Apple Silicon (`arm64` Metal GPU)
 
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
-curl -fLO "$BASE/btcroo-native-v0.5.0-macos-arm64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
+curl -fLO "$BASE/btcroo-native-v0.6.0-macos-arm64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
-grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf btcroo-native-v0.5.0-macos-arm64.tar.gz
-cd btcroo-native-v0.5.0-macos-arm64 && ./btcroo-native --webui-bridge --open
+grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf btcroo-native-v0.6.0-macos-arm64.tar.gz
+cd btcroo-native-v0.6.0-macos-arm64 && ./btcroo-native --webui-bridge --open
 ```
 
 ### Linux `x86_64` (NVIDIA CUDA / CPU)
 
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
-curl -fLO "$BASE/btcroo-native-v0.5.0-linux-x86_64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
+curl -fLO "$BASE/btcroo-native-v0.6.0-linux-x86_64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
-grep linux-x86_64 SHA256SUMS.txt | sha256sum -c - && tar -xzf btcroo-native-v0.5.0-linux-x86_64.tar.gz
-cd btcroo-native-v0.5.0-linux-x86_64 && ./btcroo-native --webui-bridge --open
+grep linux-x86_64 SHA256SUMS.txt | sha256sum -c - && tar -xzf btcroo-native-v0.6.0-linux-x86_64.tar.gz
+cd btcroo-native-v0.6.0-linux-x86_64 && ./btcroo-native --webui-bridge --open
 ```
 
 - **How pairing works:** `--webui-bridge` binds strictly to `127.0.0.1:44240` (override with `--bridge-port <1024..65535>`), stores a 256-bit CSPRNG secret in `~/.btcroo/bridge_token` (`chmod 0600`), and prints a 1-click pairing URL (`https://btcroo.io/#bridge=44240:<token>`). Passing `--open` launches your default browser directly; `btcroo.io` saves the pairing locally and strips `#bridge=...` from the address bar immediately. You can also paste `44240:<token>` into **Pair local solver** on `btcroo.io`.
@@ -52,12 +52,12 @@ The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — 
 ### 1. Download and verify the latest release
 
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.5.0"
-curl -fLO "$BASE/btcroo-native-v0.5.0-linux-x86_64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
+curl -fLO "$BASE/btcroo-native-v0.6.0-linux-x86_64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
 grep linux-x86_64 SHA256SUMS.txt | sha256sum -c -
-tar -xzf btcroo-native-v0.5.0-linux-x86_64.tar.gz
-cd btcroo-native-v0.5.0-linux-x86_64
+tar -xzf btcroo-native-v0.6.0-linux-x86_64.tar.gz
+cd btcroo-native-v0.6.0-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*
@@ -84,6 +84,19 @@ Replace `YOUR_BTC_ADDRESS` with a Bitcoin mainnet address you control (`bc1...`,
 
 # Puzzle #71 P2PKH expanding middle-out key scanner (single or multi-GPU):
 ./btcroo-native --puzzle 71 --devices all --bits 71 --middle-out --profile rig --i-accept-rig-mode
+
+# Override CUDA kernel engine (default: auto):
+#   auto : zero-spill Pure-PTX ASM on silicon-verified winners
+#          (P140: sm_61, sm_75, sm_89, sm_90, sm_120;
+#           P71 : sm_61, sm_75, sm_86, sm_89, sm_90, sm_120)
+#   asm  : force Pure-PTX ASM on any embedded SM (sm_61..sm_120)
+#   cuda : force CUDA C++ engine
+KNG_CUDA_ENGINE=cuda ./btcroo-native --device 0 --profile balanced
+./btcroo-native p71 --cuda --cuda-engine asm --devices all --bits 71 --middle-out
+
+# AMD RDNA 4 (gfx1201) HIP Wave64 ASM or Vulkan Compute (source build):
+./btcroo-native --backend hip --address YOUR_BTC_ADDRESS --profile balanced
+./btcroo-native --backend vulkan --address YOUR_BTC_ADDRESS --profile balanced
 
 # Full-Curve 256-Bit secp256k1 Covariant GLV-6 (mu_6) + Tree-Batched Implicit-y ECDLP engine:
 ./btcroo-native glv6 --self-test
@@ -151,21 +164,24 @@ docker run --rm --gpus all \
 
 ## Verified GPU Throughput
 
-Measured on the portable 9-architecture CUDA 12.8 fatbin (`sm_61..sm_120`) with 100% host-parity verification (`--gpu-verify`). See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for full details.
+Measured on the portable 9-architecture CUDA 12.8 fatbin (`sm_61..sm_120`, `0 B` spills) with 100% host-parity verification (`--gpu-verify` / `p71 --self-test`). In `v0.6.0`, `--cuda-engine auto` automatically selects zero-spill Pure-PTX CUDA ASM on silicon-verified winning `(SM, puzzle)` pairs (`P140: sm_61, 75, 89, 90, 120`; `P71: sm_61, 75, 86, 89, 90, 120`). See [GPU_OPTIMIZATION_MATRIX.md](GPU_OPTIMIZATION_MATRIX.md) for full details.
 
-| GPU | Architecture | Active Speed | Rig Sustained |
-| :--- | :---: | :---: | :---: |
-| **RTX 5090** | `sm_120` | `17.42 Gops/s` | `16.71 Gops/s` |
-| **NVIDIA B200** | `sm_100` | `15.70 Gops/s` | `15.02 Gops/s` |
-| **RTX 4090** | `sm_89` | `12.60 Gops/s` | `12.11 Gops/s` |
-| **H100 80GB HBM3** | `sm_90` | `12.33 Gops/s` | `11.81 Gops/s` |
-| **RTX 5080** | `sm_120` | `9.28 Gops/s` | `8.92 Gops/s` |
-| **A100-SXM4-80GB** | `sm_80` | `7.06 Gops/s` | `6.76 Gops/s` |
-| **RTX PRO 4000 Blackwell** | `sm_120` | `4.96 Gops/s` | `4.72 Gops/s` |
-| **NVIDIA A40** | `sm_86` | `3.62 Gops/s` | — |
-| **NVIDIA L4** | `sm_89` | `3.10 Gops/s` | `2.98 Gops/s` |
-| **RTX 2070** | `sm_75` | `2.05 Gops/s` | `1.98 Gops/s` |
-| **GTX 1070 Ti** | `sm_61` | `0.85 Gops/s` | `0.79 Gops/s` |
+| GPU | Architecture | P140 Active Speed | P140 Rig Sustained | P71 Pure-ASM (`auto`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **RTX 5090** | `sm_120` *(CUDA C++ / ASM)* | `17.42 Gops/s` | `16.71 Gops/s` | `8.90 Gkeys/s` *(C++ ref)* |
+| **NVIDIA B200** | `sm_100` *(CUDA C++)* | `15.70 Gops/s` | `15.02 Gops/s` | — |
+| **RTX 4090** | `sm_89` *(Pure-ASM)* | `11.58–12.77 Gops/s` | `12.26 Gops/s` | **`7.41 Gkeys/s`** *(+53.2%)* |
+| **H100 80GB HBM3** | `sm_90` *(Pure-ASM)* | `11.86–12.33 Gops/s` | `11.81 Gops/s` | **`5.46 Gkeys/s`** *(+48.5%)* |
+| **RTX 5080** | `sm_120` *(CUDA C++ / ASM)* | `9.28 Gops/s` | `8.92 Gops/s` | — |
+| **RTX PRO 4500 Blackwell** | `sm_120` *(Pure-ASM)* | **`7.15 Gops/s`** *(+2.7%)* | — | **`4.45 Gkeys/s`** *(+9.2%)* |
+| **A100-SXM4-80GB** | `sm_80` *(CUDA C++)* | `7.06 Gops/s` | `6.76 Gops/s` | — |
+| **RTX PRO 4000 Blackwell** | `sm_120` *(CUDA C++ / ASM)* | `4.96 Gops/s` | `4.72 Gops/s` | — |
+| **RTX 3090** | `sm_86` *(C++ P140 / ASM P71)* | `4.11 Gops/s` | — | **`2.70 Gkeys/s`** *(+17.4%)* |
+| **NVIDIA A40** | `sm_86` *(CUDA C++)* | `3.62 Gops/s` | — | — |
+| **NVIDIA L4** | `sm_89` *(CUDA C++ / ASM)* | `3.10 Gops/s` | `2.98 Gops/s` | — |
+| **AMD RX 9070 XT** | `gfx1201` *(HIP ASM / Vulkan)* | **`2.84 Gops/s`** / `2.35` | **`2.71 Gops/s`** / `2.22` | — |
+| **RTX 2070** | `sm_75` *(Pure-ASM)* | **`1.85 Gops/s`** *(+3.9% vs paired C++)* | — | **`945 Mkeys/s`** *(+9.1%)* |
+| **GTX 1070 Ti** | `sm_61` *(Pure-ASM)* | **`0.77 Gops/s`** *(+3.2% vs paired C++)* | — | **`657 Mkeys/s`** *(+17.9%)* |
 
 ---
 

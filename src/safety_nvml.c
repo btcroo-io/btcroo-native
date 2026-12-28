@@ -89,7 +89,11 @@ typedef struct {
         } amd_sysfs;
         struct {
             void                 *lib_handle;
+#if defined(_WIN32)
             int (__cdecl         *terminate_fn)(void);
+#else
+            void                 *terminate_fn;
+#endif
             kng_adlx_sys_t       *sys;
             kng_adlx_perf_mon_t  *perf;
             kng_adlx_gpu_t       *gpu;

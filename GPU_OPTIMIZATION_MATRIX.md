@@ -32,6 +32,27 @@ Canonical tracker of every GPU model and architecture (`sm_XX` / RDNA) we have *
 
 ---
 
+## Pure-PTX CUDA Assembly (`--cuda-engine asm`) Benchmark Matrix — Puzzle #140 & Puzzle #71
+
+All Pure-ASM kernels (`kernels/cuda_asm/kng_p140_sm*.ptx`, `kng_p71_sm*.ptx`, emitted by `scripts/gen_cuda_asm_p140.py` and `scripts/gen_cuda_asm_p71.py`) are assembled directly with `ptxas -O3 --gpu-name=sm_XX -v` (zero C++, zero `nvcc`/`cicc` on hot kernels), enforced at **`0 B / 0 B` register spills (`STL=0`, `LDL=0`)**, dynamically loaded via `dlopen("libcuda.so.1")` (`include/cuda_asm_loader.h`), and verified with `--gpu-verify` (256/256 curve invariants + 32/32 64-step bit-parity + Full/Micro DPs) and `btcroo-p71-cuda --self-test --cuda --cuda-engine asm` (7/7). All timings are 15 s sustained same-host runs (with 8 s peak sweep runs noted where recorded) under `--profile rig --i-accept-rig-mode` for Puzzle #140.
+
+| Card Type (`Arch`) | Host | P140 CUDA (`Gops/s`) | P140 Pass-1 ASM (`Gops/s`) | P140 Final Pure-ASM (`Gops/s`, `% vs CUDA`) | P140 Promoted Default (`entry`, `b_th`) | P71 CUDA (`Mkeys/s`) | P71 Pass-1 ASM (`Mkeys/s`) | P71 Final Pure-ASM (`Mkeys/s`, `% vs CUDA`) | P71 Promoted Default (`entry`, `regs`, `SMEM`) |
+| :--- | :---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
+| **NVIDIA GeForce GTX 1070 Ti (`sm_61`)** | `hive` | `0.7439` | `0.3140` | **`0.7679`** *(peak `0.7750`, **`+3.23%..+4.18%`**)* | `kng_p140_m1_512`, `b_th=2048` | `557.00` | `424.25` | **`656.88`** *(**`+17.93%`**)* | `kng_p71_fanout_m36_b3_l1i_1way_t256` (`128r`, `<=32K` L1I) |
+| **NVIDIA GeForce RTX 2070 (`sm_75`)** | `hive` | `1.7847` | `1.6510` | **`1.8539`** *(sweep peak `1.8575`, **`+3.87%..+4.08%` vs CUDA**, **`+1.16%`** vs prior ASM `1.8327`)* | `kng_p140_m2_512`, `b_th=1024` (`stream_cs`, cold `fn_fe_mul_sm75`, unified `s_lut[4160]`, `5,936` SASS, `128r`, `0 B` spills) | `866.24` | `846.70` | **`945.23`** *(peak `945.96`, **`+9.12%..+9.20%`**)* | `kng_p71_fanout_m32_b4_r128_t256` (`128r`, `24 KiB`, `512t/SM`) |
+| **NVIDIA GeForce RTX 3090 (`sm_86`)** | Runpod | `4.1104` | `4.0098` | **`4.0616`** *(`-1.19%`, `+10 °C` `72°C`/`315W`)* | `kng_p140_m2_512`, `b_th=128` | `2,299.33` | `2,551.73` | **`2,700.41`** *(peak `2,734.88`, **`+17.44%..+18.94%`**)* | `kng_p71_fanout_m32_b4_r128_t256` (`128r`, `24 KiB`, `512t/SM`) |
+| **NVIDIA GeForce RTX 4090 (`sm_89`)** | Runpod | `11.4662` | `11.5807` | **`11.5807`** *(**`+1.00%`**)* | `kng_p140_m1_smem3_512`, `b_th=10` | `4,835.13` | `6,523.85` | **`7,405.72`** *(peak `7,431.32`, **`+53.16%..+53.70%`**)* | `kng_p71_fanout_m48_b4_r128_t256` (`128r`, `48 KiB`, `512t/SM`) |
+| **NVIDIA RTX PRO 4500 Blackwell (`sm_120`)** | Runpod | `6.9597` | `6.9992` | **`7.1501`** *(kern `7.1552`, **`+2.74%`** @ `200 W`)* | `kng_p140_m1_smem3_512`, `b_th=12` | `4,076.51` | `4,118.92` | **`4,453.13`** *(**`+9.24%`**)* | `kng_p71_fanout_m48_b4_r128_t256` (`127r`, `48 KiB`, `512t/SM`) |
+| **NVIDIA H100 80GB HBM3 (`sm_90`)** | Runpod | `11.8503` | `11.8582` | **`11.8582`** *(**`+0.07%`** @ `699 W`)* | `kng_p140_m1_tiled_512`, `b_th=1024` | `3,676.03` | `4,927.42` | **`5,459.18`** *(**`+48.51%`**)* | `kng_p71_fanout_m48_b4_2c_r128_t256` (`125r`, `48 KiB`, `512t/SM`) |
+
+### Key Pure-PTX Microarchitectural Takeaways
+1. **32 KiB SM L1I Boundary (`sm_61`):** Factoring `fn_fe_mul_sm61` into an IPRA `.func` shrunk P140 from `11,226` -> `4,434` SASS (`20.75 KiB` hot set) for a **`+147%`** jump (`0.314 -> 0.775 Gops/s`). Rolling SHA-256 `3x16` + 1-way RIPEMD `.func` shrunk P71 from `23,586` -> `5,358` SASS (**`-77%`**) for **`656.88 Mkeys/s` (`+17.93%`)**.
+2. **P71 `.maxnreg 128` 2.0× Warp Occupancy (`512 threads/SM` vs `256` in C++):** Retiring `xp/xm` before SHA Round 0 and recycling the dead W-ring cuts live GPRs from `185–194` (C++) down to `125–128` (`0 B` spills), doubling occupancy on every `sm_75+` GPU (`+9.1%` Turing, `+17.4%` Ampere, **`+53.2%` Ada**, `+9.2%` Blackwell PRO 4500 @ 200 W, **`+48.5%` Hopper H100**).
+3. **Hopper H100 L1I Sensitivity:** On `sm_90`, rolled SHA-256 + 2-chain RIPEMD `.func` (`m48_b4_2c_r128_t256`) beat unrolled `m48_b4_r128_t256` by `+182 Mkeys/s` (`5,459` vs `5,277`), whereas on 200 W Blackwell (`sm_120`) unrolled `m48_b4_r128_t256` led (`4,453` vs `4,396`).
+4. **L2-Resident `b_th` Scaling (P140):** Large-L2 Ada/Blackwell cards peak sharply right inside L2 capacity (`RTX 4090` 72 MiB -> `b_th=10`, `RTX PRO 4500 Blackwell` 64 MiB -> `b_th=12`), while `H100` (50 MiB L2, 3.35 TB/s HBM3) peaks with `4 KiB` warp-tiled streaming (`b_th=1024`, `11.8582 Gops/s` vs `8.76–9.87` L2-pinned).
+
+---
+
 ## Graduation & Recording Protocol
 
 Before moving any GPU row to **Benchmarked (Shape-Tuned)** or **Optimized (Kernel + Shape)**, verify and record all of the following:

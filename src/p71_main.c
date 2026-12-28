@@ -96,6 +96,7 @@ static void print_usage(const char *prog) {
         "  --cpu                Force multi-threaded CPU backend\n"
         "  --threads <T>        CPU worker threads (default: auto-detect)\n"
         "  --cuda               Use CUDA GPU backend (auto-enabled when CUDA GPUs detected)\n"
+        "  --cuda-engine <mode> CUDA kernel engine: auto (default) | asm | cuda (env KNG_CUDA_ENGINE)\n"
         "  --device <id>        Single CUDA GPU ordinal (default: 0)\n"
         "  --devices <spec>     Multi-GPU CUDA scan ('all' or comma-separated indices/names)\n"
         "  --blocks <B>         CUDA grid blocks override (0 = auto)\n"
@@ -135,7 +136,7 @@ static const p71_puzzle_vec_t P71_TEST_VECS[3] = {
     { "Bitcoin Puzzle #28", 28u, "d916ce8",  "12jbtzBb54r97TCwW3G1gCFoumpckRAPdY" }
 };
 
-static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev, const char *devs_spec) {
+static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_engine_mode, int32_t cuda_dev, const char *devs_spec) {
     printf("=== btcroo-p71 SELF-TEST SUITE ===\n");
     kng_affine_t G;
     kng_secp_gen_g(&G);
@@ -183,9 +184,10 @@ static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev, cons
         memset(&cfg, 0, sizeof(cfg));
         p71_decode_p2pkh_address(cfg.target_h160, P71_TEST_VECS[0].expected_addr);
         cfg.bits        = P71_TEST_VECS[0].bits;
-        cfg.threads     = threads;
-        cfg.use_cuda    = use_cuda;
-        cfg.cuda_device = cuda_dev;
+        cfg.threads          = threads;
+        cfg.use_cuda         = use_cuda;
+        cfg.cuda_engine_mode = cuda_engine_mode;
+        cfg.cuda_device      = cuda_dev;
         if (devs_spec && devs_spec[0]) {
             snprintf(cfg.cuda_devices_spec, sizeof(cfg.cuda_devices_spec), "%s", devs_spec);
         }
@@ -223,9 +225,10 @@ static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev, cons
         cfg.has_end     = true;
         kng_fe_from_hex(&cfg.start_key, start71_hex);
         kng_fe_from_hex(&cfg.end_key, end71_hex);
-        cfg.threads     = threads;
-        cfg.use_cuda    = use_cuda;
-        cfg.cuda_device = cuda_dev;
+        cfg.threads          = threads;
+        cfg.use_cuda         = use_cuda;
+        cfg.cuda_engine_mode = cuda_engine_mode;
+        cfg.cuda_device      = cuda_dev;
         if (devs_spec && devs_spec[0]) {
             snprintf(cfg.cuda_devices_spec, sizeof(cfg.cuda_devices_spec), "%s", devs_spec);
         }
@@ -272,9 +275,10 @@ static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev, cons
                 cfg.end_key.d[w] = (uint32_t)s;
                 end_off = (end_off >> 32) + (s >> 32);
             }
-            cfg.threads     = 1u;
-            cfg.use_cuda    = use_cuda;
-            cfg.cuda_device = (cuda_dev >= 0) ? cuda_dev : 0;
+            cfg.threads          = 1u;
+            cfg.use_cuda         = use_cuda;
+            cfg.cuda_engine_mode = cuda_engine_mode;
+            cfg.cuda_device      = (cuda_dev >= 0) ? cuda_dev : 0;
             cfg.quiet       = true;
             p71_result_t res;
             if (!run_backend(&cfg, &res) || !res.found || !kng_fe_eq(&res.privkey, &target)) {
@@ -346,18 +350,19 @@ static int run_self_test(uint32_t threads, bool use_cuda, int32_t cuda_dev, cons
     return 0;
 }
 
-static int run_bench(double duration_sec, uint32_t threads, bool use_cuda, int32_t cuda_dev, const char *devs_spec) {
+static int run_bench(double duration_sec, uint32_t threads, bool use_cuda, int32_t cuda_engine_mode, int32_t cuda_dev, const char *devs_spec) {
     if (duration_sec <= 0.0) duration_sec = 2.0;
     p71_clear_stop();
     p71_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     p71_decode_p2pkh_address(cfg.target_h160, P71_DEFAULT_ADDRESS);
     snprintf(cfg.target_address, sizeof(cfg.target_address), "%s", P71_DEFAULT_ADDRESS);
-    cfg.bits         = P71_DEFAULT_BITS;
-    cfg.duration_sec = duration_sec;
-    cfg.threads      = threads;
-    cfg.use_cuda     = use_cuda;
-    cfg.cuda_device  = cuda_dev;
+    cfg.bits             = P71_DEFAULT_BITS;
+    cfg.duration_sec     = duration_sec;
+    cfg.threads          = threads;
+    cfg.use_cuda         = use_cuda;
+    cfg.cuda_engine_mode = cuda_engine_mode;
+    cfg.cuda_device      = cuda_dev;
     if (devs_spec && devs_spec[0]) {
         snprintf(cfg.cuda_devices_spec, sizeof(cfg.cuda_devices_spec), "%s", devs_spec);
     }
@@ -498,6 +503,15 @@ int p71_cli_run(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--cuda") == 0) {
             force_cuda = true;
+        } else if (strcmp(argv[i], "--cuda-engine") == 0 && i + 1 < argc) {
+            const char *eng = argv[++i];
+            if (strcmp(eng, "auto") == 0) cfg.cuda_engine_mode = 0;
+            else if (strcmp(eng, "asm") == 0) cfg.cuda_engine_mode = 1;
+            else if (strcmp(eng, "cuda") == 0) cfg.cuda_engine_mode = 2;
+            else {
+                fprintf(stderr, "error: unsupported --cuda-engine '%s' (expected auto|asm|cuda)\n", eng);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             cfg.cuda_device = (int32_t)strtol(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--device-name") == 0 && i + 1 < argc) {
@@ -559,10 +573,10 @@ int p71_cli_run(int argc, char **argv) {
     }
 
     if (do_self_test) {
-        return run_self_test(cfg.threads, cfg.use_cuda, cfg.cuda_device, cfg.cuda_devices_spec);
+        return run_self_test(cfg.threads, cfg.use_cuda, cfg.cuda_engine_mode, cfg.cuda_device, cfg.cuda_devices_spec);
     }
     if (do_bench) {
-        return run_bench(cfg.duration_sec, cfg.threads, cfg.use_cuda, cfg.cuda_device, cfg.cuda_devices_spec);
+        return run_bench(cfg.duration_sec, cfg.threads, cfg.use_cuda, cfg.cuda_engine_mode, cfg.cuda_device, cfg.cuda_devices_spec);
     }
 
     kng_fe256_t r_start, r_end;

@@ -1,9 +1,11 @@
 #include "p71_engine.h"
+#include "cuda_asm_loader.h"
 #include "safety_watchdog.h"
 
 #include <cuda_runtime.h>
 #include <ctype.h>
 #include <inttypes.h>
+#include <stddef.h>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <pthread.h>
@@ -35,7 +37,7 @@
  *      (0x96, 0xCA, 0xE8, 0x59, 0xE4, 0x2D) + w0 32-bit fast-reject + Multi-GPU pthreads.
  * ============================================================================ */
 
-#define P71_MAX_M           48u
+#define P71_MAX_M           72u
 
 #ifndef P71_BBLK_SM61
 #define P71_BBLK_SM61       3u
@@ -109,6 +111,9 @@ struct P71AffPt {
     P71Fe256 y;
     uint32_t inf;
 };
+
+static_assert(sizeof(P71AffPt) == 68u, "P71AffPt ABI size mismatch");
+static_assert(offsetof(P71AffPt, y) == 32u && offsetof(P71AffPt, inf) == 64u, "P71AffPt ABI offset mismatch");
 
 struct P71FoundBuf {
     uint32_t found;
@@ -2800,8 +2805,42 @@ struct P71DevCacheSlot {
 static pthread_mutex_t s_p71_const_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static uint32_t            s_p71_uploaded_dev_m[32] = { 0u };
-static P71StaticConstTable s_p71_host_tbl_cache[2];
+static KngCUmodule         s_p71_asm_uploaded_mod[32] = { nullptr };
+static uint32_t            s_p71_asm_uploaded_dev_m[32] = { 0u };
+static P71StaticConstTable s_p71_host_tbl_cache[4];
 static P71DevCacheSlot     s_p71_dev_slots[32];
+
+static bool p71_asm_upload_const(
+    KngCUmodule mod,
+    const char *sym_name,
+    const void *src,
+    size_t src_bytes,
+    cudaStream_t stream,
+    char *err,
+    size_t err_cap
+) {
+    KngCUdeviceptr dptr = 0u;
+    size_t sym_bytes = 0u;
+    if (!kng_cuda_asm_get_global(mod, sym_name, &dptr, &sym_bytes, err, err_cap)) {
+        return false;
+    }
+    if (sym_bytes < src_bytes) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "ASM .const '%s' too small (%zu < %zu bytes)",
+                     sym_name, sym_bytes, src_bytes);
+        }
+        return false;
+    }
+    cudaError_t ce = cudaMemcpyAsync((void *)(uintptr_t)dptr, src, src_bytes, cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "cudaMemcpyAsync('%s') to ASM module failed: %s",
+                     sym_name, cudaGetErrorString(ce));
+        }
+        return false;
+    }
+    return true;
+}
 
 static void p71_get_static_const_table(
     const kng_affine_t  *G,
@@ -2810,7 +2849,7 @@ static void p71_get_static_const_table(
     uint32_t             dev_bkeys,
     P71StaticConstTable *out_tbl
 ) {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (s_p71_host_tbl_cache[i].dev_m == dev_m) {
             *out_tbl = s_p71_host_tbl_cache[i];
             return;
@@ -2848,7 +2887,7 @@ static void p71_get_static_const_table(
         memcpy(out_tbl->hdiff2[c].d, hd2.d, 32u);
     }
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (s_p71_host_tbl_cache[i].dev_m == 0u) {
             s_p71_host_tbl_cache[i] = *out_tbl;
             break;
@@ -2979,7 +3018,10 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
     P71FoundBuf       *h_found_pin = nullptr;
     P71EpochStageHost *h_stages  = nullptr;
     bool               using_cached_slot = false;
-    uint32_t           n_blocks = 0u, n_threads = 0u, max_grid_threads = 0u;
+    bool               use_asm = false;
+    KngCudaAsmHandle   asm_h;
+    memset(&asm_h, 0, sizeof(asm_h));
+    uint32_t           n_blocks = 0u, n_threads = 0u, max_grid_threads = 0u, init_thr = 0u, alloc_threads = 0u;
     bool               is_pascal = false;
     uint32_t           dev_m = 0u, dev_h = 0u, dev_bblk = 1u, dev_nb = 1u, dev_bkeys = 0u, dev_thr = 0u, dev_mult = 0u;
     size_t             dyn_smem_bytes = 0u;
@@ -3002,6 +3044,7 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
     memset(&wd, 0, sizeof(wd));
 
     P71_CUDA_CHECK(cudaSetDevice(dev_id));
+    P71_CUDA_CHECK(cudaFree(0));
     P71_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev_id));
     snprintf(out->backend_name, sizeof(out->backend_name),
              "CUDA GPU #%d (%.48s, sm_%d%d, %d SMs)",
@@ -3034,13 +3077,82 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
     }
 
     is_pascal = (prop.major < 7);
-    dev_m     = is_pascal ? P71_M_SM61    : P71_M_SM75;
-    dev_h     = dev_m / 2u;
-    dev_bblk  = is_pascal ? P71_BBLK_SM61 : P71_BBLK_SM75;
-    dev_nb    = dev_h / dev_bblk;
-    dev_bkeys = 2u * dev_m + 1u;
-    dev_thr   = is_pascal ? P71_THR_SM61  : P71_THR_SM75;
-    dev_mult  = is_pascal ? P71_MULT_SM61 : P71_MULT_SM75;
+    init_thr  = is_pascal ? P71_THR_SM61 : P71_THR_SM75;
+
+    {
+        const int32_t engine_mode = kng_cuda_resolve_engine_mode(cfg->cuda_engine_mode);
+        const int sm_ver = prop.major * 10 + prop.minor;
+        const char *asm_override = getenv("KNG_CUDA_ASM_KERNEL");
+        if (asm_override && !asm_override[0]) asm_override = nullptr;
+        const char *asm_kernel_id = asm_override ? asm_override : "p71_fanout";
+        const bool auto_allows_asm =
+            (sm_ver == 61 || sm_ver == 75 || sm_ver == 86 ||
+             sm_ver == 89 || sm_ver == 90 || sm_ver == 120);
+        const bool want_asm =
+            (engine_mode == KNG_CUDA_ENGINE_ASM) ||
+            (asm_override != nullptr) ||
+            (engine_mode == KNG_CUDA_ENGINE_AUTO && auto_allows_asm);
+
+        if (want_asm) {
+            const kng_cuda_asm_entry_t *cand = kng_cuda_asm_find_entry(sm_ver, asm_kernel_id);
+            if (cand) {
+                if (kng_cuda_asm_load(dev_id, sm_ver, cand->kernel_id, &asm_h,
+                                      out->error_msg, sizeof(out->error_msg))) {
+                    if (cand->m_param < 2u || (cand->m_param & 1u) != 0u || cand->m_param > P71_MAX_M ||
+                        cand->threads == 0u || cand->min_blocks == 0u || cand->bblk_param == 0u ||
+                        ((cand->m_param / 2u) % cand->bblk_param) != 0u) {
+                        snprintf(out->error_msg, sizeof(out->error_msg),
+                                 "invalid pure-ASM P71 metadata for sm_%d kernel='%s' (m=%u bblk=%u thr=%u blk=%u)",
+                                 sm_ver, cand->kernel_id, cand->m_param, cand->bblk_param,
+                                 cand->threads, cand->min_blocks);
+                        goto cleanup;
+                    }
+                    use_asm = true;
+                    out->error_msg[0] = '\0';
+                } else if (engine_mode == KNG_CUDA_ENGINE_ASM || asm_override != nullptr) {
+                    goto cleanup;
+                } else {
+                    fprintf(stderr, "[cuda] WARNING: %s; falling back to CUDA-CPP.\n", out->error_msg);
+                    out->error_msg[0] = '\0';
+                }
+            } else if (engine_mode == KNG_CUDA_ENGINE_ASM || asm_override != nullptr) {
+                snprintf(out->error_msg, sizeof(out->error_msg),
+                         "no embedded pure-ASM P71 cubin for sm_%d kernel_id='%s' (embedded entries=%zu)",
+                         sm_ver, asm_kernel_id, KNG_CUDA_ASM_ENTRY_COUNT);
+                goto cleanup;
+            }
+        }
+    }
+
+    if (use_asm) {
+        dev_m          = asm_h.entry->m_param;
+        dev_h          = dev_m / 2u;
+        dev_bblk       = asm_h.entry->bblk_param;
+        dev_nb         = dev_h / dev_bblk;
+        dev_bkeys      = 2u * dev_m + 1u;
+        dev_thr        = asm_h.entry->threads;
+        dev_mult       = asm_h.entry->min_blocks;
+        dyn_smem_bytes = (size_t)asm_h.entry->smem_bytes;
+        const char *mult_env = getenv("KNG_P71_MULT");
+        if (mult_env && mult_env[0]) {
+            char *ep = nullptr;
+            unsigned long mv = strtoul(mult_env, &ep, 10);
+            if (ep && *ep == '\0' && mv >= 1ul && mv <= 64ul) {
+                dev_mult = (uint32_t)mv;
+            }
+        }
+        kng_cuda_asm_print_banner(&asm_h);
+    } else {
+        dev_m     = is_pascal ? P71_M_SM61    : P71_M_SM75;
+        dev_h     = dev_m / 2u;
+        dev_bblk  = is_pascal ? P71_BBLK_SM61 : P71_BBLK_SM75;
+        dev_nb    = dev_h / dev_bblk;
+        dev_bkeys = 2u * dev_m + 1u;
+        dev_thr   = init_thr;
+        dev_mult  = is_pascal ? P71_MULT_SM61 : P71_MULT_SM75;
+        dyn_smem_bytes = (size_t)((dev_nb > 1u) ? (dev_nb - 1u) : 1u) * 8u * (size_t)dev_thr * sizeof(uint32_t);
+        kng_cuda_cpp_print_banner();
+    }
 
     n_threads = dev_thr;
     n_blocks  = (cfg->cuda_blocks > 0u) ? cfg->cuda_blocks : (uint32_t)(prop.multiProcessorCount * (int)dev_mult);
@@ -3050,6 +3162,7 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
         max_grid_threads = (1u << P71_LANE_POW_BITS);
         n_blocks = max_grid_threads / n_threads;
     }
+    alloc_threads = ((max_grid_threads + init_thr - 1u) / init_thr) * init_thr;
 
     if (cfg->random_mode && rng_state == 0ULL) {
         FILE *ur = fopen("/dev/urandom", "rb");
@@ -3102,50 +3215,92 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
                   | ((uint32_t)cfg->target_h160[4 * i + 3] << 24);
         }
         uint32_t tw2_sub = tw[2] - 0x10325476u;
-        P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_target_w, tw, sizeof(tw), 0, cudaMemcpyHostToDevice, stream));
-        P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_target_w2_sub, &tw2_sub, sizeof(tw2_sub), 0, cudaMemcpyHostToDevice, stream));
+        if (use_asm) {
+            if (!p71_asm_upload_const(asm_h.mod, "c_target_w", tw, sizeof(tw), stream, out->error_msg, sizeof(out->error_msg)) ||
+                !p71_asm_upload_const(asm_h.mod, "c_target_w2_sub", &tw2_sub, sizeof(tw2_sub), stream, out->error_msg, sizeof(out->error_msg))) {
+                goto cleanup;
+            }
+        } else {
+            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_target_w, tw, sizeof(tw), 0, cudaMemcpyHostToDevice, stream));
+            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_target_w2_sub, &tw2_sub, sizeof(tw2_sub), 0, cudaMemcpyHostToDevice, stream));
+        }
 
         bool need_static_upload = true;
         P71StaticConstTable static_tbl;
 #if !defined(_WIN32)
         pthread_mutex_lock(&s_p71_const_mu);
 #endif
-        if (dev_id >= 0 && dev_id < 32 && s_p71_uploaded_dev_m[dev_id] == dev_m) {
-            need_static_upload = false;
+        if (use_asm) {
+            if (dev_id >= 0 && dev_id < 32 &&
+                s_p71_asm_uploaded_mod[dev_id] == asm_h.mod &&
+                s_p71_asm_uploaded_dev_m[dev_id] == dev_m) {
+                need_static_upload = false;
+            } else {
+                p71_get_static_const_table(&G, dev_m, dev_h, dev_bkeys, &static_tbl);
+            }
         } else {
-            p71_get_static_const_table(&G, dev_m, dev_h, dev_bkeys, &static_tbl);
+            if (dev_id >= 0 && dev_id < 32 && s_p71_uploaded_dev_m[dev_id] == dev_m) {
+                need_static_upload = false;
+            } else {
+                p71_get_static_const_table(&G, dev_m, dev_h, dev_bkeys, &static_tbl);
+            }
         }
 #if !defined(_WIN32)
         pthread_mutex_unlock(&s_p71_const_mu);
 #endif
 
         if (need_static_upload) {
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_Gx, static_tbl.Gx, (size_t)dev_m * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_Gy, static_tbl.Gy, (size_t)dev_m * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_mid_x, static_tbl.mid_x, (size_t)dev_h * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_hdiff2, static_tbl.hdiff2, (size_t)dev_h * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_step_x, &static_tbl.sx, sizeof(static_tbl.sx), 0, cudaMemcpyHostToDevice, stream));
-            P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_step_y, &static_tbl.sy, sizeof(static_tbl.sy), 0, cudaMemcpyHostToDevice, stream));
-            if (dev_id >= 0 && dev_id < 32) {
+            if (use_asm) {
+                if (!p71_asm_upload_const(asm_h.mod, "c_Gx", static_tbl.Gx, (size_t)dev_m * sizeof(P71Fe256), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_Gy", static_tbl.Gy, (size_t)dev_m * sizeof(P71Fe256), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_mid_x", static_tbl.mid_x, (size_t)dev_h * sizeof(P71Fe256), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_hdiff2", static_tbl.hdiff2, (size_t)dev_h * sizeof(P71Fe256), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_step_x", &static_tbl.sx, sizeof(static_tbl.sx), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_step_y", &static_tbl.sy, sizeof(static_tbl.sy), stream, out->error_msg, sizeof(out->error_msg))) {
+                    goto cleanup;
+                }
+                if (dev_id >= 0 && dev_id < 32) {
 #if !defined(_WIN32)
-                pthread_mutex_lock(&s_p71_const_mu);
+                    pthread_mutex_lock(&s_p71_const_mu);
 #endif
-                s_p71_uploaded_dev_m[dev_id] = dev_m;
+                    s_p71_asm_uploaded_mod[dev_id]   = asm_h.mod;
+                    s_p71_asm_uploaded_dev_m[dev_id] = dev_m;
 #if !defined(_WIN32)
-                pthread_mutex_unlock(&s_p71_const_mu);
+                    pthread_mutex_unlock(&s_p71_const_mu);
 #endif
+                }
+            } else {
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_Gx, static_tbl.Gx, (size_t)dev_m * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_Gy, static_tbl.Gy, (size_t)dev_m * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_mid_x, static_tbl.mid_x, (size_t)dev_h * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_hdiff2, static_tbl.hdiff2, (size_t)dev_h * sizeof(P71Fe256), 0, cudaMemcpyHostToDevice, stream));
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_step_x, &static_tbl.sx, sizeof(static_tbl.sx), 0, cudaMemcpyHostToDevice, stream));
+                P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_step_y, &static_tbl.sy, sizeof(static_tbl.sy), 0, cudaMemcpyHostToDevice, stream));
+                if (dev_id >= 0 && dev_id < 32) {
+#if !defined(_WIN32)
+                    pthread_mutex_lock(&s_p71_const_mu);
+#endif
+                    s_p71_uploaded_dev_m[dev_id] = dev_m;
+#if !defined(_WIN32)
+                    pthread_mutex_unlock(&s_p71_const_mu);
+#endif
+                }
             }
         }
     }
 
     has_u64_span = host_u256_span_u64(&span_keys, &start_key, &end_key);
 
-    P71_CUDA_CHECK(cudaMalloc(&d_anchors, (size_t)max_grid_threads * sizeof(P71AffPt)));
-    P71_CUDA_CHECK(cudaMalloc(&d_ckeys,   (size_t)max_grid_threads * 8u * sizeof(uint32_t)));
+    P71_CUDA_CHECK(cudaMalloc(&d_anchors, (size_t)alloc_threads * sizeof(P71AffPt)));
+    P71_CUDA_CHECK(cudaMalloc(&d_ckeys,   (size_t)alloc_threads * 8u * sizeof(uint32_t)));
     P71_CUDA_CHECK(cudaMemsetAsync(d_found, 0, sizeof(P71FoundBuf), stream));
 
-    dyn_smem_bytes = (size_t)((dev_nb > 1u) ? (dev_nb - 1u) : 1u) * 8u * (size_t)dev_thr * sizeof(uint32_t);
-    if (!is_pascal) {
+    if (use_asm) {
+        if (!kng_cuda_asm_set_smem(&asm_h, (uint32_t)dyn_smem_bytes, is_pascal ? -1 : 100,
+                                   out->error_msg, sizeof(out->error_msg))) {
+            goto cleanup;
+        }
+    } else if (!is_pascal) {
         (void)cudaFuncSetAttribute(k_p71_scan_fanout, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         (void)cudaFuncSetAttribute(k_p71_scan_fanout, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_smem_bytes);
         (void)cudaGetLastError();
@@ -3172,10 +3327,22 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
             P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_k0, stg->k0, 32u, 0, cudaMemcpyHostToDevice, stream));
             P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_lane_pow_x, stg->pwx, sizeof(stg->pwx), 0, cudaMemcpyHostToDevice, stream));
             P71_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_lane_pow_y, stg->pwy, sizeof(stg->pwy), 0, cudaMemcpyHostToDevice, stream));
+            if (use_asm) {
+                if (!p71_asm_upload_const(asm_h.mod, "c_p0_x", &stg->p0x, sizeof(stg->p0x), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_p0_y", &stg->p0y, sizeof(stg->p0y), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_k0", stg->k0, 32u, stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_lane_pow_x", stg->pwx, sizeof(stg->pwx), stream, out->error_msg, sizeof(out->error_msg)) ||
+                    !p71_asm_upload_const(asm_h.mod, "c_lane_pow_y", stg->pwy, sizeof(stg->pwy), stream, out->error_msg, sizeof(out->error_msg))) {
+                    goto cleanup;
+                }
+            }
 
-            k_p71_init_anchors<<<cur_ep.n_blocks, n_threads, 0, stream>>>(
-                d_anchors, d_ckeys, cur_ep.active_threads, cur_ep.lane_span
-            );
+            {
+                const uint32_t init_blocks = (cur_ep.active_threads + init_thr - 1u) / init_thr;
+                k_p71_init_anchors<<<init_blocks, init_thr, 0, stream>>>(
+                    d_anchors, d_ckeys, cur_ep.active_threads, cur_ep.lane_span
+                );
+            }
             P71_CUDA_CHECK(cudaGetLastError());
 
             P71PreparedEpoch next_ep;
@@ -3207,10 +3374,21 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
                 uint32_t steps_now = (rem_b < (uint64_t)steps_cap) ? (uint32_t)rem_b : steps_cap;
 
                 double slice_t0 = p71_cuda_now_ms();
-                k_p71_scan_fanout<<<cur_ep.n_blocks, n_threads, dyn_smem_bytes, stream>>>(
-                    d_anchors, d_ckeys, cur_ep.active_threads, steps_now, d_found
-                );
-                P71_CUDA_CHECK(cudaGetLastError());
+                if (use_asm) {
+                    void *kargs[5] = {
+                        &d_anchors, &d_ckeys, &cur_ep.active_threads, &steps_now, &d_found
+                    };
+                    if (!kng_cuda_asm_launch(&asm_h, cur_ep.n_blocks, n_threads,
+                                             (uint32_t)dyn_smem_bytes, (void *)stream,
+                                             kargs, out->error_msg, sizeof(out->error_msg))) {
+                        goto cleanup;
+                    }
+                } else {
+                    k_p71_scan_fanout<<<cur_ep.n_blocks, n_threads, dyn_smem_bytes, stream>>>(
+                        d_anchors, d_ckeys, cur_ep.active_threads, steps_now, d_found
+                    );
+                    P71_CUDA_CHECK(cudaGetLastError());
+                }
                 P71_CUDA_CHECK(cudaMemcpyAsync(&h_found_pin->found, &d_found->found,
                                                sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
 

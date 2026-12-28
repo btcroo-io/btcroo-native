@@ -1,7 +1,9 @@
 #include "gpu_backend.h"
+#include "cuda_asm_loader.h"
 #include <cuda_runtime.h>
 #include <ctype.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +104,37 @@ struct CudaWalkParams {
     uint64_t max_trail_ticks;
     Fe256   *wh_fb_scratch;
 };
+
+static_assert(sizeof(CudaWalkParams) == 128u, "CudaWalkParams ABI size mismatch");
+static_assert(offsetof(CudaWalkParams, num_walkers) == 0u, "offset num_walkers");
+static_assert(offsetof(CudaWalkParams, b_th) == 4u, "offset b_th");
+static_assert(offsetof(CudaWalkParams, walker_offset) == 8u, "offset walker_offset");
+static_assert(offsetof(CudaWalkParams, walker_chunk) == 12u, "offset walker_chunk");
+static_assert(offsetof(CudaWalkParams, steps_per_dispatch) == 16u, "offset steps_per_dispatch");
+static_assert(offsetof(CudaWalkParams, stage) == 20u, "offset stage");
+static_assert(offsetof(CudaWalkParams, n_bits) == 24u, "offset n_bits");
+static_assert(offsetof(CudaWalkParams, sched_L) == 28u, "offset sched_L");
+static_assert(offsetof(CudaWalkParams, sched_R) == 32u, "offset sched_R");
+static_assert(offsetof(CudaWalkParams, sched_K) == 36u, "offset sched_K");
+static_assert(offsetof(CudaWalkParams, sched_NbT) == 40u, "offset sched_NbT");
+static_assert(offsetof(CudaWalkParams, sched_NbW) == 44u, "offset sched_NbW");
+static_assert(offsetof(CudaWalkParams, sched_S) == 48u, "offset sched_S");
+static_assert(offsetof(CudaWalkParams, sched_NV) == 52u, "offset sched_NV");
+static_assert(offsetof(CudaWalkParams, tame_mode) == 56u, "offset tame_mode");
+static_assert(offsetof(CudaWalkParams, dp_thresh_hi) == 60u, "offset dp_thresh_hi");
+static_assert(offsetof(CudaWalkParams, dp_thresh_lo) == 64u, "offset dp_thresh_lo");
+static_assert(offsetof(CudaWalkParams, micro_dp_hi) == 68u, "offset micro_dp_hi");
+static_assert(offsetof(CudaWalkParams, micro_dp_lo) == 72u, "offset micro_dp_lo");
+static_assert(offsetof(CudaWalkParams, enable_micro_dp) == 76u, "offset enable_micro_dp");
+static_assert(offsetof(CudaWalkParams, any_dp_hi) == 80u, "offset any_dp_hi");
+static_assert(offsetof(CudaWalkParams, k_br_mask) == 84u, "offset k_br_mask");
+static_assert(offsetof(CudaWalkParams, pref_valid) == 88u, "offset pref_valid");
+static_assert(offsetof(CudaWalkParams, pref_parity) == 92u, "offset pref_parity");
+static_assert(offsetof(CudaWalkParams, jlog_phase) == 96u, "offset jlog_phase");
+static_assert(offsetof(CudaWalkParams, persist_l2_bytes) == 100u, "offset persist_l2_bytes");
+static_assert(offsetof(CudaWalkParams, batch_base) == 104u, "offset batch_base");
+static_assert(offsetof(CudaWalkParams, max_trail_ticks) == 112u, "offset max_trail_ticks");
+static_assert(offsetof(CudaWalkParams, wh_fb_scratch) == 120u, "offset wh_fb_scratch");
 
 struct Fe256 {
     uint32_t d[8];
@@ -6500,6 +6533,8 @@ struct CudaBackendCtx {
     uint32_t              reg_pref_slots;
     uint32_t              async_consumer_sms;
     bool                  use_onchip_kernel;
+    bool                  use_asm_engine;
+    KngCudaAsmHandle      asm_walk;
     kng_puzzle_config_t   puzzle;
     kng_sched_meta_t      sched_meta;
 
@@ -7276,7 +7311,7 @@ static void *cuda_create(
     CudaArchProfile arch = cuda_select_arch_profile(
         sel->compute_major, sel->compute_minor, sel->sm_count, l2_bytes, layout_mode, true, sel->name);
     if (layout_overridden) arch.env_overridden = true;
-    const uint32_t block_threads = arch.block_threads;
+    uint32_t block_threads = arch.block_threads;
     size_t free_vram_sz = 0u, total_vram_sz = 0u;
     uint64_t free_vram = sel->vram_bytes, total_vram = sel->vram_bytes;
     uint32_t grid_blocks = 0u, b_th = 0u, nw = 0u;
@@ -7288,7 +7323,7 @@ static void *cuda_create(
     bool is_m1 = (layout_mode == KNG_LAYOUT_M1_LINEAR);
     uint64_t seed = opts->rng_seed ? opts->rng_seed : 0x243f6a8885a308d3ULL;
     uint32_t dead_flags = kng_dead_flags();
-    const uint32_t est_min_blocks =
+    uint32_t est_min_blocks =
         (((sel->compute_major >= 7u && block_threads <= 256u) ||
           (sel->compute_major == 6u && sel->compute_minor >= 1u && is_m1 && block_threads == 128u)) &&
          arch.blocks_per_sm >= 2u) ? 2u : 1u;
@@ -7315,10 +7350,102 @@ static void *cuda_create(
     ctx->sched_meta      = tables->meta;
 
     CUDA_CHECK_PTR(cudaSetDevice(ctx->device_index));
+    CUDA_CHECK_PTR(cudaFree(0));
     ctx->m1_warp_tiled_pts = (layout_mode == KNG_LAYOUT_M1_LINEAR) &&
                              cuda_m1_kernel_uses_sm90_tiled_pts(block_threads, est_min_blocks);
 
+    /* Resolve pure-ASM vs CUDA-CPP engine before allocating walker buffers or choosing shape. */
     {
+        const int32_t engine_mode = kng_cuda_resolve_engine_mode(KNG_CUDA_ENGINE_AUTO);
+        const int sm_ver = (int)(sel->compute_major * 10u + sel->compute_minor);
+        const char *asm_override = getenv("KNG_CUDA_ASM_KERNEL");
+        if (asm_override && !asm_override[0]) asm_override = NULL;
+        const bool auto_allows_asm =
+            (sm_ver == 61 || sm_ver == 75 || sm_ver == 89 || sm_ver == 90 || sm_ver == 120);
+        const bool want_asm =
+            (engine_mode == KNG_CUDA_ENGINE_ASM) ||
+            (asm_override != NULL) ||
+            (engine_mode == KNG_CUDA_ENGINE_AUTO && auto_allows_asm);
+
+        if (want_asm) {
+            const bool pref_ada_smem3 =
+                is_m1 && !ctx->m1_warp_tiled_pts &&
+                ((sel->compute_major == 8u && sel->compute_minor == 9u) ||
+                 (sel->compute_major == 12u && sel->compute_minor == 0u && sel->sm_count <= 176u)) &&
+                (l2_bytes >= 64ULL * 1024ULL * 1024ULL) &&
+                (block_threads == 512u) && (est_min_blocks == 1u);
+            const char *pref_id = asm_override
+                ? asm_override
+                : (is_m1
+                    ? (pref_ada_smem3 ? "p140_m1_smem3"
+                       : (ctx->m1_warp_tiled_pts ? "p140_m1_tiled" : "p140_m1"))
+                    : ((sel->compute_major == 7u && sel->compute_minor == 5u && !layout_overridden)
+                        ? "p140_m2"
+                        : (ctx->use_m4_walk ? "p140_m4" : "p140_m2")));
+
+            const kng_cuda_asm_entry_t *cand = kng_cuda_asm_find_entry(sm_ver, pref_id);
+            if (!cand && !asm_override && is_m1 && strcmp(pref_id, "p140_m1") != 0 &&
+                engine_mode == KNG_CUDA_ENGINE_AUTO) {
+                cand = kng_cuda_asm_find_entry(sm_ver, "p140_m1");
+            }
+            if (cand) {
+                char asm_err[256] = { 0 };
+                if (kng_cuda_asm_load(ctx->device_index, sm_ver, cand->kernel_id,
+                                      &ctx->asm_walk, asm_err, sizeof(asm_err))) {
+                    if (cand->m_param == 1u) {
+                        layout_mode = KNG_LAYOUT_M1_LINEAR;
+                        ctx->use_m4_walk = false;
+                        ctx->m1_warp_tiled_pts = (strstr(cand->kernel_id, "tiled") != NULL);
+                    } else if (cand->m_param == 2u) {
+                        layout_mode = KNG_LAYOUT_M2_TILED_JLOG;
+                        ctx->use_m4_walk = false;
+                        ctx->m1_warp_tiled_pts = false;
+                    } else if (cand->m_param == 4u) {
+                        layout_mode = KNG_LAYOUT_M2_TILED_JLOG;
+                        ctx->use_m4_walk = true;
+                        ctx->m1_warp_tiled_pts = false;
+                    } else {
+                        fprintf(stderr,
+                                "[cuda] ERROR: unsupported pure-ASM m_param=%u for kernel='%s' (sm_%d)\n",
+                                cand->m_param, cand->kernel_id, sm_ver);
+                        goto fail;
+                    }
+                    ctx->use_asm_engine = true;
+                    ctx->layout_mode    = layout_mode;
+                    is_m1               = (layout_mode == KNG_LAYOUT_M1_LINEAR);
+                    block_threads       = cand->threads;
+                    ctx->block_threads  = block_threads;
+                    arch.block_threads  = block_threads;
+                    arch.blocks_per_sm  = (cand->min_blocks > 0u) ? cand->min_blocks : 1u;
+                    est_min_blocks      = arch.blocks_per_sm;
+                    if (asm_override) {
+                        arch.env_overridden = true;
+                    } else if (!arch.env_overridden) {
+                        /* Empirically confirmed Pure-ASM default b_th overrides */
+                        if (sel->compute_major == 6u && sel->compute_minor == 1u && is_m1) {
+                            arch.default_b_th = 2048u;
+                        } else if (sel->compute_major == 12u && sel->compute_minor == 0u &&
+                                   sel->sm_count <= 84u && is_m1 &&
+                                   strcmp(cand->kernel_id, "p140_m1_smem3") == 0) {
+                            arch.default_b_th = 12u;
+                        }
+                    }
+                } else if (engine_mode == KNG_CUDA_ENGINE_ASM || asm_override != NULL) {
+                    fprintf(stderr, "[cuda] ERROR: %s\n", asm_err);
+                    goto fail;
+                } else {
+                    fprintf(stderr, "[cuda] WARNING: %s; falling back to CUDA-CPP.\n", asm_err);
+                }
+            } else if (engine_mode == KNG_CUDA_ENGINE_ASM || asm_override != NULL) {
+                fprintf(stderr,
+                        "[cuda] ERROR: no embedded pure-ASM cubin for sm_%d kernel_id='%s' (embedded entries=%zu)\n",
+                        sm_ver, pref_id, KNG_CUDA_ASM_ENTRY_COUNT);
+                goto fail;
+            }
+        }
+    }
+
+    if (!ctx->use_asm_engine) {
         const bool cc_ge_61 = (sel->compute_major > 6u) ||
                               (sel->compute_major == 6u && sel->compute_minor >= 1u);
         const bool cc_ge_75 = (sel->compute_major > 7u) ||
@@ -7563,12 +7690,13 @@ static void *cuda_create(
         break;
     }
 
-    ctx->min_blocks_per_sm =
-        (((sel->compute_major >= 7u && block_threads <= 256u) ||
-          (sel->compute_major == 6u && sel->compute_minor >= 1u && is_m1 && block_threads == 128u)) &&
-         grid_blocks >= sel->sm_count * 2u) ? 2u : 1u;
+    ctx->min_blocks_per_sm = ctx->use_asm_engine
+        ? ((grid_blocks >= sel->sm_count * 2u && ctx->asm_walk.entry->min_blocks >= 2u) ? 2u : 1u)
+        : ((((sel->compute_major >= 7u && block_threads <= 256u) ||
+             (sel->compute_major == 6u && sel->compute_minor >= 1u && is_m1 && block_threads == 128u)) &&
+            grid_blocks >= sel->sm_count * 2u) ? 2u : 1u);
 
-    want_onchip = is_m1 && !ctx->m1_warp_tiled_pts && (async_consumer_sms == 0u) &&
+    want_onchip = !ctx->use_asm_engine && is_m1 && !ctx->m1_warp_tiled_pts && (async_consumer_sms == 0u) &&
         ((onchip_pin > 0u || smem_pref_slots > 0u || reg_pref_slots > 0u) ||
          (force_onchip && sel->compute_major >= 6u && (sel->compute_major > 6u || sel->compute_minor >= 1u)));
     if (want_onchip &&
@@ -7589,44 +7717,59 @@ static void *cuda_create(
     ctx->use_onchip_kernel  = want_onchip;
 
     /* Request max SMEM carveout on Turing+ when targeting >=2 concurrent blocks/SM (~45.7 KiB/block). */
-    if (ctx->min_blocks_per_sm >= 2u && !ctx->use_onchip_kernel) {
-        const void *walk_fn = is_m1
-            ? cuda_m1_kernel_ptr(block_threads, ctx->min_blocks_per_sm)
-            : cuda_m2_kernel_ptr(block_threads, ctx->min_blocks_per_sm, ctx->use_m4_walk);
-        (void)cudaFuncSetAttribute(
-            walk_fn,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
-    }
-    if (ctx->async_consumer_sms > 0u) {
-#if KNG_CUDA_EXPERIMENTAL_KERNELS
-        cudaError_t prep_err = (block_threads == 256u)
-            ? cuda_async_split_prepare_kernel<256u, 1u>()
-            : cuda_async_split_prepare_kernel<512u, 1u>();
-        CUDA_CHECK_PTR(prep_err);
-#endif
-    } else if (ctx->use_onchip_kernel) {
-        const void *onchip_fn = cuda_m1_onchip_kernel_ptr(
-            block_threads, ctx->min_blocks_per_sm, ctx->onchip_pin, ctx->smem_pref_slots, ctx->reg_pref_slots);
-        const size_t dyn_bytes = cuda_onchip_dyn_smem_bytes(
-            block_threads, ctx->smem_pref_slots);
-        if (onchip_fn) {
+    if (ctx->use_asm_engine) {
+        if (ctx->asm_walk.entry->smem_bytes > 0u || ctx->asm_walk.entry->min_blocks >= 2u) {
+            char smem_err[256] = { 0 };
+            if (!kng_cuda_asm_set_smem(&ctx->asm_walk, ctx->asm_walk.entry->smem_bytes, 100,
+                                       smem_err, sizeof(smem_err))) {
+                fprintf(stderr, "[cuda] ERROR: %s\n", smem_err);
+                goto fail;
+            }
+        }
+        kng_cuda_asm_print_banner(&ctx->asm_walk);
+    } else {
+        kng_cuda_cpp_print_banner();
+        if (ctx->min_blocks_per_sm >= 2u && !ctx->use_onchip_kernel) {
+            const void *walk_fn = is_m1
+                ? cuda_m1_kernel_ptr(block_threads, ctx->min_blocks_per_sm)
+                : cuda_m2_kernel_ptr(block_threads, ctx->min_blocks_per_sm, ctx->use_m4_walk);
             (void)cudaFuncSetAttribute(
-                onchip_fn,
+                walk_fn,
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 cudaSharedmemCarveoutMaxShared);
-            if (dyn_bytes > 0u) {
-                CUDA_CHECK_PTR(cudaFuncSetAttribute(
+        }
+        if (ctx->async_consumer_sms > 0u) {
+#if KNG_CUDA_EXPERIMENTAL_KERNELS
+            cudaError_t prep_err = (block_threads == 256u)
+                ? cuda_async_split_prepare_kernel<256u, 1u>()
+                : cuda_async_split_prepare_kernel<512u, 1u>();
+            CUDA_CHECK_PTR(prep_err);
+#endif
+        } else if (ctx->use_onchip_kernel) {
+            const void *onchip_fn = cuda_m1_onchip_kernel_ptr(
+                block_threads, ctx->min_blocks_per_sm, ctx->onchip_pin, ctx->smem_pref_slots, ctx->reg_pref_slots);
+            const size_t dyn_bytes = cuda_onchip_dyn_smem_bytes(
+                block_threads, ctx->smem_pref_slots);
+            if (onchip_fn) {
+                (void)cudaFuncSetAttribute(
                     onchip_fn,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    (int)dyn_bytes));
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                if (dyn_bytes > 0u) {
+                    CUDA_CHECK_PTR(cudaFuncSetAttribute(
+                        onchip_fn,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        (int)dyn_bytes));
+                }
             }
         }
     }
 
     {
         char extra_banner[96];
-        if (ctx->async_consumer_sms > 0u) {
+        if (ctx->use_asm_engine) {
+            snprintf(extra_banner, sizeof(extra_banner), " | asm=%s", ctx->asm_walk.entry->kernel_id);
+        } else if (ctx->async_consumer_sms > 0u) {
             snprintf(extra_banner, sizeof(extra_banner), " | async_cons_sms=%u", ctx->async_consumer_sms);
         } else if (ctx->use_onchip_kernel) {
             snprintf(extra_banner, sizeof(extra_banner), " | onchip_pin=%u smem_pref=%u reg_pref=%u",
@@ -8585,6 +8728,7 @@ static bool cuda_walk_slice(
     if (!ctx || steps_per_dispatch == 0u) return false;
 
     const bool use_async_split =
+        !ctx->use_asm_engine &&
         (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) &&
         (ctx->async_consumer_sms > 0u) &&
         (steps_per_dispatch >= 2u) &&
@@ -8592,6 +8736,7 @@ static bool cuda_walk_slice(
         (ctx->b_th >= 4u) && ((ctx->b_th & 1u) == 0u) &&
         (ctx->d_async_inv_slots != NULL) && (ctx->d_async_abort != NULL);
     const bool use_onchip =
+        !ctx->use_asm_engine &&
         (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) &&
         !use_async_split &&
         ctx->use_onchip_kernel;
@@ -8610,7 +8755,38 @@ static bool cuda_walk_slice(
     CudaWalkParams p = make_cuda_params(ctx, steps_per_dispatch, stage);
     CUDA_CHECK(cudaEventRecord(ctx->ev_start, ctx->stream));
     const bool two_blk = (ctx->min_blocks_per_sm >= 2u);
-    if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
+    if (ctx->use_asm_engine) {
+        char asm_err[256] = { 0 };
+        if (ctx->use_m4_walk && !ctx->pref_valid) {
+            launch_m4_pref_init(ctx, p);
+            p.pref_valid = 1u;
+        }
+        int launch_ok = 0;
+        if (ctx->asm_walk.entry->m_param == 1u) {
+            void *args[8] = {
+                &p, &ctx->d_lut, &ctx->d_w_pts, &ctx->d_w_meta,
+                &ctx->d_w_hot128, &ctx->d_w_shi32, &ctx->d_w_rare, &ctx->d_dp_out
+            };
+            launch_ok = kng_cuda_asm_launch(
+                &ctx->asm_walk, ctx->grid_blocks, ctx->asm_walk.entry->threads,
+                ctx->asm_walk.entry->smem_bytes, (void *)ctx->stream,
+                args, asm_err, sizeof(asm_err));
+        } else {
+            void *args[9] = {
+                &p, &ctx->d_lut, &ctx->d_w_pts, &ctx->d_w_meta,
+                &ctx->d_w_hot128, &ctx->d_w_hot64, &ctx->d_w_jlog64,
+                &ctx->d_w_rare, &ctx->d_dp_out
+            };
+            launch_ok = kng_cuda_asm_launch(
+                &ctx->asm_walk, ctx->grid_blocks, ctx->asm_walk.entry->threads,
+                ctx->asm_walk.entry->smem_bytes, (void *)ctx->stream,
+                args, asm_err, sizeof(asm_err));
+        }
+        if (!launch_ok) {
+            fprintf(stderr, "[cuda] ERROR: %s\n", asm_err);
+            return false;
+        }
+    } else if (ctx->layout_mode == KNG_LAYOUT_M1_LINEAR) {
         if (use_async_split) {
             launch_m1_async_split(ctx, p);
         } else if (use_onchip) {

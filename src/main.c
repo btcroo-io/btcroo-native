@@ -133,6 +133,7 @@ typedef struct {
     char                    checkpoint_dir[512];
     char                    receipts_path[512];
     char                    backend_name[32];
+    char                    cuda_engine[16];
     char                    device_name[128];
     char                    devices_spec[256];
     int32_t                 device_index;
@@ -186,6 +187,7 @@ static void print_usage(const char *prog) {
         "  --allow-battery       Allow running on laptop battery power\n"
         "  --ignore-fan-zero     Ignore 0-RPM fan fault (for water-cooled/passive GPUs; thermal cap stays active)\n"
         "  --backend <name>      Compute backend: auto (default) | cuda | metal | cpu | vulkan | hip\n"
+        "  --cuda-engine <mode>  CUDA kernel engine: auto (default) | asm | cuda (env KNG_CUDA_ENGINE)\n"
         "  --cpu                 Shorthand for --backend cpu (multi-threaded CPU Kangaroo)\n"
         "  --webui-bridge        Run local loopback HTTP/SSE bridge for btcroo.io web console\n"
         "  --bridge-port <port>  Loopback bridge port (default: %u, range 1024..65535)\n"
@@ -368,6 +370,14 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 strcmp(o->backend_name, "vulkan") != 0 &&
                 strcmp(o->backend_name, "hip") != 0) {
                 fprintf(stderr, "Unknown --backend \"%s\" (expected auto|cuda|metal|cpu|vulkan|hip)\n", o->backend_name);
+                return false;
+            }
+        } else if (strcmp(arg, "--cuda-engine") == 0 && i + 1 < argc) {
+            if (!copy_cli_str(o->cuda_engine, sizeof(o->cuda_engine), argv[++i], "--cuda-engine")) return false;
+            if (strcmp(o->cuda_engine, "auto") != 0 &&
+                strcmp(o->cuda_engine, "asm") != 0 &&
+                strcmp(o->cuda_engine, "cuda") != 0) {
+                fprintf(stderr, "Unknown --cuda-engine \"%s\" (expected auto|asm|cuda)\n", o->cuda_engine);
                 return false;
             }
         } else if (strcmp(arg, "--webui-bridge") == 0) {
@@ -1227,6 +1237,14 @@ int main(int argc, char **argv) {
     if (!parse_args(argc, argv, &opts)) {
         print_usage(argv[0]);
         return 2;
+    }
+
+    if (opts.cuda_engine[0]) {
+#if defined(_WIN32)
+        _putenv_s("KNG_CUDA_ENGINE", opts.cuda_engine);
+#else
+        (void)setenv("KNG_CUDA_ENGINE", opts.cuda_engine, 1);
+#endif
     }
 
     if (opts.cpu_threads > 0u) {
