@@ -1739,7 +1739,11 @@ static void *cpu_vt_create(
     ck_cpu_ctx_t *ctx = (ck_cpu_ctx_t *)calloc(1u, sizeof(ck_cpu_ctx_t));
     if (!ctx) return NULL;
 
+#if defined(_WIN32)
+    uint32_t nt = 1u;
+#else
     uint32_t nt = cpu_detect_threads();
+#endif
     uint32_t nw = (opts->num_walkers > 0u) ? opts->num_walkers : (nt * CK_CPU_BATCH * 1u);
     if (nw < 1u) nw = CK_CPU_BATCH;
 

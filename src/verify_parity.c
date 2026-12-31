@@ -4443,7 +4443,8 @@ static int test_webui_bridge_suite(void) {
     }
     wb_sock_close(sse_fd);
     if (!got_progress) {
-        fprintf(stderr, "[FAIL] Test 18: did not receive SSE event: progress\n");
+        fprintf(stderr, "[FAIL] Test 18: did not receive SSE event: progress (got %zu bytes: %.240s)\n",
+                sgot, sgot > 0u ? resp : "<empty>");
         WB_CLEANUP_SRV();
         return 1;
     }
