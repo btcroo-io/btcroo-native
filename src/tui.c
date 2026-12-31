@@ -1877,14 +1877,30 @@ static void tui_render_once(kng_tui_t *t, int *last_cols, int *last_rows) {
     free(logs_copy);
 
     if (flen > 0u) {
-        const char *pfx = resized ? "\x1b[2J\x1b[H" : "\x1b[H";
-        size_t plen = strlen(pfx);
-        if (plen + flen + sizeof(K_RESET) < t->write_cap) {
-            memcpy(t->write_buf, pfx, plen);
-            memcpy(t->write_buf + plen, t->frame_buf, flen);
-            memcpy(t->write_buf + plen + flen, K_RESET, sizeof(K_RESET) - 1u);
-            (void)tui_write_all(t, t->write_buf, plen + flen + sizeof(K_RESET) - 1u);
+        sb_t wb;
+        sb_init(&wb, t->write_buf, t->write_cap);
+        sb_append(&wb, "\x1b[?7l");
+        if (resized) {
+            sb_append(&wb, "\x1b[2J");
         }
+        int row_num = 1;
+        const char *p = t->frame_buf;
+        const char *end = t->frame_buf + flen;
+        while (p <= end) {
+            char pos_seq[24];
+            snprintf(pos_seq, sizeof(pos_seq), "\x1b[%d;1H", row_num++);
+            sb_append(&wb, pos_seq);
+            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            if (!nl) {
+                sb_append_n(&wb, p, (size_t)(end - p));
+                break;
+            }
+            sb_append_n(&wb, p, (size_t)(nl - p));
+            p = nl + 1;
+        }
+        sb_append(&wb, K_RESET);
+        sb_append(&wb, "\x1b[?7h");
+        (void)tui_write_all(t, wb.buf, wb.len);
     }
 }
 
