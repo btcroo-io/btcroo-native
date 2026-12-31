@@ -8,6 +8,7 @@
 #  endif
 #endif
 
+#include "kng_safety_nvml.h"
 #include "safety_watchdog.h"
 #include <ctype.h>
 #include <math.h>
@@ -24,6 +25,7 @@
 #else
 #  include <dirent.h>
 #  include <dlfcn.h>
+#  include <pthread.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -869,6 +871,43 @@ bool kng_watchdog_read_battery(void) {
 
 /* ==================== Live Read-Only Telemetry Poll ==================== */
 
+static void nvml_poll_device_metrics(
+    const kng_nvml_api_t *api,
+    nvmlDevice_t dev,
+    kng_telemetry_t *out_tel
+) {
+    if (!api || !dev || !out_tel) return;
+
+    unsigned int temp = 0;
+    if (api->get_temp_fn && api->get_temp_fn(dev, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS) {
+        out_tel->nvml_ok = true;
+        out_tel->temp_supported = true;
+        out_tel->temp_c = (int32_t)temp;
+    }
+
+    unsigned int fan = 0;
+    if (api->get_fan_fn && api->get_fan_fn(dev, &fan) == NVML_SUCCESS) {
+        out_tel->nvml_ok = true;
+        out_tel->fan_supported = true;
+        out_tel->fan_pct = (int32_t)fan;
+    }
+
+    unsigned int power = 0;
+    if (api->get_power_fn && api->get_power_fn(dev, &power) == NVML_SUCCESS) {
+        out_tel->nvml_ok = true;
+        out_tel->power_supported = true;
+        out_tel->power_mw = power;
+    }
+
+    nvmlUtilization_t util;
+    memset(&util, 0, sizeof(util));
+    if (api->get_util_fn && api->get_util_fn(dev, &util) == NVML_SUCCESS) {
+        out_tel->nvml_ok = true;
+        out_tel->util_supported = true;
+        out_tel->gpu_util_pct = util.gpu;
+    }
+}
+
 void kng_watchdog_poll_hw(kng_watchdog_t *wd, kng_telemetry_t *out_tel) {
     memset(out_tel, 0, sizeof(*out_tel));
     out_tel->on_battery = kng_watchdog_read_battery();
@@ -887,31 +926,7 @@ void kng_watchdog_poll_hw(kng_watchdog_t *wd, kng_telemetry_t *out_tel) {
             return;
         }
 
-        unsigned int temp = 0;
-        if (api->get_temp_fn && api->get_temp_fn(dev, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS) {
-            out_tel->nvml_ok = true;
-            out_tel->temp_supported = true;
-            out_tel->temp_c = (int32_t)temp;
-        }
-
-        unsigned int fan = 0;
-        if (api->get_fan_fn && api->get_fan_fn(dev, &fan) == NVML_SUCCESS) {
-            out_tel->fan_supported = true;
-            out_tel->fan_pct = (int32_t)fan;
-        }
-
-        unsigned int power = 0;
-        if (api->get_power_fn && api->get_power_fn(dev, &power) == NVML_SUCCESS) {
-            out_tel->power_supported = true;
-            out_tel->power_mw = power;
-        }
-
-        nvmlUtilization_t util;
-        memset(&util, 0, sizeof(util));
-        if (api->get_util_fn && api->get_util_fn(dev, &util) == NVML_SUCCESS) {
-            out_tel->util_supported = true;
-            out_tel->gpu_util_pct = util.gpu;
-        }
+        nvml_poll_device_metrics(api, dev, out_tel);
         return;
     }
 
@@ -1016,6 +1031,117 @@ void kng_watchdog_poll_hw(kng_watchdog_t *wd, kng_telemetry_t *out_tel) {
 #endif
 
     out_tel->nvml_ok = false;
+}
+
+/* ==================== Persistent Process-Wide Cached NVML Telemetry ==================== */
+
+#define KNG_CACHED_NVML_MAX_DEVICES 64u
+
+typedef struct {
+    int          device_idx;
+    char         pci_bus_id[32];
+    nvmlDevice_t dev;
+} kng_cached_nvml_entry_t;
+
+static struct {
+    bool                    init_attempted;
+    kng_nvml_api_t         *api;
+    size_t                  entry_count;
+    kng_cached_nvml_entry_t entries[KNG_CACHED_NVML_MAX_DEVICES];
+} g_cached_nvml;
+
+#if defined(_WIN32)
+static SRWLOCK g_cached_nvml_lock = SRWLOCK_INIT;
+static void cached_nvml_lock(void)   { AcquireSRWLockExclusive(&g_cached_nvml_lock); }
+static void cached_nvml_unlock(void) { ReleaseSRWLockExclusive(&g_cached_nvml_lock); }
+#else
+static pthread_mutex_t g_cached_nvml_lock = PTHREAD_MUTEX_INITIALIZER;
+static void cached_nvml_lock(void)   { pthread_mutex_lock(&g_cached_nvml_lock); }
+static void cached_nvml_unlock(void) { pthread_mutex_unlock(&g_cached_nvml_lock); }
+#endif
+
+static nvmlDevice_t cached_nvml_resolve_device_locked(int device_idx, const char *pci_norm) {
+    for (size_t i = 0u; i < g_cached_nvml.entry_count; ++i) {
+        if (g_cached_nvml.entries[i].device_idx == device_idx &&
+            strcmp(g_cached_nvml.entries[i].pci_bus_id, pci_norm) == 0) {
+            return g_cached_nvml.entries[i].dev;
+        }
+    }
+
+    kng_nvml_api_t *api = g_cached_nvml.api;
+    nvmlDevice_t dev = NULL;
+    nvmlReturn_t rc = -1;
+    const char *cvd = getenv("CUDA_VISIBLE_DEVICES");
+    bool cvd_set = (cvd != NULL && cvd[0] != '\0');
+
+    if (pci_norm[0] && api->by_pci_fn) {
+        rc = api->by_pci_fn(pci_norm, &dev);
+    }
+    if (rc != NVML_SUCCESS && !cvd_set && device_idx >= 0 && api->by_index_fn) {
+        rc = api->by_index_fn((unsigned int)device_idx, &dev);
+    }
+    if (rc != NVML_SUCCESS) {
+        dev = NULL;
+    }
+
+    if (g_cached_nvml.entry_count < KNG_CACHED_NVML_MAX_DEVICES) {
+        kng_cached_nvml_entry_t *ent = &g_cached_nvml.entries[g_cached_nvml.entry_count++];
+        ent->device_idx = device_idx;
+        snprintf(ent->pci_bus_id, sizeof(ent->pci_bus_id), "%s", pci_norm);
+        ent->dev = dev;
+    }
+    return dev;
+}
+
+bool kng_nvml_telemetry_poll_cached(
+    int device_idx,
+    const char *pci_bus_id,
+    kng_telemetry_t *out_tel
+) {
+    if (!out_tel) return false;
+    memset(out_tel, 0, sizeof(*out_tel));
+
+    char pci_norm[32];
+    pci_norm[0] = '\0';
+    if (pci_bus_id && pci_bus_id[0]) {
+        snprintf(pci_norm, sizeof(pci_norm), "%s", pci_bus_id);
+    }
+    if (wd_is_non_nvidia_host_managed(pci_norm)) {
+        return false;
+    }
+
+    cached_nvml_lock();
+    if (!g_cached_nvml.init_attempted) {
+        g_cached_nvml.init_attempted = true;
+        g_cached_nvml.api = nvml_try_load();
+    }
+    if (!g_cached_nvml.api) {
+        cached_nvml_unlock();
+        return false;
+    }
+
+    nvmlDevice_t dev = cached_nvml_resolve_device_locked(device_idx, pci_norm);
+    if (!dev) {
+        cached_nvml_unlock();
+        return false;
+    }
+
+    nvml_poll_device_metrics(g_cached_nvml.api, dev, out_tel);
+    cached_nvml_unlock();
+    return out_tel->nvml_ok;
+}
+
+void kng_nvml_telemetry_shutdown(void) {
+    cached_nvml_lock();
+    if (g_cached_nvml.api) {
+        if (g_cached_nvml.api->shutdown_fn) {
+            g_cached_nvml.api->shutdown_fn();
+        }
+        dyn_close(g_cached_nvml.api->lib_handle);
+        free(g_cached_nvml.api);
+    }
+    memset(&g_cached_nvml, 0, sizeof(g_cached_nvml));
+    cached_nvml_unlock();
 }
 
 /* ==================== Deterministic PI Thermal Governor ==================== */

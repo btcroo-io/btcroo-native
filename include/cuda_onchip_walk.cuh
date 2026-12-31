@@ -22,6 +22,10 @@
 #ifndef KNG_CUDA_ONCHIP_WALK_CUH
 #define KNG_CUDA_ONCHIP_WALK_CUH
 
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
+#endif
+
 static inline size_t cuda_onchip_dyn_smem_bytes(uint32_t block_threads, uint32_t smem_pref_slots) {
     return (size_t)smem_pref_slots * 2u * (size_t)block_threads * sizeof(uint4);
 }

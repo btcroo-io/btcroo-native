@@ -1,6 +1,10 @@
 #ifndef KNG_CUDA_ASYNC_SPLIT_CUH
 #define KNG_CUDA_ASYNC_SPLIT_CUH
 
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
+#endif
+
 /*
  * Breakthrough #3B: Persistent Single-Wave Producer/Consumer SM Split +
  * 1-Lane Consumer SafeGCD30 (`sm_80+`, targeted at `sm_86`/`sm_89`/`sm_120`).

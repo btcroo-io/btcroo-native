@@ -22,8 +22,16 @@
 #include <string.h>
 
 #if defined(_WIN32)
-#  define WIN32_LEAN_AND_MEAN
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
 #  include <windows.h>
+#  include <direct.h>
+#  include <io.h>
+#  include <process.h>
+#  include <sys/stat.h>
 static double bench_monotonic_ms(void) {
     static LARGE_INTEGER freq = {0};
     LARGE_INTEGER now;
@@ -4048,53 +4056,71 @@ static int test_glv6_engine_and_twist_rejection(void) {
     return 0;
 }
 
-#if !defined(_WIN32)
 typedef struct {
     kng_bridge_config_t cfg;
     int                 rc;
 } wb_test_srv_arg_t;
 
+#if defined(_WIN32)
+typedef SOCKET wb_sock_t;
+#  define WB_INVALID_SOCK INVALID_SOCKET
+static inline void wb_sock_close(wb_sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
+static unsigned __stdcall wb_test_srv_thread(void *arg) {
+    wb_test_srv_arg_t *a = (wb_test_srv_arg_t *)arg;
+    a->rc = kng_bridge_run(&a->cfg);
+    return 0u;
+}
+#else
+typedef int wb_sock_t;
+#  define WB_INVALID_SOCK (-1)
+static inline void wb_sock_close(wb_sock_t s) { if (s >= 0) close(s); }
 static void *wb_test_srv_thread(void *arg) {
     wb_test_srv_arg_t *a = (wb_test_srv_arg_t *)arg;
     a->rc = kng_bridge_run(&a->cfg);
     return NULL;
 }
+#endif
 
-static int wb_http_connect(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+static wb_sock_t wb_http_connect(uint16_t port) {
+    wb_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == WB_INVALID_SOCK) return WB_INVALID_SOCK;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
+    if (connect(fd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+        wb_sock_close(fd);
+        return WB_INVALID_SOCK;
     }
+#if defined(_WIN32)
+    DWORD tv_ms = 5000u;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, (int)sizeof(tv_ms));
+#else
     struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
     return fd;
 }
 
 static int wb_http_send_and_read(uint16_t port, const char *req, char *resp, size_t resp_cap) {
-    int fd = wb_http_connect(port);
-    if (fd < 0) return -1;
+    wb_sock_t fd = wb_http_connect(port);
+    if (fd == WB_INVALID_SOCK) return -1;
     size_t rlen = strlen(req);
     size_t sent = 0u;
     while (sent < rlen) {
-        ssize_t w = send(fd, req + sent, rlen - sent, 0);
-        if (w <= 0) { close(fd); return -1; }
+        int w = (int)send(fd, req + sent, (int)(rlen - sent), 0);
+        if (w <= 0) { wb_sock_close(fd); return -1; }
         sent += (size_t)w;
     }
     size_t got = 0u;
     while (got + 1u < resp_cap) {
-        ssize_t r = recv(fd, resp + got, resp_cap - 1u - got, 0);
+        int r = (int)recv(fd, resp + got, (int)(resp_cap - 1u - got), 0);
         if (r <= 0) break;
         got += (size_t)r;
     }
     resp[got] = '\0';
-    close(fd);
+    wb_sock_close(fd);
     int code = 0;
     (void)sscanf(resp, "HTTP/1.1 %d", &code);
     return code;
@@ -4113,7 +4139,6 @@ static int wb_extract_json_str(const char *src, const char *key, char *out, size
     out[i] = '\0';
     return (*p == '"') ? 1 : 0;
 }
-#endif
 
 static int test_webui_bridge_suite(void) {
     /* 1. Constant-time token validation */
@@ -4254,13 +4279,47 @@ static int test_webui_bridge_suite(void) {
     free(s_meta);
     kng_free_tables(&tbl);
 
-#if !defined(_WIN32)
     /* 4. Live ephemeral-port loopback HTTP + SSE + Dead-Man auto-stop */
+#if defined(_WIN32)
+    WSADATA wb_wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wb_wsa) != 0) {
+        fprintf(stderr, "[FAIL] Test 18: WSAStartup failed\n");
+        return 1;
+    }
+    char temp_base[MAX_PATH];
+    DWORD tlen = GetTempPathA((DWORD)sizeof(temp_base), temp_base);
+    if (tlen == 0u || tlen >= sizeof(temp_base) - 32u) {
+        fprintf(stderr, "[FAIL] Test 18: GetTempPathA failed\n");
+        WSACleanup();
+        return 1;
+    }
+    char dir_tmpl[MAX_PATH + 48];
+    snprintf(dir_tmpl, sizeof(dir_tmpl), "%skng_wb_%lu_%llu",
+             temp_base, (unsigned long)GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    if (_mkdir(dir_tmpl) != 0) {
+        fprintf(stderr, "[FAIL] Test 18: _mkdir failed\n");
+        WSACleanup();
+        return 1;
+    }
+#  define WB_CLEANUP_SRV() do { \
+        stop_flag = 1; \
+        if (srv_th != NULL) { (void)WaitForSingleObject(srv_th, INFINITE); CloseHandle(srv_th); srv_th = NULL; } \
+        (void)_rmdir(dir_tmpl); \
+        WSACleanup(); \
+    } while (0)
+#else
     char dir_tmpl[] = "/tmp/kng_wb_XXXXXX";
     if (!mkdtemp(dir_tmpl)) {
         fprintf(stderr, "[FAIL] Test 18: mkdtemp failed\n");
         return 1;
     }
+#  define WB_CLEANUP_SRV() do { \
+        stop_flag = 1; \
+        pthread_join(srv_th, NULL); \
+        (void)rmdir(dir_tmpl); \
+    } while (0)
+#endif
     volatile int stop_flag = 0;
     uint16_t bound_port = 0u;
     wb_test_srv_arg_t sarg;
@@ -4275,20 +4334,28 @@ static int test_webui_bridge_suite(void) {
     sarg.cfg.out_bound_port = &bound_port;
     sarg.cfg.stop_flag = &stop_flag;
 
+#if defined(_WIN32)
+    HANDLE srv_th = (HANDLE)_beginthreadex(NULL, 0u, wb_test_srv_thread, &sarg, 0u, NULL);
+    if (srv_th == NULL) {
+        fprintf(stderr, "[FAIL] Test 18: _beginthreadex failed\n");
+        (void)_rmdir(dir_tmpl);
+        WSACleanup();
+        return 1;
+    }
+#else
     pthread_t srv_th;
     if (pthread_create(&srv_th, NULL, wb_test_srv_thread, &sarg) != 0) {
         fprintf(stderr, "[FAIL] Test 18: pthread_create failed\n");
         rmdir(dir_tmpl);
         return 1;
     }
+#endif
     for (int i = 0; i < 100 && bound_port == 0u; ++i) {
         kng_sleep_ms(10u);
     }
     if (bound_port == 0u) {
         fprintf(stderr, "[FAIL] Test 18: bridge failed to bind ephemeral port\n");
-        stop_flag = 1;
-        pthread_join(srv_th, NULL);
-        rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
 
@@ -4299,7 +4366,7 @@ static int test_webui_bridge_suite(void) {
              (unsigned)bound_port);
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 401) {
         fprintf(stderr, "[FAIL] Test 18: expected 401 on unauthenticated GET /v1/status\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* 403 spoofed Host */
@@ -4308,7 +4375,7 @@ static int test_webui_bridge_suite(void) {
              (unsigned)bound_port, tok_lo);
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 403) {
         fprintf(stderr, "[FAIL] Test 18: expected 403 on spoofed Host\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* 204 OPTIONS with PNA header */
@@ -4318,7 +4385,7 @@ static int test_webui_bridge_suite(void) {
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 204 ||
         !strstr(resp, "Access-Control-Allow-Private-Network: true")) {
         fprintf(stderr, "[FAIL] Test 18: expected 204 + PNA header on OPTIONS\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* 200 authenticated status */
@@ -4328,7 +4395,7 @@ static int test_webui_bridge_suite(void) {
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200 ||
         !strstr(resp, "\"version\":\"" KNG_NATIVE_CLIENT_VERSION "\"")) {
         fprintf(stderr, "[FAIL] Test 18: expected 200 + version %s on GET /v1/status\n", KNG_NATIVE_CLIENT_VERSION);
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* POST /v1/session/start */
@@ -4340,32 +4407,32 @@ static int test_webui_bridge_suite(void) {
              (unsigned)bound_port, tok_lo, strlen(start_body), start_body);
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200) {
         fprintf(stderr, "[FAIL] Test 18: POST /v1/session/start failed\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     char sid[64] = "";
     if (!wb_extract_json_str(resp, "sessionId", sid, sizeof(sid))) {
         fprintf(stderr, "[FAIL] Test 18: missing sessionId in start response\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* Open SSE, read event: progress, close without /stop */
-    int sse_fd = wb_http_connect(bound_port);
-    if (sse_fd < 0) {
+    wb_sock_t sse_fd = wb_http_connect(bound_port);
+    if (sse_fd == WB_INVALID_SOCK) {
         fprintf(stderr, "[FAIL] Test 18: SSE connect failed\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     snprintf(req, sizeof(req),
              "GET /v1/events?sessionId=%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://btcroo.io\r\n"
              "X-BtcRoo-Bridge-Token: %s\r\n\r\n",
              sid, (unsigned)bound_port, tok_lo);
-    (void)send(sse_fd, req, strlen(req), 0);
+    (void)send(sse_fd, req, (int)strlen(req), 0);
     size_t sgot = 0u;
     bool got_progress = false;
-    uint64_t deadline = bench_monotonic_ms() + 3000.0;
-    while (sgot + 1u < sizeof(resp) && (double)bench_monotonic_ms() < (double)deadline) {
-        ssize_t r = recv(sse_fd, resp + sgot, sizeof(resp) - 1u - sgot, 0);
+    double deadline = bench_monotonic_ms() + 3000.0;
+    while (sgot + 1u < sizeof(resp) && bench_monotonic_ms() < deadline) {
+        int r = (int)recv(sse_fd, resp + sgot, (int)(sizeof(resp) - 1u - sgot), 0);
         if (r <= 0) break;
         sgot += (size_t)r;
         resp[sgot] = '\0';
@@ -4374,10 +4441,10 @@ static int test_webui_bridge_suite(void) {
             break;
         }
     }
-    close(sse_fd);
+    wb_sock_close(sse_fd);
     if (!got_progress) {
         fprintf(stderr, "[FAIL] Test 18: did not receive SSE event: progress\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     /* Wait past deadman_timeout_ms (350ms) and confirm auto-stop + checkpoint file */
@@ -4388,23 +4455,31 @@ static int test_webui_bridge_suite(void) {
     if (wb_http_send_and_read(bound_port, req, resp, sizeof(resp)) != 200 ||
         !strstr(resp, "\"running\":false")) {
         fprintf(stderr, "[FAIL] Test 18: dead-man auto-stop did not stop session\n");
-        stop_flag = 1; pthread_join(srv_th, NULL); rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
-    char ckpt_check[256];
+    char ckpt_check[512];
+#if defined(_WIN32)
+    snprintf(ckpt_check, sizeof(ckpt_check), "%s\\bridge_ckpt_%s.bin", dir_tmpl, KNG_EPOCH);
+    struct _stat st;
+    if (_stat(ckpt_check, &st) != 0) {
+        fprintf(stderr, "[FAIL] Test 18: expected checkpoint file %s after dead-man stop\n", ckpt_check);
+        WB_CLEANUP_SRV();
+        return 1;
+    }
+    (void)_unlink(ckpt_check);
+#else
     snprintf(ckpt_check, sizeof(ckpt_check), "%s/bridge_ckpt_%s.bin", dir_tmpl, KNG_EPOCH);
     struct stat st;
     if (stat(ckpt_check, &st) != 0) {
         fprintf(stderr, "[FAIL] Test 18: expected checkpoint file %s after dead-man stop\n", ckpt_check);
-        stop_flag = 1; pthread_join(srv_th, NULL);
-        (void)rmdir(dir_tmpl);
+        WB_CLEANUP_SRV();
         return 1;
     }
     (void)unlink(ckpt_check);
-    stop_flag = 1;
-    pthread_join(srv_th, NULL);
-    (void)rmdir(dir_tmpl);
 #endif
+    WB_CLEANUP_SRV();
+#undef WB_CLEANUP_SRV
 
     printf("[PASS] Test 18: WebUI Loopback Bridge (CT token + Host/Origin/PNA + Wormhole V2 trail round-trip + HTTP/SSE + dead-man auto-stop)\n");
     return 0;

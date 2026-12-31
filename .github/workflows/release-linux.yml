@@ -1,4 +1,4 @@
-name: Release Linux CUDA Fatbin
+name: Release Native Solvers (Linux, Windows, macOS)
 
 on:
   push:
@@ -72,9 +72,44 @@ jobs:
           name: btcroo-native-macos-arm64
           path: dist/btcroo-native-v*-macos-arm64.tar.gz
 
+  build-windows-x86_64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CUDA Toolkit 12.8.1
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.8.1"
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build, verify, and package Windows x86_64 CUDA release
+        run: |
+          .\scripts\build_release_windows.ps1
+
+      - name: Upload Windows x86_64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: btcroo-native-windows-x86_64
+          path: dist/btcroo-native-v*-windows-x86_64.zip
+          if-no-files-found: error
+
   publish-release:
-    needs: [build-linux-x86_64, build-macos-arm64]
-    if: always() && needs.build-linux-x86_64.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-x86_64, build-windows-x86_64, build-macos-arm64]
+    if: always() && needs.build-linux-x86_64.result == 'success' && needs.build-windows-x86_64.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,6 +118,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: btcroo-native-linux-x86_64
+          path: release-dist
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: btcroo-native-windows-x86_64
           path: release-dist
 
       - name: Download macOS artifact (if available)
@@ -97,7 +138,13 @@ jobs:
         run: |
           set -euo pipefail
           cd release-dist
-          sha256sum btcroo-native-v*-*.tar.gz > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(btcroo-native-v*-*.tar.gz btcroo-native-v*-*.zip)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release archives found in release-dist" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -106,6 +153,7 @@ jobs:
         with:
           files: |
             release-dist/btcroo-native-v*-*.tar.gz
+            release-dist/btcroo-native-v*-*.zip
             release-dist/SHA256SUMS.txt
           generate_release_notes: true
 

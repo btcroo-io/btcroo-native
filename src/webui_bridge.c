@@ -21,81 +21,120 @@
 #include <string.h>
 
 #if defined(_WIN32)
-
-bool kng_bridge_ct_token_eq(const char *expected_64hex, const char *provided) {
-    (void)expected_64hex;
-    (void)provided;
-    return false;
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#  include <direct.h>
+#  include <io.h>
+#  include <process.h>
+#  include <shellapi.h>
+#  include <sys/stat.h>
+#  ifndef __MINGW32__
+     /* SystemFunction036 (RtlGenRandom) exported by advapi32.dll */
+     BOOLEAN NTAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
+#  endif
+typedef SOCKET br_sock_t;
+#  define BR_INVALID_SOCK INVALID_SOCKET
+#  define br_sock_valid(s) ((s) != INVALID_SOCKET)
+static inline void br_sock_close(br_sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
+static inline bool br_sock_is_eintr(void) { return WSAGetLastError() == WSAEINTR; }
+static inline bool br_sock_is_wouldblock(void) {
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINTR;
 }
-
-bool kng_bridge_validate_host(const char *host_hdr, uint16_t bound_port) {
-    (void)host_hdr;
-    (void)bound_port;
-    return false;
-}
-
-bool kng_bridge_validate_origin(const char *origin_hdr, bool allow_dev_origin, bool require_origin) {
-    (void)origin_hdr;
-    (void)allow_dev_origin;
-    (void)require_origin;
-    return false;
-}
-
-size_t kng_bridge_seed_trails(
-    const kng_tables_t *tables,
-    const kng_puzzle_config_t *puzzle,
-    const kng_bridge_trail_t *trails,
-    size_t trail_count,
-    uint64_t rng_seed,
-    uint32_t *out_pts_words,
-    uint32_t *out_meta_words
-) {
-    (void)tables; (void)puzzle; (void)trails; (void)trail_count;
-    (void)rng_seed; (void)out_pts_words; (void)out_meta_words;
-    return 0u;
-}
-
-size_t kng_bridge_export_trails(
-    const kng_tables_t *tables,
-    const kng_puzzle_config_t *puzzle,
-    const uint32_t *meta_words,
-    uint32_t walker_count,
-    kng_bridge_trail_t *out_trails,
-    size_t max_out
-) {
-    (void)tables; (void)puzzle; (void)meta_words; (void)walker_count;
-    (void)out_trails; (void)max_out;
-    return 0u;
-}
-
-int kng_bridge_run(const kng_bridge_config_t *cfg) {
-    (void)cfg;
-    fprintf(stderr, "[btcroo-bridge] WebUI bridge is currently supported on macOS and Linux.\n");
-    return 1;
-}
-
+typedef SRWLOCK br_mutex_t;
+static inline void br_mutex_init(br_mutex_t *m)    { InitializeSRWLock(m); }
+static inline void br_mutex_destroy(br_mutex_t *m) { (void)m; }
+static inline void br_mutex_lock(br_mutex_t *m)    { AcquireSRWLockExclusive(m); }
+static inline void br_mutex_unlock(br_mutex_t *m)  { ReleaseSRWLockExclusive(m); }
+typedef HANDLE br_thread_t;
+#  define BR_THREAD_RET unsigned __stdcall
+#  define BR_THREAD_RET_VAL 0u
 #else /* POSIX (macOS & Linux) */
-
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <pthread.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
-
+#  include <arpa/inet.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <netinet/tcp.h>
+#  include <poll.h>
+#  include <pthread.h>
+#  include <signal.h>
+#  include <spawn.h>
+#  include <sys/socket.h>
+#  include <sys/stat.h>
+#  include <sys/time.h>
+#  include <sys/types.h>
+#  include <time.h>
+#  include <unistd.h>
 extern char **environ;
-
-#ifndef MSG_NOSIGNAL
-#  define MSG_NOSIGNAL 0
+#  ifndef MSG_NOSIGNAL
+#    define MSG_NOSIGNAL 0
+#  endif
+typedef int br_sock_t;
+#  define BR_INVALID_SOCK (-1)
+#  define br_sock_valid(s) ((s) >= 0)
+static inline void br_sock_close(br_sock_t s) { if (s >= 0) close(s); }
+static inline bool br_sock_is_eintr(void) { return errno == EINTR; }
+static inline bool br_sock_is_wouldblock(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+typedef pthread_mutex_t br_mutex_t;
+static inline void br_mutex_init(br_mutex_t *m)    { pthread_mutex_init(m, NULL); }
+static inline void br_mutex_destroy(br_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void br_mutex_lock(br_mutex_t *m)    { pthread_mutex_lock(m); }
+static inline void br_mutex_unlock(br_mutex_t *m)  { pthread_mutex_unlock(m); }
+typedef pthread_t br_thread_t;
+#  define BR_THREAD_RET void *
+#  define BR_THREAD_RET_VAL NULL
 #endif
+
+static inline void br_sock_set_timeouts(br_sock_t s, uint32_t rcv_ms, uint32_t snd_ms) {
+#if defined(_WIN32)
+    if (rcv_ms > 0u) {
+        DWORD tv = (DWORD)rcv_ms;
+        (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
+    }
+    if (snd_ms > 0u) {
+        DWORD tv = (DWORD)snd_ms;
+        (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
+    }
+#else
+    if (rcv_ms > 0u) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)(rcv_ms / 1000u);
+        tv.tv_usec = (suseconds_t)((rcv_ms % 1000u) * 1000u);
+        (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    if (snd_ms > 0u) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)(snd_ms / 1000u);
+        tv.tv_usec = (suseconds_t)((snd_ms % 1000u) * 1000u);
+        (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+#endif
+}
+
+static inline void br_sock_set_int_opt(br_sock_t s, int level, int optname, int val) {
+#if defined(_WIN32)
+    (void)setsockopt(s, level, optname, (const char *)&val, (int)sizeof(val));
+#else
+    (void)setsockopt(s, level, optname, &val, sizeof(val));
+#endif
+}
+
+static inline int br_recv_chunk(br_sock_t fd, char *buf, size_t cap, int flags) {
+#if defined(_WIN32)
+    int n = (cap > (size_t)INT_MAX) ? INT_MAX : (int)cap;
+    return recv(fd, buf, n, flags);
+#else
+    ssize_t r = recv(fd, buf, cap, flags);
+    if (r < 0) return -1;
+    return (r > (ssize_t)INT_MAX) ? INT_MAX : (int)r;
+#endif
+}
 
 #define KNG_BRIDGE_MAX_HEADER_BYTES  16384u
 #define KNG_BRIDGE_MAX_PENDING_DPS   512u
@@ -228,6 +267,10 @@ static bool br_species_valid(int32_t sp) {
 }
 
 static bool br_read_urandom(uint8_t *out, size_t n) {
+#if defined(_WIN32)
+    if (n == 0u) return true;
+    return SystemFunction036(out, (ULONG)n) != FALSE;
+#else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) return false;
     size_t got = 0u;
@@ -246,6 +289,7 @@ static bool br_read_urandom(uint8_t *out, size_t n) {
     }
     close(fd);
     return true;
+#endif
 }
 
 static void br_bytes_to_hex_lower(const uint8_t *in, size_t n, char *out) {
@@ -473,15 +517,34 @@ static bool br_resolve_state_dir(const kng_bridge_config_t *cfg, char *out_dir, 
         int n = snprintf(out_dir, cap, "%s", dir);
         if (n <= 0 || (size_t)n >= cap) return false;
     } else {
+#if defined(_WIN32)
+        const char *home = getenv("USERPROFILE");
+        if (home && home[0]) {
+            int n = snprintf(out_dir, cap, "%s\\.btcroo", home);
+            if (n <= 0 || (size_t)n >= cap) return false;
+        } else {
+            const char *app = getenv("LOCALAPPDATA");
+            if (!app || !app[0]) return false;
+            int n = snprintf(out_dir, cap, "%s\\btcroo", app);
+            if (n <= 0 || (size_t)n >= cap) return false;
+        }
+#else
         const char *home = getenv("HOME");
         if (!home || !home[0]) return false;
         int n = snprintf(out_dir, cap, "%s/.btcroo", home);
         if (n <= 0 || (size_t)n >= cap) return false;
+#endif
     }
+#if defined(_WIN32)
+    if (_mkdir(out_dir) != 0 && errno != EEXIST) {
+        return false;
+    }
+#else
     if (mkdir(out_dir, 0700) != 0 && errno != EEXIST) {
         return false;
     }
     (void)chmod(out_dir, 0700);
+#endif
     return true;
 }
 
@@ -500,9 +563,59 @@ static bool br_load_or_create_token(
     }
 
     char token_path[512];
+#if defined(_WIN32)
+    int pn = snprintf(token_path, sizeof(token_path), "%s\\bridge_token", state_dir);
+#else
     int pn = snprintf(token_path, sizeof(token_path), "%s/bridge_token", state_dir);
+#endif
     if (pn <= 0 || (size_t)pn >= sizeof(token_path)) return false;
 
+#if defined(_WIN32)
+    FILE *rfp = fopen(token_path, "rb");
+    if (rfp) {
+        char buf[128];
+        size_t r = fread(buf, 1u, sizeof(buf) - 1u, rfp);
+        fclose(rfp);
+        if (r >= KNG_BRIDGE_TOKEN_HEX_LEN) {
+            size_t len = r;
+            while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r' ||
+                                buf[len - 1u] == ' ' || buf[len - 1u] == '\t')) {
+                len--;
+            }
+            buf[len] = '\0';
+            if (len == KNG_BRIDGE_TOKEN_HEX_LEN && br_is_valid_64hex(buf)) {
+                for (size_t i = 0u; i < KNG_BRIDGE_TOKEN_HEX_LEN; ++i) {
+                    out_token[i] = (char)tolower((unsigned char)buf[i]);
+                }
+                out_token[KNG_BRIDGE_TOKEN_HEX_LEN] = '\0';
+                return true;
+            }
+        }
+    }
+
+    uint8_t raw[KNG_BRIDGE_TOKEN_BYTES];
+    if (!br_read_urandom(raw, sizeof(raw))) return false;
+    br_bytes_to_hex_lower(raw, sizeof(raw), out_token);
+
+    char tmp_path[560];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s\\bridge_token.tmp.%lu",
+                      state_dir, (unsigned long)GetCurrentProcessId());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return false;
+
+    FILE *wfp = fopen(tmp_path, "wb");
+    if (!wfp) return false;
+    char token_buf[KNG_BRIDGE_TOKEN_HEX_LEN + 2u];
+    memcpy(token_buf, out_token, KNG_BRIDGE_TOKEN_HEX_LEN);
+    token_buf[KNG_BRIDGE_TOKEN_HEX_LEN] = '\n';
+    size_t total = KNG_BRIDGE_TOKEN_HEX_LEN + 1u;
+    bool wok = (fwrite(token_buf, 1u, total, wfp) == total) && (fflush(wfp) == 0);
+    if (fclose(wfp) != 0) wok = false;
+    if (!wok || !MoveFileExA(tmp_path, token_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)_unlink(tmp_path);
+        return false;
+    }
+    return true;
+#else
     int fd = open(token_path, O_RDONLY);
     if (fd >= 0) {
         struct stat st;
@@ -570,17 +683,27 @@ static bool br_load_or_create_token(
         return false;
     }
     return true;
+#endif
 }
 
 static void br_spawn_browser(const char *url) {
-#if defined(__APPLE__)
-    const char *opener = "open";
+    if (!url || (strncmp(url, "https://", 8u) != 0 &&
+                 strncmp(url, "http://127.0.0.1:", 17u) != 0 &&
+                 strncmp(url, "http://localhost:", 17u) != 0)) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
 #else
+#  if defined(__APPLE__)
+    const char *opener = "open";
+#  else
     const char *opener = "xdg-open";
-#endif
+#  endif
     char *const argv[] = { (char *)opener, (char *)url, NULL };
     pid_t pid = 0;
     (void)posix_spawnp(&pid, opener, NULL, NULL, argv, environ);
+#endif
 }
 
 /* ============================================================================
@@ -826,13 +949,13 @@ typedef struct {
     int                  num_devices;
     uint32_t             recommended_walkers;
 
-    pthread_mutex_t      mu;
-    pthread_mutex_t      gpu_mu;
+    br_mutex_t           mu;
+    br_mutex_t           gpu_mu;
 
     bool                 session_active;
     bool                 thread_joined;
     bool                 session_stop_req;
-    pthread_t            compute_thread;
+    br_thread_t          compute_thread;
 
     char                 session_id[33];
     char                 owner_norm[128];
@@ -861,15 +984,26 @@ typedef struct {
     kng_dp_record_t      pending_micro[KNG_BRIDGE_MAX_PENDING_DPS];
     size_t               pending_micro_count;
 
-    int                  sse_fd;
+    br_sock_t            sse_fd;
     uint64_t             last_sse_alive_ms;
     uint64_t             last_sse_flush_ms;
     uint64_t             last_sse_ping_ms;
 } br_server_t;
 
-static bool br_send_all(int fd, const char *data, size_t len) {
+static bool br_send_all(br_sock_t fd, const char *data, size_t len) {
     size_t off = 0u;
     while (off < len) {
+#if defined(_WIN32)
+        size_t rem = len - off;
+        int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+        int s = send(fd, data + off, chunk, 0);
+        if (s == SOCKET_ERROR) {
+            if (br_sock_is_eintr()) continue;
+            return false;
+        }
+        if (s == 0) return false;
+        off += (size_t)s;
+#else
         ssize_t s = send(fd, data + off, len - off, MSG_NOSIGNAL);
         if (s < 0) {
             if (errno == EINTR) continue;
@@ -877,6 +1011,7 @@ static bool br_send_all(int fd, const char *data, size_t len) {
         }
         if (s == 0) return false;
         off += (size_t)s;
+#endif
     }
     return true;
 }
@@ -968,14 +1103,39 @@ static bool br_save_checkpoint_locked(br_server_t *srv) {
 }
 
 static void br_sse_close_locked(br_server_t *srv) {
-    if (srv->sse_fd >= 0) {
-        close(srv->sse_fd);
-        srv->sse_fd = -1;
+    if (br_sock_valid(srv->sse_fd)) {
+        br_sock_close(srv->sse_fd);
+        srv->sse_fd = BR_INVALID_SOCK;
     }
 }
 
 static bool br_sse_check_alive_locked(br_server_t *srv) {
-    if (srv->sse_fd < 0) return false;
+    if (!br_sock_valid(srv->sse_fd)) return false;
+#if defined(_WIN32)
+    WSAPOLLFD pfd;
+    pfd.fd = srv->sse_fd;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    int pr = WSAPoll(&pfd, 1u, 0);
+    if (pr < 0) {
+        br_sse_close_locked(srv);
+        return false;
+    }
+    if (pr == 0) return true;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        br_sse_close_locked(srv);
+        return false;
+    }
+    if (pfd.revents & POLLRDNORM) {
+        char byte = 0;
+        int r = recv(srv->sse_fd, &byte, 1, MSG_PEEK);
+        if (r == 0 || (r == SOCKET_ERROR && !br_sock_is_wouldblock())) {
+            br_sse_close_locked(srv);
+            return false;
+        }
+    }
+    return true;
+#else
     char byte = 0;
     ssize_t r = recv(srv->sse_fd, &byte, 1u, MSG_PEEK | MSG_DONTWAIT);
     if (r == 0) {
@@ -987,6 +1147,7 @@ static bool br_sse_check_alive_locked(br_server_t *srv) {
         return false;
     }
     return true;
+#endif
 }
 
 static void br_flush_sse_locked(br_server_t *srv, uint64_t now_ms, bool force_flush) {
@@ -1035,7 +1196,7 @@ static bool br_external_stop_requested(const br_server_t *srv) {
     return srv->cfg.stop_flag && (*srv->cfg.stop_flag != 0);
 }
 
-static void *br_compute_main(void *arg) {
+static BR_THREAD_RET br_compute_main(void *arg) {
     br_server_t *srv = (br_server_t *)arg;
     const kng_gpu_vtable_t *vt = srv->cfg.vt;
     uint32_t steps_per_dispatch = 8u;
@@ -1048,10 +1209,10 @@ static void *br_compute_main(void *arg) {
     if (!dps_buf || !micro_buf) {
         free(dps_buf);
         free(micro_buf);
-        pthread_mutex_lock(&srv->mu);
+        br_mutex_lock(&srv->mu);
         srv->session_active = false;
-        pthread_mutex_unlock(&srv->mu);
-        return NULL;
+        br_mutex_unlock(&srv->mu);
+        return BR_THREAD_RET_VAL;
     }
 
     bool deadman_triggered = false;
@@ -1062,9 +1223,9 @@ static void *br_compute_main(void *arg) {
 
     for (;;) {
         uint64_t now_ms = kng_monotonic_ms();
-        pthread_mutex_lock(&srv->mu);
+        br_mutex_lock(&srv->mu);
         if (srv->session_stop_req || br_external_stop_requested(srv)) {
-            pthread_mutex_unlock(&srv->mu);
+            br_mutex_unlock(&srv->mu);
             break;
         }
         bool alive = br_sse_check_alive_locked(srv);
@@ -1074,33 +1235,33 @@ static void *br_compute_main(void *arg) {
                    (now_ms - srv->last_sse_alive_ms) >= (uint64_t)deadman_ms) {
             deadman_triggered = true;
             srv->session_stop_req = true;
-            pthread_mutex_unlock(&srv->mu);
+            br_mutex_unlock(&srv->mu);
             break;
         }
         double duty = srv->duty;
         double target_slice_ms = srv->target_slice_ms;
         void *ctx = srv->gpu_ctx;
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
 
         if (!ctx) break;
 
         kng_dispatch_stats_t stats;
         memset(&stats, 0, sizeof(stats));
         uint64_t t0 = kng_monotonic_ms();
-        pthread_mutex_lock(&srv->gpu_mu);
+        br_mutex_lock(&srv->gpu_mu);
         bool ok = vt->walk_slice(ctx, steps_per_dispatch, 0u,
                                  dps_buf, KNG_FULL_DP_RING_CAP,
                                  micro_buf, KNG_MICRO_DP_RING_CAP,
                                  &stats);
-        pthread_mutex_unlock(&srv->gpu_mu);
+        br_mutex_unlock(&srv->gpu_mu);
         uint64_t t1 = kng_monotonic_ms();
 
         if (!ok) {
-            pthread_mutex_lock(&srv->mu);
+            br_mutex_lock(&srv->mu);
             srv->session_stop_req = true;
             srv->session_active = false;
             br_sse_close_locked(srv);
-            pthread_mutex_unlock(&srv->mu);
+            br_mutex_unlock(&srv->mu);
             break;
         }
 
@@ -1139,7 +1300,7 @@ static void *br_compute_main(void *arg) {
         uint64_t win_dt = (post_sleep_ms > rate_win_start_ms) ? (post_sleep_ms - rate_win_start_ms) : 1ULL;
         double win_ops = ((double)rate_win_steps * 1000.0) / (double)win_dt;
 
-        pthread_mutex_lock(&srv->mu);
+        br_mutex_lock(&srv->mu);
         srv->total_steps += step_sum;
         srv->total_dps += stats.dp_count;
         srv->total_micro_dps += stats.micro_dp_count;
@@ -1158,7 +1319,7 @@ static void *br_compute_main(void *arg) {
             srv->pending_micro[srv->pending_micro_count++] = micro_buf[i];
         }
         br_flush_sse_locked(srv, post_sleep_ms, stats.dp_count > 0u);
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
 
         if (win_dt >= 500ULL) {
             rate_win_steps /= 2ULL;
@@ -1167,31 +1328,32 @@ static void *br_compute_main(void *arg) {
     }
 
     if (deadman_triggered) {
-        pthread_mutex_lock(&srv->gpu_mu);
-        pthread_mutex_lock(&srv->mu);
+        br_mutex_lock(&srv->gpu_mu);
+        br_mutex_lock(&srv->mu);
         (void)br_save_checkpoint_locked(srv);
         br_sse_close_locked(srv);
         void *ctx = srv->gpu_ctx;
         srv->gpu_ctx = NULL;
         srv->session_active = false;
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
         if (ctx) vt->destroy(ctx);
-        pthread_mutex_unlock(&srv->gpu_mu);
+        br_mutex_unlock(&srv->gpu_mu);
         fprintf(stderr, "[btcroo-bridge] Dead-man timeout (%u ms) — checkpoint saved and GPU stopped.\n",
                 deadman_ms);
     }
 
     free(dps_buf);
     free(micro_buf);
-    return NULL;
+    return BR_THREAD_RET_VAL;
 }
 
 static void br_stop_and_join_session(br_server_t *srv, bool save_ckpt, kng_bridge_trail_t *out_trails, size_t max_trails, size_t *out_trail_count) {
     if (out_trail_count) *out_trail_count = 0u;
     bool need_join = false;
-    pthread_t th;
+    br_thread_t th;
+    memset(&th, 0, sizeof(th));
 
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     if (srv->session_active || !srv->thread_joined) {
         srv->session_stop_req = true;
         if (!srv->thread_joined) {
@@ -1200,14 +1362,21 @@ static void br_stop_and_join_session(br_server_t *srv, bool save_ckpt, kng_bridg
             need_join = true;
         }
     }
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
 
     if (need_join) {
+#if defined(_WIN32)
+        if (th != NULL) {
+            (void)WaitForSingleObject(th, INFINITE);
+            CloseHandle(th);
+        }
+#else
         (void)pthread_join(th, NULL);
+#endif
     }
 
-    pthread_mutex_lock(&srv->gpu_mu);
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->gpu_mu);
+    br_mutex_lock(&srv->mu);
     if (srv->gpu_ctx && out_trails && max_trails > 0u && srv->cfg.vt->download_state_range) {
         uint32_t fetch_n = (uint32_t)(max_trails * 2u);
         if (fetch_n < 2048u) fetch_n = 2048u;
@@ -1231,11 +1400,11 @@ static void br_stop_and_join_session(br_server_t *srv, bool save_ckpt, kng_bridg
     srv->session_active = false;
     kng_free_tables(&srv->tables);
     memset(&srv->tables, 0, sizeof(srv->tables));
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
     if (ctx) {
         srv->cfg.vt->destroy(ctx);
     }
-    pthread_mutex_unlock(&srv->gpu_mu);
+    br_mutex_unlock(&srv->gpu_mu);
 }
 
 /* ============================================================================
@@ -1282,7 +1451,7 @@ static void br_copy_hdr_val(char *dst, size_t cap, const char *src) {
     dst[len] = '\0';
 }
 
-static bool br_read_http_req(int fd, br_http_req_t *req) {
+static bool br_read_http_req(br_sock_t fd, br_http_req_t *req) {
     memset(req, 0, sizeof(*req));
     char hdr[KNG_BRIDGE_MAX_HEADER_BYTES + 1u];
     size_t have = 0u;
@@ -1293,9 +1462,9 @@ static bool br_read_http_req(int fd, br_http_req_t *req) {
             req->header_too_large = true;
             return false;
         }
-        ssize_t r = recv(fd, hdr + have, KNG_BRIDGE_MAX_HEADER_BYTES - have, 0);
+        int r = br_recv_chunk(fd, hdr + have, KNG_BRIDGE_MAX_HEADER_BYTES - have, 0);
         if (r < 0) {
-            if (errno == EINTR) continue;
+            if (br_sock_is_eintr()) continue;
             return false;
         }
         if (r == 0) return false;
@@ -1368,9 +1537,9 @@ static bool br_read_http_req(int fd, br_http_req_t *req) {
         if (pre > 0u) memcpy(req->body, hdr + hdr_len, pre);
         size_t got = pre;
         while (got < req->content_length) {
-            ssize_t r = recv(fd, req->body + got, req->content_length - got, 0);
+            int r = br_recv_chunk(fd, req->body + got, req->content_length - got, 0);
             if (r < 0) {
-                if (errno == EINTR) continue;
+                if (br_sock_is_eintr()) continue;
                 br_free_req(req);
                 return false;
             }
@@ -1386,7 +1555,7 @@ static bool br_read_http_req(int fd, br_http_req_t *req) {
 }
 
 static void br_send_http_json(
-    int fd,
+    br_sock_t fd,
     int status,
     const char *reason,
     const char *origin_hdr,
@@ -1424,7 +1593,7 @@ static void br_send_http_json(
     }
 }
 
-static void br_send_options_204(int fd, const char *origin_hdr) {
+static void br_send_options_204(br_sock_t fd, const char *origin_hdr) {
     char hdr[1024];
     int hn = snprintf(
         hdr, sizeof(hdr),
@@ -1477,14 +1646,14 @@ static void br_sanitize_filename_tag(const char *in, char *out, size_t cap) {
  * Endpoint Handlers
  * ============================================================================ */
 
-static void br_handle_get_status(br_server_t *srv, int fd, const char *origin, bool has_valid_origin) {
+static void br_handle_get_status(br_server_t *srv, br_sock_t fd, const char *origin, bool has_valid_origin) {
     br_strbuf_t sb = {0};
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     bool running = srv->session_active;
     double ops = running ? srv->rolling_ops_per_sec : 0.0;
     char sid[33];
     snprintf(sid, sizeof(sid), "%s", srv->session_id);
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
 
     char num_buf[160];
     snprintf(num_buf, sizeof(num_buf),
@@ -1558,7 +1727,7 @@ static bool br_parse_blinded_array(const char *body, char out[3][68]) {
     return p && *p == ']';
 }
 
-static void br_handle_session_start(br_server_t *srv, int fd, const br_http_req_t *req, bool has_valid_origin) {
+static void br_handle_session_start(br_server_t *srv, br_sock_t fd, const br_http_req_t *req, bool has_valid_origin) {
     if (!req->body || !req->body[0]) {
         br_send_http_json(fd, 400, "Bad Request", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"empty_body\"}");
@@ -1637,7 +1806,11 @@ static void br_handle_session_start(br_server_t *srv, int fd, const br_http_req_
     char ep_tag[64];
     br_sanitize_filename_tag(eff_epoch, ep_tag, sizeof(ep_tag));
     char ckpt_path[640];
+#if defined(_WIN32)
+    snprintf(ckpt_path, sizeof(ckpt_path), "%s\\bridge_ckpt_%s.bin", srv->state_dir, ep_tag);
+#else
     snprintf(ckpt_path, sizeof(ckpt_path), "%s/bridge_ckpt_%s.bin", srv->state_dir, ep_tag);
+#endif
 
     kng_gpu_init_opts_t bopts;
     memset(&bopts, 0, sizeof(bopts));
@@ -1719,7 +1892,7 @@ static void br_handle_session_start(br_server_t *srv, int fd, const br_http_req_
     br_bytes_to_hex_lower(sid_raw, sizeof(sid_raw), sid_hex);
 
     uint64_t now_ms = kng_monotonic_ms();
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     snprintf(srv->session_id, sizeof(srv->session_id), "%s", sid_hex);
     snprintf(srv->owner_norm, sizeof(srv->owner_norm), "%s", owner_norm);
     snprintf(srv->power_profile, sizeof(srv->power_profile), "%s", power_norm);
@@ -1751,20 +1924,26 @@ static void br_handle_session_start(br_server_t *srv, int fd, const br_http_req_
     if (dev_info.name[0]) {
         snprintf(srv->device_name, sizeof(srv->device_name), "%s", dev_info.name);
     }
-    int prc = pthread_create(&srv->compute_thread, NULL, br_compute_main, srv);
-    if (prc != 0) {
+#if defined(_WIN32)
+    uintptr_t th_handle = _beginthreadex(NULL, 0u, br_compute_main, srv, 0u, NULL);
+    bool th_ok = (th_handle != 0u);
+    if (th_ok) srv->compute_thread = (HANDLE)th_handle;
+#else
+    bool th_ok = (pthread_create(&srv->compute_thread, NULL, br_compute_main, srv) == 0);
+#endif
+    if (!th_ok) {
         srv->session_active = false;
         srv->thread_joined = true;
         srv->gpu_ctx = NULL;
         kng_free_tables(&srv->tables);
         memset(&srv->tables, 0, sizeof(srv->tables));
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
         vt->destroy(ctx);
         br_send_http_json(fd, 500, "Internal Server Error", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"thread_create_failed\"}");
         return;
     }
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
 
     br_strbuf_t sb = {0};
     char tail[160];
@@ -1786,7 +1965,7 @@ static void br_handle_session_start(br_server_t *srv, int fd, const br_http_req_
     br_sb_free(&sb);
 }
 
-static bool br_handle_events(br_server_t *srv, int fd, const br_http_req_t *req, bool has_valid_origin) {
+static bool br_handle_events(br_server_t *srv, br_sock_t fd, const br_http_req_t *req, bool has_valid_origin) {
     char qsid[64];
     if (!br_query_param(req->query, "sessionId", qsid, sizeof(qsid))) {
         br_send_http_json(fd, 400, "Bad Request", req->origin, has_valid_origin,
@@ -1794,20 +1973,18 @@ static bool br_handle_events(br_server_t *srv, int fd, const br_http_req_t *req,
         return false;
     }
 
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     if (!srv->session_active || strcmp(qsid, srv->session_id) != 0) {
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
         br_send_http_json(fd, 404, "Not Found", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"session_not_found\"}");
         return false;
     }
 
-    int one = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    br_sock_set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    br_sock_set_timeouts(fd, 0u, 2000u);
 #if defined(SO_NOSIGPIPE)
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    br_sock_set_int_opt(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
 
     char hdr[1024];
@@ -1826,7 +2003,7 @@ static bool br_handle_events(br_server_t *srv, int fd, const br_http_req_t *req,
                        "event: hello\ndata: {\"sessionId\":\"%s\",\"walkers\":%u}\n\n",
                        srv->session_id, srv->num_walkers);
     if (hn <= 0 || hln <= 0 || !br_send_all(fd, hdr, (size_t)hn) || !br_send_all(fd, hello, (size_t)hln)) {
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
         return false;
     }
 
@@ -1836,11 +2013,11 @@ static bool br_handle_events(br_server_t *srv, int fd, const br_http_req_t *req,
     srv->last_sse_alive_ms = now_ms;
     srv->last_sse_ping_ms = now_ms;
     srv->last_sse_flush_ms = now_ms;
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
     return true; /* Caller must NOT close fd; ownership moved to srv->sse_fd */
 }
 
-static void br_handle_session_power(br_server_t *srv, int fd, const br_http_req_t *req, bool has_valid_origin) {
+static void br_handle_session_power(br_server_t *srv, br_sock_t fd, const br_http_req_t *req, bool has_valid_origin) {
     char sid[64] = "", pprof[16] = "";
     if (!req->body || !br_json_get_str(req->body, "sessionId", sid, sizeof(sid)) ||
         !br_json_get_str(req->body, "powerProfile", pprof, sizeof(pprof))) {
@@ -1852,9 +2029,9 @@ static void br_handle_session_power(br_server_t *srv, int fd, const br_http_req_
     double duty = 0.65, slice_ms = 24.0;
     br_power_profile_params(pprof, pnorm, &duty, &slice_ms);
 
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     if (!srv->session_active || strcmp(sid, srv->session_id) != 0) {
-        pthread_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->mu);
         br_send_http_json(fd, 404, "Not Found", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"session_not_found\"}");
         return;
@@ -1862,7 +2039,7 @@ static void br_handle_session_power(br_server_t *srv, int fd, const br_http_req_
     snprintf(srv->power_profile, sizeof(srv->power_profile), "%s", pnorm);
     srv->duty = duty;
     srv->target_slice_ms = slice_ms;
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
 
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"powerProfile\":\"%s\"}", pnorm);
@@ -1889,7 +2066,7 @@ static bool br_append_trails_json(br_strbuf_t *sb, const kng_bridge_trail_t *tra
     return br_sb_append_n(sb, "]", 1u);
 }
 
-static void br_handle_session_snapshot(br_server_t *srv, int fd, const br_http_req_t *req, bool has_valid_origin) {
+static void br_handle_session_snapshot(br_server_t *srv, br_sock_t fd, const br_http_req_t *req, bool has_valid_origin) {
     char sid[64] = "";
     uint64_t max_trails_u64 = 2048ULL;
     if (!req->body || !br_json_get_str(req->body, "sessionId", sid, sizeof(sid))) {
@@ -1904,11 +2081,11 @@ static void br_handle_session_snapshot(br_server_t *srv, int fd, const br_http_r
     kng_bridge_trail_t *trails = (kng_bridge_trail_t *)calloc(max_trails ? max_trails : 1u, sizeof(kng_bridge_trail_t));
     size_t out_n = 0u;
 
-    pthread_mutex_lock(&srv->gpu_mu);
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->gpu_mu);
+    br_mutex_lock(&srv->mu);
     if (!srv->session_active || strcmp(sid, srv->session_id) != 0 || !srv->gpu_ctx) {
-        pthread_mutex_unlock(&srv->mu);
-        pthread_mutex_unlock(&srv->gpu_mu);
+        br_mutex_unlock(&srv->mu);
+        br_mutex_unlock(&srv->gpu_mu);
         free(trails);
         br_send_http_json(fd, 404, "Not Found", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"session_not_found\"}");
@@ -1931,8 +2108,8 @@ static void br_handle_session_snapshot(br_server_t *srv, int fd, const br_http_r
     if (now_ms - srv->last_ckpt_save_ms >= KNG_BRIDGE_CKPT_COOLDOWN_MS) {
         (void)br_save_checkpoint_locked(srv);
     }
-    pthread_mutex_unlock(&srv->mu);
-    pthread_mutex_unlock(&srv->gpu_mu);
+    br_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->gpu_mu);
 
     br_strbuf_t sb = {0};
     bool ok = br_sb_append(&sb, "{\"ok\":true,\"trails\":")
@@ -1945,7 +2122,7 @@ static void br_handle_session_snapshot(br_server_t *srv, int fd, const br_http_r
     free(trails);
 }
 
-static void br_handle_session_stop(br_server_t *srv, int fd, const br_http_req_t *req, bool has_valid_origin) {
+static void br_handle_session_stop(br_server_t *srv, br_sock_t fd, const br_http_req_t *req, bool has_valid_origin) {
     char sid[64] = "";
     uint64_t max_trails_u64 = 2048ULL;
     if (!req->body || !br_json_get_str(req->body, "sessionId", sid, sizeof(sid))) {
@@ -1957,9 +2134,9 @@ static void br_handle_session_stop(br_server_t *srv, int fd, const br_http_req_t
     if (max_trails_u64 > KNG_BRIDGE_MAX_TRAILS) max_trails_u64 = KNG_BRIDGE_MAX_TRAILS;
     size_t max_trails = (size_t)max_trails_u64;
 
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     bool match = (srv->session_id[0] != '\0' && strcmp(sid, srv->session_id) == 0);
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
     if (!match) {
         br_send_http_json(fd, 404, "Not Found", req->origin, has_valid_origin,
                           "{\"ok\":false,\"error\":\"session_not_found\"}");
@@ -1971,7 +2148,7 @@ static void br_handle_session_stop(br_server_t *srv, int fd, const br_http_req_t
     br_stop_and_join_session(srv, true, trails, max_trails, &out_n);
 
     br_strbuf_t sb = {0};
-    pthread_mutex_lock(&srv->mu);
+    br_mutex_lock(&srv->mu);
     bool ok = br_sb_append(&sb, "{\"ok\":true,\"drained\":")
            && br_append_drained_payload(&sb, srv->pending_steps, srv->rolling_ops_per_sec,
                                         srv->owner_norm,
@@ -1983,7 +2160,7 @@ static void br_handle_session_stop(br_server_t *srv, int fd, const br_http_req_t
     srv->pending_steps = 0ULL;
     srv->pending_dp_count = 0u;
     srv->pending_micro_count = 0u;
-    pthread_mutex_unlock(&srv->mu);
+    br_mutex_unlock(&srv->mu);
 
     br_send_http_json(fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
                       req->origin, has_valid_origin,
@@ -1992,14 +2169,10 @@ static void br_handle_session_stop(br_server_t *srv, int fd, const br_http_req_t
     free(trails);
 }
 
-static bool br_dispatch_client(br_server_t *srv, int fd) {
-    struct timeval rcv_tv = { .tv_sec = 5, .tv_usec = 0 };
-    struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+static bool br_dispatch_client(br_server_t *srv, br_sock_t fd) {
+    br_sock_set_timeouts(fd, 5000u, 2000u);
 #if defined(SO_NOSIGPIPE)
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    br_sock_set_int_opt(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
 
     br_http_req_t req;
@@ -2077,11 +2250,24 @@ int kng_bridge_run(const kng_bridge_config_t *cfg) {
         return 2;
     }
 
+#if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "[btcroo-bridge] WSAStartup() failed.\n");
+        return 1;
+    }
+#else
     (void)signal(SIGPIPE, SIG_IGN);
     (void)signal(SIGCHLD, SIG_IGN);
+#endif
 
     br_server_t *srv = (br_server_t *)calloc(1u, sizeof(br_server_t));
-    if (!srv) return 1;
+    if (!srv) {
+#if defined(_WIN32)
+        WSACleanup();
+#endif
+        return 1;
+    }
     srv->cfg = *cfg;
     if (!srv->cfg.webui_url[0]) {
         snprintf(srv->cfg.webui_url, sizeof(srv->cfg.webui_url), "https://btcroo.io");
@@ -2089,17 +2275,20 @@ int kng_bridge_run(const kng_bridge_config_t *cfg) {
     if (srv->cfg.deadman_timeout_ms == 0u) {
         srv->cfg.deadman_timeout_ms = KNG_BRIDGE_DEADMAN_DEFAULT_MS;
     }
-    srv->sse_fd = -1;
+    srv->sse_fd = BR_INVALID_SOCK;
     srv->thread_joined = true;
-    pthread_mutex_init(&srv->mu, NULL);
-    pthread_mutex_init(&srv->gpu_mu, NULL);
+    br_mutex_init(&srv->mu);
+    br_mutex_init(&srv->gpu_mu);
 
     if (!br_resolve_state_dir(&srv->cfg, srv->state_dir, sizeof(srv->state_dir)) ||
         !br_load_or_create_token(&srv->cfg, srv->state_dir, srv->token)) {
         fprintf(stderr, "[btcroo-bridge] Failed to initialize state directory or bridge token.\n");
-        pthread_mutex_destroy(&srv->mu);
-        pthread_mutex_destroy(&srv->gpu_mu);
+        br_mutex_destroy(&srv->mu);
+        br_mutex_destroy(&srv->gpu_mu);
         free(srv);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
 
@@ -2117,39 +2306,47 @@ int kng_bridge_run(const kng_bridge_config_t *cfg) {
         srv->recommended_walkers = srv->cfg.req_walkers ? srv->cfg.req_walkers : 2048u;
     }
 
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        fprintf(stderr, "[btcroo-bridge] socket() failed: %s\n", strerror(errno));
-        pthread_mutex_destroy(&srv->mu);
-        pthread_mutex_destroy(&srv->gpu_mu);
+    br_sock_t listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!br_sock_valid(listen_fd)) {
+        fprintf(stderr, "[btcroo-bridge] socket() failed.\n");
+        br_mutex_destroy(&srv->mu);
+        br_mutex_destroy(&srv->gpu_mu);
         free(srv);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
-    int reuse = 1;
-    (void)setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    br_sock_set_int_opt(listen_fd, SOL_SOCKET, SO_REUSEADDR, 1);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(srv->cfg.port);
-    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+    if (bind(listen_fd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0 ||
         listen(listen_fd, 16) != 0) {
-        fprintf(stderr, "[btcroo-bridge] bind/listen on 127.0.0.1:%u failed: %s\n",
-                (unsigned)srv->cfg.port, strerror(errno));
-        close(listen_fd);
-        pthread_mutex_destroy(&srv->mu);
-        pthread_mutex_destroy(&srv->gpu_mu);
+        fprintf(stderr, "[btcroo-bridge] bind/listen on 127.0.0.1:%u failed.\n",
+                (unsigned)srv->cfg.port);
+        br_sock_close(listen_fd);
+        br_mutex_destroy(&srv->mu);
+        br_mutex_destroy(&srv->gpu_mu);
         free(srv);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
 
-    socklen_t alen = sizeof(addr);
+    socklen_t alen = (socklen_t)sizeof(addr);
     if (getsockname(listen_fd, (struct sockaddr *)&addr, &alen) != 0) {
-        close(listen_fd);
-        pthread_mutex_destroy(&srv->mu);
-        pthread_mutex_destroy(&srv->gpu_mu);
+        br_sock_close(listen_fd);
+        br_mutex_destroy(&srv->mu);
+        br_mutex_destroy(&srv->gpu_mu);
         free(srv);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
         return 1;
     }
     srv->bound_port = ntohs(addr.sin_port);
@@ -2176,6 +2373,20 @@ int kng_bridge_run(const kng_bridge_config_t *cfg) {
     }
 
     while (!br_external_stop_requested(srv)) {
+#if defined(_WIN32)
+        WSAPOLLFD pfd;
+        pfd.fd = listen_fd;
+        pfd.events = POLLRDNORM;
+        pfd.revents = 0;
+        int pr = WSAPoll(&pfd, 1u, 100);
+        if (pr < 0) {
+            if (br_sock_is_eintr()) continue;
+            break;
+        }
+        if (pr == 0 || !(pfd.revents & POLLRDNORM)) {
+            continue;
+        }
+#else
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1u, 100);
         if (pr < 0) {
@@ -2185,23 +2396,25 @@ int kng_bridge_run(const kng_bridge_config_t *cfg) {
         if (pr == 0 || !(pfd.revents & POLLIN)) {
             continue;
         }
-        int cfd = accept(listen_fd, NULL, NULL);
-        if (cfd < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+#endif
+        br_sock_t cfd = accept(listen_fd, NULL, NULL);
+        if (!br_sock_valid(cfd)) {
+            if (br_sock_is_wouldblock()) continue;
             break;
         }
         bool kept = br_dispatch_client(srv, cfd);
         if (!kept) {
-            close(cfd);
+            br_sock_close(cfd);
         }
     }
 
-    close(listen_fd);
+    br_sock_close(listen_fd);
     br_stop_and_join_session(srv, true, NULL, 0u, NULL);
-    pthread_mutex_destroy(&srv->mu);
-    pthread_mutex_destroy(&srv->gpu_mu);
+    br_mutex_destroy(&srv->mu);
+    br_mutex_destroy(&srv->gpu_mu);
     free(srv);
+#if defined(_WIN32)
+    WSACleanup();
+#endif
     return 0;
 }
-
-#endif /* POSIX */

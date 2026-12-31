@@ -4,7 +4,15 @@
 #define KNG_EMBEDDED_K13_PATH "assets/sched_xiii_bal_7200_nb128.k13"
 #endif
 
-#if defined(__APPLE__)
+#if defined(KNG_EMBEDDED_K13_HEADER)
+#include KNG_EMBEDDED_K13_HEADER
+const uint8_t *kng_embedded_k13_bytes(size_t *out_len) {
+    if (out_len) {
+        *out_len = kng_embedded_k13_len;
+    }
+    return kng_embedded_k13_data;
+}
+#elif defined(__APPLE__)
 __asm__(
     ".section __DATA,__const\n"
     ".balign 8\n"

@@ -18,4 +18,5 @@ checkpoint.bin.tmp
 *.lock
 receipts.jsonl
 dist/
+build-win/
 .DS_Store

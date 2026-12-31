@@ -32,6 +32,7 @@
 #else
 #  include <dlfcn.h>
 #  include <fcntl.h>
+#  include <pthread.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -285,6 +286,7 @@ static struct {
     bool tried;
     bool ok;
     void *handle;
+    int (*global_init)(long);
     kng_curl_t *(*easy_init)(void);
     pfn_curl_easy_setopt_t easy_setopt;
     int (*easy_perform)(kng_curl_t *);
@@ -294,8 +296,15 @@ static struct {
     void (*slist_free_all)(kng_curl_slist_t *);
 } g_dlcurl;
 
+static pthread_mutex_t g_dlcurl_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static bool load_dlcurl(void) {
-    if (g_dlcurl.tried) return g_dlcurl.ok;
+    pthread_mutex_lock(&g_dlcurl_lock);
+    if (g_dlcurl.tried) {
+        bool ok = g_dlcurl.ok;
+        pthread_mutex_unlock(&g_dlcurl_lock);
+        return ok;
+    }
     g_dlcurl.tried = true;
     static const char *const libs[] = {
 #if defined(__APPLE__)
@@ -319,8 +328,12 @@ static bool load_dlcurl(void) {
     for (int i = 0; libs[i] && !h; ++i) {
         h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
     }
-    if (!h) return false;
+    if (!h) {
+        pthread_mutex_unlock(&g_dlcurl_lock);
+        return false;
+    }
     void *sym = NULL;
+    sym = dlsym(h, "curl_global_init");    memcpy(&g_dlcurl.global_init,    &sym, sizeof(sym));
     sym = dlsym(h, "curl_easy_init");      memcpy(&g_dlcurl.easy_init,      &sym, sizeof(sym));
     sym = dlsym(h, "curl_easy_setopt");    memcpy(&g_dlcurl.easy_setopt,    &sym, sizeof(sym));
     sym = dlsym(h, "curl_easy_perform");   memcpy(&g_dlcurl.easy_perform,   &sym, sizeof(sym));
@@ -331,13 +344,20 @@ static bool load_dlcurl(void) {
     g_dlcurl.ok = g_dlcurl.easy_init && g_dlcurl.easy_setopt && g_dlcurl.easy_perform &&
                   g_dlcurl.easy_getinfo && g_dlcurl.easy_cleanup &&
                   g_dlcurl.slist_append && g_dlcurl.slist_free_all;
+    if (g_dlcurl.ok && g_dlcurl.global_init) {
+        if (g_dlcurl.global_init(3L /* CURL_GLOBAL_DEFAULT */) != 0) {
+            g_dlcurl.ok = false;
+        }
+    }
     if (!g_dlcurl.ok) {
         dlclose(h);
         memset(&g_dlcurl, 0, sizeof(g_dlcurl));
         g_dlcurl.tried = true;
+        pthread_mutex_unlock(&g_dlcurl_lock);
         return false;
     }
     g_dlcurl.handle = h;
+    pthread_mutex_unlock(&g_dlcurl_lock);
     return true;
 }
 #endif
@@ -347,11 +367,15 @@ static bool http_request_opts(
     const char *url,
     const char *json_body,
     bool allow_insecure_http,
+    long connect_timeout_sec,
+    long total_timeout_sec,
     long *out_http_status,
     kng_buf_t *out_resp
 ) {
     *out_http_status = 0;
     memset(out_resp, 0, sizeof(*out_resp));
+    if (connect_timeout_sec <= 0L) connect_timeout_sec = 5L;
+    if (total_timeout_sec <= 0L)   total_timeout_sec   = 10L;
 
     bool is_https = false;
     char host_buf[256];
@@ -418,12 +442,14 @@ static bool http_request_opts(
         && (curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)KNG_HTTP_MAX_RESP_BYTES) == CURLE_OK)
         && (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb) == CURLE_OK)
         && (curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_resp) == CURLE_OK)
-        && (curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L) == CURLE_OK)
-        && (curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout_sec) == CURLE_OK)
+        && (curl_easy_setopt(curl, CURLOPT_TIMEOUT, total_timeout_sec) == CURLE_OK)
         && (curl_easy_setopt(curl, CURLOPT_USERAGENT, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION) == CURLE_OK);
     if (opts_ok && is_https) {
         opts_ok = (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK)
-               && (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK);
+               && (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK)
+               && (curl_easy_setopt(curl, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2) == CURLE_OK);
     }
     if (opts_ok && strcmp(method, "POST") == 0) {
         opts_ok = (curl_easy_setopt(curl, CURLOPT_POST, 1L) == CURLE_OK)
@@ -483,13 +509,43 @@ static bool http_request_opts(
     if (MultiByteToWideChar(CP_UTF8, 0, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION, -1, w_ua, 64) <= 0) {
         return false;
     }
+#  ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#    define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#  endif
     HINTERNET hSession = WinHttpOpen(w_ua,
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        hSession = WinHttpOpen(w_ua,
+                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
     if (!hSession) return false;
-    if (!WinHttpSetTimeouts(hSession, 8000, 8000, 20000, 20000)) {
+    int resolve_ms = (total_timeout_sec <= 3L) ? 1000 : (int)(connect_timeout_sec * 1000L);
+    int connect_ms = (total_timeout_sec <= 3L) ? 1000 : (int)(connect_timeout_sec * 1000L);
+    int send_ms    = (total_timeout_sec <= 3L) ? 1000 : (int)(connect_timeout_sec * 1000L);
+    int recv_ms    = (total_timeout_sec <= 3L) ? 1500 : (int)(total_timeout_sec * 1000L);
+    if (!WinHttpSetTimeouts(hSession, resolve_ms, connect_ms, send_ms, recv_ms)) {
         WinHttpCloseHandle(hSession);
         return false;
+    }
+#  ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#    define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#  endif
+#  ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#    define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#  endif
+    if (is_https) {
+        DWORD secure_protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS,
+                              &secure_protos, sizeof(secure_protos))) {
+            DWORD tls12_only = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS,
+                                  &tls12_only, sizeof(tls12_only))) {
+                WinHttpCloseHandle(hSession);
+                return false;
+            }
+        }
     }
     HINTERNET hConnect = WinHttpConnect(hSession, w_host, uc.nPort, 0);
     if (!hConnect) {
@@ -519,6 +575,18 @@ static bool http_request_opts(
         DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         (void)WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY,
                                &redir_policy, sizeof(redir_policy));
+    }
+#  endif
+#  ifdef WINHTTP_ENABLE_SSL_REVOCATION
+    if (is_https) {
+        DWORD enable_revocation = WINHTTP_ENABLE_SSL_REVOCATION;
+        if (!WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_FEATURE,
+                              &enable_revocation, sizeof(enable_revocation))) {
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            return false;
+        }
     }
 #  endif
 
@@ -633,12 +701,14 @@ static bool http_request_opts(
         && (g_dlcurl.easy_setopt(curl, 30117 /* CURLOPT_MAXFILESIZE_LARGE */, (int64_t)KNG_HTTP_MAX_RESP_BYTES) == 0)
         && (g_dlcurl.easy_setopt(curl, 20011 /* CURLOPT_WRITEFUNCTION */, curl_write_cb) == 0)
         && (g_dlcurl.easy_setopt(curl, 10001 /* CURLOPT_WRITEDATA */, out_resp) == 0)
-        && (g_dlcurl.easy_setopt(curl, 78    /* CURLOPT_CONNECTTIMEOUT */, 8L) == 0)
-        && (g_dlcurl.easy_setopt(curl, 13    /* CURLOPT_TIMEOUT */, 20L) == 0)
+        && (g_dlcurl.easy_setopt(curl, 99    /* CURLOPT_NOSIGNAL */, 1L) == 0)
+        && (g_dlcurl.easy_setopt(curl, 78    /* CURLOPT_CONNECTTIMEOUT */, connect_timeout_sec) == 0)
+        && (g_dlcurl.easy_setopt(curl, 13    /* CURLOPT_TIMEOUT */, total_timeout_sec) == 0)
         && (g_dlcurl.easy_setopt(curl, 10018 /* CURLOPT_USERAGENT */, "btcroo-native/" KNG_NATIVE_CLIENT_VERSION) == 0);
     if (opts_ok && is_https) {
         opts_ok = (g_dlcurl.easy_setopt(curl, 64 /* CURLOPT_SSL_VERIFYPEER */, 1L) == 0)
-               && (g_dlcurl.easy_setopt(curl, 81 /* CURLOPT_SSL_VERIFYHOST */, 2L) == 0);
+               && (g_dlcurl.easy_setopt(curl, 81 /* CURLOPT_SSL_VERIFYHOST */, 2L) == 0)
+               && (g_dlcurl.easy_setopt(curl, 32 /* CURLOPT_SSLVERSION */, 6L /* CURL_SSLVERSION_TLSv1_2 */) == 0);
     }
     if (opts_ok && strcmp(method, "POST") == 0) {
         opts_ok = (g_dlcurl.easy_setopt(curl, 47    /* CURLOPT_POST */, 1L) == 0)
@@ -671,7 +741,7 @@ static bool http_request(
     long *out_http_status,
     kng_buf_t *out_resp
 ) {
-    return http_request_opts(method, url, json_body, false, out_http_status, out_resp);
+    return http_request_opts(method, url, json_body, false, 5L, 10L, out_http_status, out_resp);
 }
 
 /* ==================== Strict RFC 8259 JSON Scanner & Helpers ==================== */
@@ -1580,12 +1650,14 @@ bool kng_pool_parse_lease_response_json(const char *json, kng_pool_lease_info_t 
 bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t *puzzle) {
     if (!client || !puzzle) return false;
     client->epoch_conflict = false;
+    client->last_http_status = 0L;
     if (client->dry_run) {
         snprintf(client->lease_id, sizeof(client->lease_id), "dry-run-local-lease");
         snprintf(client->lease_token, sizeof(client->lease_token), "dry-run-token");
         snprintf(client->species_policy, sizeof(client->species_policy), "balanced");
         client->has_blinded_targets = false;
         client->cohort_id = 0u;
+        client->last_http_status = 200L;
         memset(client->blinded_species_hex, 0, sizeof(client->blinded_species_hex));
         return true;
     }
@@ -1611,9 +1683,10 @@ bool kng_pool_acquire_lease(kng_pool_client_t *client, const kng_puzzle_config_t
     long status = 0;
     kng_buf_t resp;
     bool net_ok = client->allow_insecure_http
-        ? http_request_opts("POST", url, req.data, true, &status, &resp)
+        ? http_request_opts("POST", url, req.data, true, 5L, 10L, &status, &resp)
         : http_request("POST", url, req.data, &status, &resp);
     free(req.data);
+    client->last_http_status = status;
     if (!net_ok) {
         free(resp.data);
         return false;
@@ -1778,6 +1851,10 @@ bool kng_pool_submit_checkpoint(
         return true;
     }
 
+    if (client->epoch_conflict || !client->lease_id[0] || !client->lease_token[0]) {
+        return false;
+    }
+
     if (dp_count > KNG_API_MAX_DPS_PER_REQ)             dp_count = KNG_API_MAX_DPS_PER_REQ;
     if (micro_dp_count > KNG_API_MAX_MICRO_DPS_PER_REQ) micro_dp_count = KNG_API_MAX_MICRO_DPS_PER_REQ;
 
@@ -1785,7 +1862,11 @@ bool kng_pool_submit_checkpoint(
     int un = snprintf(url, sizeof(url), "%s/api/checkpoint", client->pool_url);
     if (un <= 0 || (size_t)un >= sizeof(url)) return false;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    long conn_to = closing ? 2L : 5L;
+    long tot_to  = closing ? 3L : 10L;
+    int max_attempts = closing ? 1 : 2;
+
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
         kng_buf_t body = {0};
         if (!build_checkpoint_body(&body, client, puzzle, steps_delta, ops_per_sec, closing,
                                    dps, dp_count, micro_dps, micro_dp_count)) {
@@ -1794,7 +1875,8 @@ bool kng_pool_submit_checkpoint(
 
         long status = 0;
         kng_buf_t resp;
-        bool net_ok = http_request_opts("POST", url, body.data, client->allow_insecure_http, &status, &resp);
+        bool net_ok = http_request_opts("POST", url, body.data, client->allow_insecure_http,
+                                        conn_to, tot_to, &status, &resp);
         free(body.data);
         if (net_ok) client->last_http_status = status;
 
@@ -1850,7 +1932,7 @@ bool kng_pool_submit_checkpoint(
             return false;
         }
 
-        if (net_ok && status == 401 && attempt == 0) {
+        if (net_ok && status == 401 && attempt == 0 && !closing) {
             fprintf(stderr, "[pool] Lease token expired/invalid (HTTP 401) — re-acquiring lease...\n");
             free(resp.data);
             bool prev_blinded = client->has_blinded_targets;
@@ -1862,6 +1944,8 @@ bool kng_pool_submit_checkpoint(
                     && (!prev_blinded || (prev_cohort == client->cohort_id &&
                         memcmp(prev_hex, client->blinded_species_hex, sizeof(prev_hex)) == 0));
                 if (!cohort_same) {
+                    client->lease_id[0] = '\0';
+                    memset(client->lease_token, 0, sizeof(client->lease_token));
                     client->epoch_conflict = true;
                     fprintf(stderr, "[pool] Blinded target cohort changed on lease renewal — halting cleanly.\n");
                     return false;
@@ -1894,7 +1978,7 @@ bool kng_pool_check_status(kng_pool_client_t *client, bool *out_puzzle_solved) {
 
     long status = 0;
     kng_buf_t resp;
-    if (!http_request_opts("GET", url, NULL, client->allow_insecure_http, &status, &resp) ||
+    if (!http_request_opts("GET", url, NULL, client->allow_insecure_http, 5L, 10L, &status, &resp) ||
         status < 200 || status >= 300 || !resp.data) {
         free(resp.data);
         return false;
@@ -1959,7 +2043,7 @@ bool kng_pool_check_client_version(kng_pool_client_t *client) {
 
     long status = 0;
     kng_buf_t resp;
-    if (!http_request_opts("GET", url, NULL, client->allow_insecure_http, &status, &resp)) {
+    if (!http_request_opts("GET", url, NULL, client->allow_insecure_http, 5L, 10L, &status, &resp)) {
         free(resp.data);
         return false;
     }

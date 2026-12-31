@@ -17,6 +17,10 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
+#endif
+
 /* ============================================================================
  * BTCroo Puzzle #71 CUDA Backend (sm_61..sm_120, Single & Multi-GPU)
  *
@@ -2544,9 +2548,17 @@ void k_p71_scan_fanout(
 /* ==================== Host-Side CUDA Driver ==================== */
 
 static double p71_cuda_now_ms() {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (freq.QuadPart > 0) ? (((double)now.QuadPart * 1000.0) / (double)freq.QuadPart) : 0.0;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
 static int host_u256_cmp(const kng_fe256_t *a, const kng_fe256_t *b) {

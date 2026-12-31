@@ -7,6 +7,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
+#endif
 
 /* ============================================================================
  * Native NVIDIA CUDA Backend (`sm_61..sm_120`)
@@ -10429,17 +10436,26 @@ extern "C" int kng_run_wormhole_cuda_bench(
     if (cudaMemsetAsync(d_stats, 0, sizeof(WhCudaStats), stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) goto cleanup;
     {
-        struct timespec ts0, ts1;
-        clock_gettime(CLOCK_MONOTONIC, &ts0);
-        double t_start = (double)ts0.tv_sec + (double)ts0.tv_nsec * 1e-9;
+        auto wh_monotonic_seconds = []() -> double {
+#ifdef _WIN32
+            LARGE_INTEGER freq, now;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            return (freq.QuadPart > 0) ? ((double)now.QuadPart / (double)freq.QuadPart) : 0.0;
+#else
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+        };
+        double t_start = wh_monotonic_seconds();
         double t_end   = t_start + (double)bench_seconds;
         double kern_ms_tot = 0.0;
         uint64_t slices = 0ULL;
         const uint32_t BURST = 4u;
 
         while (true) {
-            clock_gettime(CLOCK_MONOTONIC, &ts1);
-            double now = (double)ts1.tv_sec + (double)ts1.tv_nsec * 1e-9;
+            double now = wh_monotonic_seconds();
             if (now >= t_end && slices > 0ULL) break;
 
             (void)cudaEventRecord(ev0, stream);
@@ -10459,8 +10475,7 @@ extern "C" int kng_run_wormhole_cuda_bench(
             slices += BURST;
         }
 
-        clock_gettime(CLOCK_MONOTONIC, &ts1);
-        double wall_s = ((double)ts1.tv_sec + (double)ts1.tv_nsec * 1e-9) - t_start;
+        double wall_s = wh_monotonic_seconds() - t_start;
         double kern_s = kern_ms_tot * 1e-3;
 
         WhCudaStats h_st;

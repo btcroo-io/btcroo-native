@@ -16,12 +16,21 @@
 #include <vector>
 
 #if defined(_WIN32)
-#  define WIN32_LEAN_AND_MEAN
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
 #else
 #  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
 #endif
 
 /* ============================================================================
