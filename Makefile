@@ -51,6 +51,7 @@ VERIFY_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
 	src/supervisor.c \
+	src/tui.c \
 	src/cpu_kangaroo.c \
 	src/webui_bridge.c \
 	$(METAL_SRCS) \
@@ -82,6 +83,7 @@ CLIENT_SRCS = \
 	$(HOST_CORE_SRCS) \
 	src/pool_client.c \
 	src/supervisor.c \
+	src/tui.c \
 	src/vulkan_backend.c \
 	src/hip_backend.c \
 	src/cpu_kangaroo.c \
@@ -102,6 +104,7 @@ CUDA_HOST_OBJS = \
 	build_checkpoint.o \
 	build_pool_client.o \
 	build_supervisor.o \
+	build_tui.o \
 	build_vulkan_backend.o \
 	build_hip_backend.o \
 	build_cpu_kangaroo.o \

@@ -42,6 +42,8 @@ typedef struct {
     int32_t  fan_pct;
     double   power_w;
     double   vram_mib;
+    double   duty_pct;
+    double   slice_ms;
     char     state[32];
     bool     valid;
 } kng_sup_metric_t;
@@ -54,6 +56,7 @@ typedef struct {
     const char *pool_url;
     const char *owner_norm;
     const char *engine_name;
+    const char *profile_label;
     bool        dry_run;
     bool        allow_insecure_http;
     bool        offline_bench;
@@ -61,6 +64,8 @@ typedef struct {
     bool        no_update_check;
     bool        seed_explicit;
     uint64_t    rng_seed;
+    bool        force_tui;
+    bool        no_tui;
 } kng_sup_config_t;
 
 /* Pure helpers (also unit-tested in verify_parity.c) */

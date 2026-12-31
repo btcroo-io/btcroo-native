@@ -10,6 +10,7 @@
 
 #include "supervisor.h"
 #include "safety_watchdog.h"
+#include "tui.h"
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -431,6 +432,8 @@ bool kng_sup_parse_metric_line_auth(
     m.fan_pct  = -1;
     m.power_w  = -1.0;
     m.vram_mib = 0.0;
+    m.duty_pct = -1.0;
+    m.slice_ms = -1.0;
     snprintf(m.state, sizeof(m.state), "running");
 
     char buf[64];
@@ -459,6 +462,12 @@ bool kng_sup_parse_metric_line_auth(
     }
     if (sup_extract_kv(rest, "vram_mib", buf, sizeof(buf))) {
         m.vram_mib = strtod(buf, NULL);
+    }
+    if (sup_extract_kv(rest, "duty", buf, sizeof(buf))) {
+        m.duty_pct = strtod(buf, NULL);
+    }
+    if (sup_extract_kv(rest, "slice", buf, sizeof(buf))) {
+        m.slice_ms = strtod(buf, NULL);
     }
     if (sup_extract_kv(rest, "state", buf, sizeof(buf))) {
         kng_sanitize_log_ascii(m.state, sizeof(m.state), buf, strlen(buf));
@@ -793,7 +802,9 @@ static bool build_child_argv(
             continue;
         }
         if (strcmp(arg, "--no-update-check") == 0 ||
-            strcmp(arg, "--supervisor-child") == 0) {
+            strcmp(arg, "--supervisor-child") == 0 ||
+            strcmp(arg, "--tui") == 0 ||
+            strcmp(arg, "--no-tui") == 0) {
             continue;
         }
         out[n++] = sup_strdup(arg);
@@ -1313,6 +1324,95 @@ static void handle_worker_exit(
     fflush(stderr);
 }
 
+static void sup_build_tui_snapshot(
+    const kng_sup_config_t *cfg,
+    const sup_worker_t *workers,
+    int num_workers,
+    kng_tui_snapshot_t *out
+) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->version, sizeof(out->version), "%s", KNG_NATIVE_CLIENT_VERSION);
+    snprintf(out->puzzle_label, sizeof(out->puzzle_label), "Puzzle #140 (%s)", KNG_EPOCH);
+
+    const char *eng = (cfg->engine_name && cfg->engine_name[0]) ? cfg->engine_name : "gpu";
+    for (size_t i = 0u; eng[i] && i + 1u < sizeof(out->backend); ++i) {
+        out->backend[i] = (char)toupper((unsigned char)eng[i]);
+    }
+    snprintf(out->pool_endpoint, sizeof(out->pool_endpoint), "%s",
+             cfg->dry_run ? "DRY-RUN" : (cfg->pool_url ? cfg->pool_url : KNG_DEFAULT_POOL_URL));
+    snprintf(out->payout_addr, sizeof(out->payout_addr), "%s",
+             cfg->owner_norm ? cfg->owner_norm : "");
+    out->is_demo_addr = (cfg->owner_norm && strcmp(cfg->owner_norm, KNG_DEMO_BTC_ADDRESS) == 0);
+    snprintf(out->profile_label, sizeof(out->profile_label), "%s",
+             (cfg->profile_label && cfg->profile_label[0]) ? cfg->profile_label : "balanced");
+
+    double total_gops = 0.0;
+    double total_pwr  = 0.0;
+    bool any_pwr      = false;
+    uint64_t total_steps = 0ULL;
+    uint64_t total_dps   = 0ULL;
+    uint64_t total_udps  = 0ULL;
+
+    int count = (num_workers > (int)KNG_TUI_MAX_GPUS) ? (int)KNG_TUI_MAX_GPUS : num_workers;
+    out->gpu_count = (count > 0) ? (size_t)count : 0u;
+
+    for (int i = 0; i < count; ++i) {
+        const sup_worker_t *w = &workers[i];
+        kng_tui_gpu_row_t *g = &out->gpus[i];
+        g->id = w->dev.device_index;
+        snprintf(g->name, sizeof(g->name), "%s", w->dev.name[0] ? w->dev.name : w->short_name);
+        g->temp_c   = -1;
+        g->fan_pct  = -1;
+        g->power_w  = -1.0;
+        g->duty_pct = -1.0;
+        g->slice_ms = -1.0;
+
+        if (w->state == SUP_W_RUNNING && w->metric.valid) {
+            g->gops      = w->metric.gops;
+            g->duty_pct  = w->metric.duty_pct;
+            g->slice_ms  = w->metric.slice_ms;
+            g->temp_c    = w->metric.temp_c;
+            g->fan_pct   = w->metric.fan_pct;
+            g->power_w   = w->metric.power_w;
+            g->full_dps  = w->metric.full_dps;
+            g->micro_dps = w->metric.micro_dps;
+            g->steps     = w->metric.total_steps;
+            snprintf(g->state, sizeof(g->state), "%s",
+                     w->metric.state[0] ? w->metric.state : "running");
+            total_gops += (w->metric.gops > 0.0) ? w->metric.gops : 0.0;
+            if (w->metric.power_w >= 0.0 && w->metric.power_w < 100000.0) {
+                total_pwr += w->metric.power_w;
+                any_pwr = true;
+            }
+            total_steps += w->metric.total_steps;
+            total_dps   += w->metric.full_dps;
+            total_udps  += w->metric.micro_dps;
+        } else if (w->state == SUP_W_RUNNING) {
+            snprintf(g->state, sizeof(g->state), "starting");
+        } else if (w->state == SUP_W_RESTART_WAIT) {
+            snprintf(g->state, sizeof(g->state), "restarting");
+        } else if (w->state == SUP_W_FAILED) {
+            snprintf(g->state, sizeof(g->state), "failed");
+        } else {
+            snprintf(g->state, sizeof(g->state), "done");
+            if (w->metric.valid) {
+                g->full_dps  = w->metric.full_dps;
+                g->micro_dps = w->metric.micro_dps;
+                g->steps     = w->metric.total_steps;
+                total_steps += w->metric.total_steps;
+                total_dps   += w->metric.full_dps;
+                total_udps  += w->metric.micro_dps;
+            }
+        }
+    }
+
+    out->total_gops      = total_gops;
+    out->total_power_w   = any_pwr ? total_pwr : -1.0;
+    out->total_steps     = total_steps;
+    out->total_full_dps  = total_dps;
+    out->total_micro_dps = total_udps;
+}
+
 int kng_supervisor_run(
     int argc,
     char **argv,
@@ -1449,6 +1549,25 @@ int kng_supervisor_run(
     int shutdown_stage = 0; /* 0=none, 1=SIGINT sent, 2=SIGTERM sent, 3=SIGKILL sent */
     uint64_t shutdown_stage_ms = 0ULL;
     uint64_t last_summary_ms = kng_monotonic_ms();
+    uint64_t sup_start_ms    = last_summary_ms;
+    uint64_t last_tui_ms     = 0ULL;
+
+    kng_tui_t *tui = NULL;
+    if (kng_tui_should_enable(cfg->force_tui, cfg->no_tui, false, !one_shot_mode)) {
+        tui = kng_tui_create(&g_sup_sig_count);
+        if (tui) {
+            kng_tui_snapshot_t init_snap;
+            sup_build_tui_snapshot(cfg, workers, num_workers, &init_snap);
+            if (!kng_tui_start(tui, &init_snap, sup_start_ms)) {
+                kng_tui_destroy(tui);
+                tui = NULL;
+            } else {
+                kng_tui_logf(tui, KNG_TUI_LOG_INFO, "init",
+                             "BTCroo Native Client v%s — managing %d '%s' GPU worker(s)",
+                             KNG_NATIVE_CLIENT_VERSION, num_workers, vt->engine_name);
+            }
+        }
+    }
 
     for (;;) {
         uint64_t now_ms = kng_monotonic_ms();
@@ -1616,8 +1735,14 @@ int kng_supervisor_run(
             }
         }
 
-        /* 4. Periodic 30s aggregated [rig-summary] & hourly version check */
-        if (shutdown_stage == 0 && !cfg->gpu_verify &&
+        /* 4. Periodic 1s TUI refresh, 30s aggregated [rig-summary], & hourly version check */
+        if (tui && (last_tui_ms == 0ULL || (now_ms - last_tui_ms >= 500ULL))) {
+            kng_tui_snapshot_t snap;
+            sup_build_tui_snapshot(cfg, workers, num_workers, &snap);
+            kng_tui_update_snapshot(tui, &snap);
+            last_tui_ms = now_ms;
+        }
+        if (shutdown_stage == 0 && !cfg->gpu_verify && !tui &&
             (now_ms - last_summary_ms >= KNG_SUP_SUMMARY_INTERVAL_MS)) {
             print_rig_summary(workers, num_workers);
             last_summary_ms = now_ms;
@@ -1666,6 +1791,12 @@ int kng_supervisor_run(
 #if defined(_WIN32)
     if (job) CloseHandle(job);
 #endif
+
+    if (tui) {
+        kng_tui_stop(tui, n_failed > 0);
+        kng_tui_destroy(tui);
+        tui = NULL;
+    }
 
     if (one_shot_mode) {
         if (n_failed == 0 && n_ok == num_workers) {

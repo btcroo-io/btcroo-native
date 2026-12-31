@@ -78,6 +78,7 @@ set(KNG_CLIENT_SOURCES
     ${KNG_CORE_SOURCES}
     src/pool_client.c
     src/supervisor.c
+    src/tui.c
     src/vulkan_backend.c
     src/hip_backend.c
     src/cpu_kangaroo.c
@@ -165,6 +166,7 @@ add_executable(verify_parity
     ${KNG_CORE_SOURCES}
     src/pool_client.c
     src/supervisor.c
+    src/tui.c
     src/cpu_kangaroo.c
     src/webui_bridge.c
     ${KNG_METAL_SOURCES}

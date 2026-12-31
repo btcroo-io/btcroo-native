@@ -14,6 +14,7 @@
 #include "protocol.h"
 #include "safety_watchdog.h"
 #include "supervisor.h"
+#include "tui.h"
 #include "webui_bridge.h"
 #include <inttypes.h>
 #include <math.h>
@@ -4486,6 +4487,153 @@ static int test_webui_bridge_suite(void) {
     return 0;
 }
 
+static int test_tui_suite(void) {
+    char buf[128];
+
+    kng_tui_shorten_gpu_name("AMD Radeon RX 9070 XT", buf, sizeof(buf));
+    if (strcmp(buf, "RX 9070 XT") != 0) {
+        fprintf(stderr, "[FAIL] Test 19: shorten_gpu_name AMD got \"%s\"\n", buf);
+        return 1;
+    }
+    kng_tui_shorten_gpu_name("NVIDIA GeForce RTX 5090 Laptop GPU", buf, sizeof(buf));
+    if (strcmp(buf, "RTX 5090") != 0) {
+        fprintf(stderr, "[FAIL] Test 19: shorten_gpu_name NVIDIA got \"%s\"\n", buf);
+        return 1;
+    }
+    kng_tui_shorten_address("bc1q5l2ur80xdry7774esfmp5vwswx7z2qsaulnhpu", buf, sizeof(buf));
+    if (strcmp(buf, "bc1q5l2u...nhpu") != 0) {
+        fprintf(stderr, "[FAIL] Test 19: shorten_address got \"%s\"\n", buf);
+        return 1;
+    }
+    kng_tui_format_uptime(3665ULL, buf, sizeof(buf));
+    if (strcmp(buf, "1h 01m") != 0) {
+        fprintf(stderr, "[FAIL] Test 19: format_uptime got \"%s\"\n", buf);
+        return 1;
+    }
+    kng_tui_format_steps(40177238016ULL, buf, sizeof(buf));
+    if (strcmp(buf, "40.2B") != 0) {
+        fprintf(stderr, "[FAIL] Test 19: format_steps got \"%s\"\n", buf);
+        return 1;
+    }
+    kng_tui_strip_ansi("\x1b[38;2;245;158;11mhello\x1b[0m", buf, sizeof(buf));
+    if (strcmp(buf, "hello") != 0 || kng_tui_utf8_width("\x1b[32m\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x90\x1b[0m") != 3u) {
+        fprintf(stderr, "[FAIL] Test 19: strip_ansi/utf8_width failed\n");
+        return 1;
+    }
+
+    /* Render frame across 80x16, 120x28, and compact 60x12 and verify exact row & column bounds */
+    kng_tui_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snprintf(snap.version, sizeof(snap.version), "0.6.2");
+    snprintf(snap.puzzle_label, sizeof(snap.puzzle_label), "Puzzle #140 (p140-v4)");
+    snprintf(snap.backend, sizeof(snap.backend), "HIP");
+    snprintf(snap.pool_endpoint, sizeof(snap.pool_endpoint), "https://api.btcroo.io");
+    snprintf(snap.payout_addr, sizeof(snap.payout_addr), "%s", KNG_DEMO_BTC_ADDRESS);
+    snap.is_demo_addr = true;
+    snprintf(snap.profile_label, sizeof(snap.profile_label), "balanced (65%%)");
+    snap.uptime_sec = 185ULL;
+    snap.total_steps = 40177238016ULL;
+    snap.total_full_dps = 2ULL;
+    snap.total_micro_dps = 19ULL;
+    snap.total_gops = 4.95;
+    snap.total_power_w = 560.0;
+    snap.gpu_count = 2u;
+
+    snap.gpus[0].id = 0;
+    snprintf(snap.gpus[0].name, sizeof(snap.gpus[0].name), "AMD Radeon RX 9070 XT");
+    snap.gpus[0].gops = 2.71;
+    snap.gpus[0].duty_pct = 95.0;
+    snap.gpus[0].temp_c = 55;
+    snap.gpus[0].fan_pct = 39;
+    snap.gpus[0].power_w = 304.0;
+    snap.gpus[0].full_dps = 1ULL;
+    snap.gpus[0].micro_dps = 12ULL;
+    snprintf(snap.gpus[0].state, sizeof(snap.gpus[0].state), "running");
+
+    snap.gpus[1].id = 1;
+    snprintf(snap.gpus[1].name, sizeof(snap.gpus[1].name), "NVIDIA GeForce RTX 4090");
+    snap.gpus[1].gops = 2.24;
+    snap.gpus[1].duty_pct = 65.0;
+    snap.gpus[1].temp_c = 61;
+    snap.gpus[1].fan_pct = 45;
+    snap.gpus[1].power_w = 256.0;
+    snap.gpus[1].full_dps = 1ULL;
+    snap.gpus[1].micro_dps = 7ULL;
+    snprintf(snap.gpus[1].state, sizeof(snap.gpus[1].state), "running");
+
+    kng_tui_log_entry_t logs[2];
+    memset(logs, 0, sizeof(logs));
+    snprintf(logs[0].timestamp, sizeof(logs[0].timestamp), "12:45:01");
+    snprintf(logs[0].tag, sizeof(logs[0].tag), "pool");
+    snprintf(logs[0].message, sizeof(logs[0].message), "Checkpoint OK \x1b[31mINJECTED\x1b[0m");
+    logs[0].level = KNG_TUI_LOG_SUCCESS;
+    snprintf(logs[1].timestamp, sizeof(logs[1].timestamp), "12:45:06");
+    snprintf(logs[1].tag, sizeof(logs[1].tag), "walk");
+    snprintf(logs[1].message, sizeof(logs[1].message), "2.712 Gops/s | slice=26.0ms | temp=55C");
+    logs[1].level = KNG_TUI_LOG_INFO;
+
+    char *frame = (char *)malloc(131072u);
+    if (!frame) return 1;
+
+    const int dims[3][2] = { {80, 16}, {120, 28}, {60, 12} };
+    for (int d = 0; d < 3; ++d) {
+        int cols = dims[d][0];
+        int rows = dims[d][1];
+        size_t flen = kng_tui_render_frame(
+            &snap, logs, 2u, cols, rows, KNG_TUI_COLOR_TRUECOLOR, frame, 131072u);
+        if (flen == 0u) {
+            fprintf(stderr, "[FAIL] Test 19: empty frame at %dx%d\n", cols, rows);
+            free(frame);
+            return 1;
+        }
+        /* Verify exact row count and every row's display width == cols */
+        int row_n = 0;
+        const char *p = frame;
+        while (p) {
+            const char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+            char line_copy[4096];
+            if (llen >= sizeof(line_copy)) llen = sizeof(line_copy) - 1u;
+            memcpy(line_copy, p, llen);
+            line_copy[llen] = '\0';
+            size_t w = kng_tui_utf8_width(line_copy);
+            if ((int)w != cols) {
+                fprintf(stderr, "[FAIL] Test 19: %dx%d row %d width=%zu != %d\n",
+                        cols, rows, row_n, w, cols);
+                free(frame);
+                return 1;
+            }
+            row_n++;
+            p = nl ? (nl + 1) : NULL;
+        }
+        if (row_n != rows) {
+            fprintf(stderr, "[FAIL] Test 19: %dx%d row_count=%d != %d\n", cols, rows, row_n, rows);
+            free(frame);
+            return 1;
+        }
+    }
+    if (!strstr(frame, "RX 9070 XT") || strstr(frame, "\x1b[31m") != NULL) {
+        fprintf(stderr, "[FAIL] Test 19: expected GPU name or leaked injected ANSI\n");
+        free(frame);
+        return 1;
+    }
+
+    /* Also check supervisor metric optional duty/slice parsing */
+    kng_sup_metric_t pm;
+    if (!kng_sup_parse_metric_line(
+            "[sup-metric] gops=2.7120 steps=1000 session_steps=500 full_dp=1 micro_dp=4 "
+            "temp=55 fan=39 power=303.6 vram_mib=256 duty=95 slice=26.0 state=running", &pm) ||
+        fabs(pm.duty_pct - 95.0) > 0.1 || fabs(pm.slice_ms - 26.0) > 0.1) {
+        fprintf(stderr, "[FAIL] Test 19: supervisor duty/slice metric parse failed\n");
+        free(frame);
+        return 1;
+    }
+
+    free(frame);
+    printf("[PASS] Test 19: Cross-Platform TUI (formatters + 80x16/120x28/60x12 exact geometry + ANSI sanitization + multi-GPU metrics)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *k13_path = "assets/sched_xiii_bal_7200_nb128.k13";
     bool dump_json = false;
@@ -4535,9 +4683,10 @@ int main(int argc, char **argv) {
     fails += test_generalized_k13b_modulus_parser();
     fails += test_glv6_engine_and_twist_rejection();
     fails += test_webui_bridge_suite();
+    fails += test_tui_suite();
 
     if (fails == 0) {
-        printf("=== ALL 18 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
+        printf("=== ALL 19 VERIFICATION SUITES PASSED (0 FAILURES) ===\n");
         return 0;
     }
     fprintf(stderr, "=== VERIFICATION FAILED (%d failure(s)) ===\n", fails);
