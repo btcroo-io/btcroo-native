@@ -21,6 +21,25 @@
 #define __builtin_expect(expr, val) (expr)
 #endif
 
+static inline void host_mul_u64_u64_to_u128(uint64_t a, uint64_t b, uint64_t *out_lo, uint64_t *out_hi) {
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    *out_lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    *out_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static inline void host_mul_u128_u32(uint64_t lo, uint64_t hi, uint32_t c, uint64_t *out_lo, uint64_t *out_hi) {
+    uint64_t p0_lo = 0ULL, p0_hi = 0ULL;
+    host_mul_u64_u64_to_u128(lo, (uint64_t)c, &p0_lo, &p0_hi);
+    *out_lo = p0_lo;
+    *out_hi = hi * (uint64_t)c + p0_hi;
+}
+
 /* ============================================================================
  * BTCroo Puzzle #71 CUDA Backend (sm_61..sm_120, Single & Multi-GPU)
  *
@@ -2725,7 +2744,11 @@ static int p71_resolve_cuda_devices(
     char buf[128];
     snprintf(buf, sizeof(buf), "%s", cfg->cuda_devices_spec);
     char *save = nullptr;
+#if defined(_WIN32)
+    for (char *tok = strtok_s(buf, ",", &save); tok != nullptr; tok = strtok_s(nullptr, ",", &save)) {
+#else
     for (char *tok = strtok_r(buf, ",", &save); tok != nullptr; tok = strtok_r(nullptr, ",", &save)) {
+#endif
         while (*tok && isspace((unsigned char)*tok)) ++tok;
         size_t tl = strlen(tok);
         while (tl > 0u && isspace((unsigned char)tok[tl - 1u])) tok[--tl] = '\0';
@@ -2945,13 +2968,15 @@ static void p71_prepare_epoch(
             double el_sec = (p71_cuda_now_ms() - t0_ms) / 1000.0;
             p71_middle_out_window(cfg, start_key, end_key, el_sec, &win_lo, &win_hi, &out_ep->radius_pct);
         }
-        __uint128_t ep_span = (__uint128_t)max_grid_threads * (__uint128_t)epoch_max_batches * (__uint128_t)dev_bkeys;
+        uint64_t ep_lo = 0ULL, ep_hi = 0ULL;
+        host_mul_u64_u64_to_u128((uint64_t)max_grid_threads, epoch_max_batches, &ep_lo, &ep_hi);
+        host_mul_u128_u32(ep_lo, ep_hi, dev_bkeys, &ep_lo, &ep_hi);
         kng_fe256_t ep_fe, hi_clamped = win_hi, span_diff;
         kng_fe_zero(&ep_fe);
-        ep_fe.d[0] = (uint32_t)ep_span;
-        ep_fe.d[1] = (uint32_t)(ep_span >> 32);
-        ep_fe.d[2] = (uint32_t)(ep_span >> 64);
-        ep_fe.d[3] = (uint32_t)(ep_span >> 96);
+        ep_fe.d[0] = (uint32_t)ep_lo;
+        ep_fe.d[1] = (uint32_t)(ep_lo >> 32);
+        ep_fe.d[2] = (uint32_t)ep_hi;
+        ep_fe.d[3] = (uint32_t)(ep_hi >> 32);
         host_u256_sub_fe(&span_diff, &win_hi, &win_lo);
         if (host_u256_cmp(&span_diff, &ep_fe) > 0) {
             host_u256_sub_fe(&hi_clamped, &win_hi, &ep_fe);
@@ -3474,9 +3499,10 @@ static bool p71_scan_cuda_single(const p71_config_t *cfg, int dev_id, p71_result
             if (h_found.found != 0u) break;
 
             if (!cfg->random_mode) {
-                __uint128_t ep_keys = (__uint128_t)cur_ep.active_threads * (__uint128_t)cur_ep.lane_span;
+                uint64_t ep_lo = 0ULL, ep_hi = 0ULL;
+                host_mul_u64_u64_to_u128((uint64_t)cur_ep.active_threads, cur_ep.lane_span, &ep_lo, &ep_hi);
                 cur_start = cur_ep.cur_start;
-                host_u256_add_u128(&cur_start, &cur_start, (uint64_t)ep_keys, (uint64_t)(ep_keys >> 64));
+                host_u256_add_u128(&cur_start, &cur_start, ep_lo, ep_hi);
                 if (has_u64_span && keys_checked >= span_keys && host_u256_cmp(&cur_start, &end_key) > 0) {
                     break;
                 }

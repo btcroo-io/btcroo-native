@@ -10,6 +10,10 @@
 
 #include "p71_engine.h"
 
+#if defined(_MSC_VER) && !defined(__builtin_expect)
+#define __builtin_expect(expr, val) (expr)
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
