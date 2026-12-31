@@ -8,7 +8,11 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:/utf-8;/O2;/fp:precise>)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C>:/utf-8>
+        $<$<COMPILE_LANGUAGE:C>:/O2>
+        $<$<COMPILE_LANGUAGE:C>:/fp:precise>
+    )
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()
 
@@ -92,6 +96,7 @@ endif()
 
 # Native GPU Client CUDA configuration
 set(KNG_CUDA_ASM_EMBEDDED_H "")
+set(KNG_USER_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
 if(KNG_ENABLE_CUDA)
     include(CheckLanguage)
     check_language(CUDA)
@@ -100,7 +105,7 @@ if(KNG_ENABLE_CUDA)
         set(CMAKE_CUDA_STANDARD 17)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
         set(CMAKE_CUDA_RUNTIME_LIBRARY "Static")
-        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        if(NOT KNG_USER_CUDA_ARCHS)
             # Pascal (61), Volta (70), Turing (75), Ampere (80/86), Ada (89)
             # Add Hopper (90) & Blackwell (100/120) when building with CUDA 12.8+
             if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")
@@ -110,6 +115,8 @@ if(KNG_ENABLE_CUDA)
             else()
                 set(CMAKE_CUDA_ARCHITECTURES "61;70;75;80;86;89")
             endif()
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "${KNG_USER_CUDA_ARCHS}")
         endif()
 
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -224,11 +231,21 @@ if(KNG_ENABLE_CUDA)
     )
     if(MSVC)
         target_compile_options(btcroo-native PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xptxas=-v;-Xfatbin=-compress-all;-Xcompiler=/MT;-Xcompiler=/utf-8>
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+            $<$<COMPILE_LANGUAGE:CUDA>:--threads=0>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/MT>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
         )
     else()
         target_compile_options(btcroo-native PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xptxas=-v;-Xfatbin=-compress-all>
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+            $<$<COMPILE_LANGUAGE:CUDA>:--threads=0>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>
         )
     endif()
 endif()

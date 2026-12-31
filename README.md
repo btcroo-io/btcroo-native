@@ -9,6 +9,7 @@ Open-source native GPU/CPU solver for **BTCroo** — a collaborative Pollard Kan
 
 ## Requirements
 
+- **Windows `x86_64`:** Windows 10/11 with an NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series), or multi-core `x86_64` CPU (`--cpu`). Standalone binary with static CRT + static CUDA runtime + native WinHTTP — zero VC++ redistributable or CUDA Toolkit install required. Supports both standalone CLI and `--webui-bridge`.
 - **Linux `x86_64`:** `GLIBC 2.35+` (Ubuntu 22.04+, Debian 12+, HiveOS, etc.) with an NVIDIA CUDA GPU from Pascal (`sm_61`, GTX 10-series) through Blackwell (`sm_120`, RTX 50-series) and datacenter GPUs (`A100`, `H100`, `B200`), or multi-core `x86_64` CPU (`--cpu`). Uses standard `libcurl.so.4` at runtime for standalone pool mode (zero `libcurl` needed in `--webui-bridge` mode).
 - **macOS `arm64` (Apple Silicon):** macOS 13+ on M1 / M2 / M3 / M4 / Pro / Max / Ultra GPUs via native Metal (`--backend metal`, selected automatically) or multi-core ARM64 CPU (`--cpu`).
 - **AMD RDNA 4 (Windows / Linux source build):** Bare-metal Wave64 HIP assembly (`--backend hip`, `2.84 Gops/s` active / `2.71 Gops/s` rig on RX 9070 XT `gfx1201`) or Vulkan Compute (`--backend vulkan`, `2.35 Gops/s` active / `2.22 Gops/s` rig). For zero-install browser use, visit **[btcroo.io](https://btcroo.io)**.
@@ -19,29 +20,41 @@ Open-source native GPU/CPU solver for **BTCroo** — a collaborative Pollard Kan
 
 Keep **100% of the [btcroo.io](https://btcroo.io) WebUI** (live speed, power limit controls, IndexedDB trail backup, and in-browser Ed25519 signed receipts) while running bare-metal NVIDIA CUDA or Apple Silicon Metal locally over authenticated `127.0.0.1`:
 
+### Windows `x86_64` (NVIDIA CUDA / CPU · PowerShell)
+
+```powershell
+$base = "https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.1"
+curl.exe -fLO "$base/btcroo-native-v0.6.1-windows-x86_64.zip"
+curl.exe -fLO "$base/SHA256SUMS.txt"
+$exp = ((Select-String -SimpleMatch "btcroo-native-v0.6.1-windows-x86_64.zip" SHA256SUMS.txt).Line -split '\s+')[0]
+if ((Get-FileHash "btcroo-native-v0.6.1-windows-x86_64.zip" -Algorithm SHA256).Hash -ne $exp) { throw "SHA-256 mismatch" }
+Expand-Archive -Force "btcroo-native-v0.6.1-windows-x86_64.zip" .
+cd btcroo-native-v0.6.1-windows-x86_64; .\btcroo-native.exe --webui-bridge --open
+```
+
 ### macOS Apple Silicon (`arm64` Metal GPU)
 
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
-curl -fLO "$BASE/btcroo-native-v0.6.0-macos-arm64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.1"
+curl -fLO "$BASE/btcroo-native-v0.6.1-macos-arm64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
-grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf btcroo-native-v0.6.0-macos-arm64.tar.gz
-cd btcroo-native-v0.6.0-macos-arm64 && ./btcroo-native --webui-bridge --open
+grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf btcroo-native-v0.6.1-macos-arm64.tar.gz
+cd btcroo-native-v0.6.1-macos-arm64 && ./btcroo-native --webui-bridge --open
 ```
 
 ### Linux `x86_64` (NVIDIA CUDA / CPU)
 
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
-curl -fLO "$BASE/btcroo-native-v0.6.0-linux-x86_64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.1"
+curl -fLO "$BASE/btcroo-native-v0.6.1-linux-x86_64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
-grep linux-x86_64 SHA256SUMS.txt | sha256sum -c - && tar -xzf btcroo-native-v0.6.0-linux-x86_64.tar.gz
-cd btcroo-native-v0.6.0-linux-x86_64 && ./btcroo-native --webui-bridge --open
+grep linux-x86_64 SHA256SUMS.txt | sha256sum -c - && tar -xzf btcroo-native-v0.6.1-linux-x86_64.tar.gz
+cd btcroo-native-v0.6.1-linux-x86_64 && ./btcroo-native --webui-bridge --open
 ```
 
-- **How pairing works:** `--webui-bridge` binds strictly to `127.0.0.1:44240` (override with `--bridge-port <1024..65535>`), stores a 256-bit CSPRNG secret in `~/.btcroo/bridge_token` (`chmod 0600`), and prints a 1-click pairing URL (`https://btcroo.io/#bridge=44240:<token>`). Passing `--open` launches your default browser directly; `btcroo.io` saves the pairing locally and strips `#bridge=...` from the address bar immediately. You can also paste `44240:<token>` into **Pair local solver** on `btcroo.io`.
+- **How pairing works:** `--webui-bridge` binds strictly to `127.0.0.1:44240` (override with `--bridge-port <1024..65535>`), stores a 256-bit CSPRNG secret in `~/.btcroo/bridge_token` (`%USERPROFILE%\.btcroo\bridge_token` on Windows), and prints a 1-click pairing URL (`https://btcroo.io/#bridge=44240:<token>`). Passing `--open` launches your default browser directly; `btcroo.io` saves the pairing locally and strips `#bridge=...` from the address bar immediately. You can also paste `44240:<token>` into **Pair local solver** on `btcroo.io`.
 - **Browser Local Network Access prompt (Brave / Chromium):** The first time `btcroo.io` connects to `127.0.0.1`, Brave/Chrome asks for permission to access local network/loopback devices — click **Allow**.
-- **Optional payout pinning & auto-stop:** Pass `--address YOUR_BTC_ADDRESS` with `--webui-bridge` to pin the allowed payout address on the daemon. Closing the `btcroo.io` tab automatically saves a local checkpoint in `~/.btcroo/` and stops GPU work within 8 seconds.
+- **Optional payout pinning & auto-stop:** Pass `--address YOUR_BTC_ADDRESS` with `--webui-bridge` to pin the allowed payout address on the daemon. Closing the `btcroo.io` tab automatically saves a local checkpoint in `~/.btcroo/` (`%USERPROFILE%\.btcroo\` on Windows) and stops GPU work within 8 seconds.
 
 ---
 
@@ -51,13 +64,27 @@ The Puzzle #140 search schedule is embedded directly inside `btcroo-native` — 
 
 ### 1. Download and verify the latest release
 
+**Windows (PowerShell):**
+
+```powershell
+$base = "https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.1"
+curl.exe -fLO "$base/btcroo-native-v0.6.1-windows-x86_64.zip"
+curl.exe -fLO "$base/SHA256SUMS.txt"
+$exp = ((Select-String -SimpleMatch "btcroo-native-v0.6.1-windows-x86_64.zip" SHA256SUMS.txt).Line -split '\s+')[0]
+if ((Get-FileHash "btcroo-native-v0.6.1-windows-x86_64.zip" -Algorithm SHA256).Hash -ne $exp) { throw "SHA-256 mismatch" }
+Expand-Archive -Force "btcroo-native-v0.6.1-windows-x86_64.zip" .
+cd btcroo-native-v0.6.1-windows-x86_64
+```
+
+**Linux (`x86_64`):**
+
 ```bash
-BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.0"
-curl -fLO "$BASE/btcroo-native-v0.6.0-linux-x86_64.tar.gz"
+BASE="https://github.com/btcroo-io/btcroo-native/releases/download/v0.6.1"
+curl -fLO "$BASE/btcroo-native-v0.6.1-linux-x86_64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
 grep linux-x86_64 SHA256SUMS.txt | sha256sum -c -
-tar -xzf btcroo-native-v0.6.0-linux-x86_64.tar.gz
-cd btcroo-native-v0.6.0-linux-x86_64
+tar -xzf btcroo-native-v0.6.1-linux-x86_64.tar.gz
+cd btcroo-native-v0.6.1-linux-x86_64
 ```
 
 *(You can also browse all releases on the [Releases](https://github.com/btcroo-io/btcroo-native/releases) page.)*

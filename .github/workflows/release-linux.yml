@@ -39,7 +39,8 @@ jobs:
             dist/SHA256SUMS.txt
 
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
+    timeout-minutes: 15
     continue-on-error: true
     steps:
       - name: Checkout
