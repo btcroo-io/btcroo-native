@@ -691,7 +691,7 @@ static table_cols_t compute_table_cols(int cols) {
     /* Distribute extra width thoughtfully so GPU names, Speed+bar, Eff, Power, and DP/uDP breathe */
     while (extra > 0u) {
         bool grew = false;
-        if (extra > 0u && tc.speed < 25u) { tc.speed++; extra--; grew = true; }
+        if (extra > 0u && tc.speed < 26u) { tc.speed++; extra--; grew = true; }
         if (extra > 0u && tc.eff   < 10u) { tc.eff++;   extra--; grew = true; }
         if (extra > 0u && tc.dps   < 11u) { tc.dps++;   extra--; grew = true; }
         if (extra > 0u && tc.power < 8u)  { tc.power++; extra--; grew = true; }
@@ -1218,8 +1218,8 @@ size_t kng_tui_render_frame(
 
             /* 3. Speed + inline performance bar */
             {
-                bool compact_spd = (tc.speed < 23u);
-                int bar_cells = (tc.speed >= 24u) ? 8 : 6;
+                bool compact_spd = (tc.speed < 25u);
+                int bar_cells = (tc.speed >= 25u) ? 8 : 6;
                 int filled = 0;
                 if (g->gops > 0.0 && !is_paused && !is_failed) {
                     double frac = 1.0;
@@ -1239,11 +1239,11 @@ size_t kng_tui_render_frame(
                 format_rate_value(g->gops, compact_spd, rate_txt, sizeof(rate_txt));
                 if (!compact_spd) {
                     char r_aligned[24];
-                    pad_left_plain(rate_txt, 11u, r_aligned, sizeof(r_aligned));
+                    pad_left_plain(rate_txt, 12u, r_aligned, sizeof(r_aligned));
                     snprintf(rate_pad, sizeof(rate_pad), " %s ", r_aligned);
                 } else {
                     char r_aligned[24];
-                    pad_left_plain(rate_txt, 8u, r_aligned, sizeof(r_aligned));
+                    pad_left_plain(rate_txt, 9u, r_aligned, sizeof(r_aligned));
                     snprintf(rate_pad, sizeof(rate_pad), " %s ", r_aligned);
                 }
 

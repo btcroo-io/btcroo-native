@@ -4552,7 +4552,7 @@ static int test_tui_suite(void) {
 
     snap.gpus[1].id = 1;
     snprintf(snap.gpus[1].name, sizeof(snap.gpus[1].name), "NVIDIA GeForce RTX 4090");
-    snap.gpus[1].gops = 2.24;
+    snap.gpus[1].gops = 0.9449;
     snap.gpus[1].duty_pct = 65.0;
     snap.gpus[1].temp_c = 61;
     snap.gpus[1].fan_pct = 45;
@@ -4608,6 +4608,16 @@ static int test_tui_suite(void) {
         }
         if (row_n != rows) {
             fprintf(stderr, "[FAIL] Test 19: %dx%d row_count=%d != %d\n", cols, rows, row_n, rows);
+            free(frame);
+            return 1;
+        }
+    }
+    /* Verify 12-char sub-1 Gops/s rate ("944.9 Mops/s") renders without clipping at 120x28 */
+    {
+        size_t flen120 = kng_tui_render_frame(
+            &snap, logs, 2u, 120, 28, KNG_TUI_COLOR_TRUECOLOR, frame, 131072u);
+        if (flen120 == 0u || !strstr(frame, "944.9 Mops/s")) {
+            fprintf(stderr, "[FAIL] Test 19: expected unclipped \"944.9 Mops/s\" at 120x28\n");
             free(frame);
             return 1;
         }
