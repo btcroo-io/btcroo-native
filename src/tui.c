@@ -1138,7 +1138,7 @@ size_t kng_tui_render_frame(
         const int aligns[9] = { 0, -1, 0, 0, 0, 0, 0, 0, 0 };
 
         for (size_t i = 0u; i < 9u; ++i) {
-            char cell[64];
+            char cell[80];
             if (aligns[i] < 0) {
                 char inner_c[64];
                 pad_right_plain(hdrs[i], (widths[i] > 1u) ? (widths[i] - 1u) : 0u, false, inner_c, sizeof(inner_c));
@@ -1288,7 +1288,7 @@ size_t kng_tui_render_frame(
 
             /* 4. Duty / State */
             {
-                char val[24], cell[32];
+                char val[24], cell[40];
                 const char *col = pal.primary;
                 if (is_failed) {
                     snprintf(val, sizeof(val), "FAIL");
