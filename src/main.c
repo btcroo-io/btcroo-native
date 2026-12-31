@@ -1172,13 +1172,13 @@ static void main_build_tui_snapshot(
 ) {
     memset(out, 0, sizeof(*out));
     snprintf(out->version, sizeof(out->version), "%s", KNG_NATIVE_CLIENT_VERSION);
-    snprintf(out->puzzle_label, sizeof(out->puzzle_label), "Puzzle #140 (%s)", puzzle->epoch);
+    snprintf(out->puzzle_label, sizeof(out->puzzle_label), "Puzzle #140 (%.48s)", puzzle->epoch);
 
     const char *eng = (vt && vt->engine_name && vt->engine_name[0]) ? vt->engine_name : "gpu";
     for (size_t i = 0u; eng[i] && i + 1u < sizeof(out->backend); ++i) {
         out->backend[i] = (char)toupper((unsigned char)eng[i]);
     }
-    snprintf(out->pool_endpoint, sizeof(out->pool_endpoint), "%s",
+    snprintf(out->pool_endpoint, sizeof(out->pool_endpoint), "%.127s",
              opts->dry_run ? "DRY-RUN" : opts->pool_url);
     snprintf(out->payout_addr, sizeof(out->payout_addr), "%s", owner_norm);
     out->is_demo_addr = (strcmp(owner_norm, KNG_DEMO_BTC_ADDRESS) == 0);
@@ -1915,8 +1915,8 @@ int main(int argc, char **argv) {
                 }
                 if (pool.version_info.available &&
                     (pool.version_info.update_available || pool.version_info.below_minimum)) {
-                    char upd[192];
-                    snprintf(upd, sizeof(upd), "Update available: v%s -> v%s (%s)",
+                    char upd[384];
+                    snprintf(upd, sizeof(upd), "Update available: v%s -> v%.31s (%.255s)",
                              KNG_NATIVE_CLIENT_VERSION, pool.version_info.latest_version,
                              pool.version_info.download_url);
                     kng_tui_set_banner(tui, upd, pool.version_info.below_minimum);
