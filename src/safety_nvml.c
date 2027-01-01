@@ -1339,6 +1339,45 @@ double kng_watchdog_rest_ms(const kng_watchdog_t *wd, double busy_slice_ms) {
     return rest;
 }
 
+double kng_watchdog_burst_rest_ms(
+    kng_watchdog_t *wd,
+    double busy_slice_ms,
+    double min_burst_busy_ms
+) {
+    if (!wd || !isfinite(busy_slice_ms) || busy_slice_ms <= 0.0) return 0.0;
+    double duty = wd->current_duty;
+    if (duty >= 0.995) {
+        wd->burst_busy_ms = 0.0;
+        wd->burst_rest_debt_ms = 0.0;
+        return 0.0;
+    }
+    double slice_rest = kng_watchdog_rest_ms(wd, busy_slice_ms);
+    /* High-duty profiles (>= 90%, e.g. rig=95%) only sleep ~1.3ms per slice — short enough that
+     * GPU SMU/DPM clocks stay locked at P0 without macro-window batching. */
+    if (min_burst_busy_ms <= 0.0 || duty <= 0.15 || duty >= 0.90) {
+        double out = wd->burst_rest_debt_ms + slice_rest;
+        wd->burst_busy_ms = 0.0;
+        wd->burst_rest_debt_ms = 0.0;
+        if (out > 2000.0) out = 2000.0;
+        return out;
+    }
+    wd->burst_busy_ms += busy_slice_ms;
+    wd->burst_rest_debt_ms += slice_rest;
+    bool near_thermal_cap = wd->last_telemetry.nvml_ok &&
+                            wd->last_telemetry.temp_supported &&
+                            wd->last_telemetry.temp_c >= wd->profile.target_temp_c;
+    if (!near_thermal_cap &&
+        wd->burst_busy_ms < min_burst_busy_ms &&
+        wd->burst_rest_debt_ms < 2000.0) {
+        return 0.0;
+    }
+    double out = wd->burst_rest_debt_ms;
+    wd->burst_busy_ms = 0.0;
+    wd->burst_rest_debt_ms = 0.0;
+    if (out > 2500.0) out = 2500.0;
+    return out;
+}
+
 /* ==================== Clock & Sleep ==================== */
 
 uint64_t kng_monotonic_ms(void) {

@@ -79,6 +79,10 @@ typedef struct {
     double                ema_slice_ms;
     uint32_t              consecutive_over_cap;
 
+    /* Macro-Window Burst Duty Accumulator (prevents GPU SMU clock collapse on micro-PWM sleeps) */
+    double                burst_busy_ms;
+    double                burst_rest_debt_ms;
+
     /* Opaque NVML dynamic library handle & device handle */
     void                 *nvml_lib;
     void                 *nvml_dev;
@@ -136,6 +140,15 @@ uint32_t kng_watchdog_tune_steps(
 
 /* Duty-Cycle Rest Calculator (returns ms to sleep after a busy slice) */
 double kng_watchdog_rest_ms(const kng_watchdog_t *wd, double busy_slice_ms);
+
+/* Macro-window duty-cycle rest accumulator: executes back-to-back TDR-safe slices up to
+ * min_burst_busy_ms before sleeping the accumulated rest debt, preserving exact average duty
+ * cycle and <=28ms WDDM preemption while letting GPU boost clocks reach P0. */
+double kng_watchdog_burst_rest_ms(
+    kng_watchdog_t *wd,
+    double busy_slice_ms,
+    double min_burst_busy_ms
+);
 
 /* Monotonic Millisecond Clock & Interruptible Sleep */
 uint64_t kng_monotonic_ms(void);

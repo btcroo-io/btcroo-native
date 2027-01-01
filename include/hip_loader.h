@@ -3,8 +3,8 @@
 
 /* ============================================================================
  * Zero-SDK Dynamic HIP Runtime Loader (`include/hip_loader.h`)
- *   - Windows: LoadLibraryA("amdhip64_6.dll") -> LoadLibraryA("amdhip64.dll")
- *   - Linux:   dlopen("libamdhip64.so") -> dlopen("libamdhip64.so.6")
+ *   - Windows: LoadLibraryExA("amdhip64_7.dll" -> "amdhip64_6.dll" -> "amdhip64.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
+ *   - Linux:   dlopen("libamdhip64.so.7" -> "libamdhip64.so.6" -> "libamdhip64.so")
  *   - macOS:   safe stub returning false
  * ============================================================================ */
 
@@ -18,6 +18,9 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#    define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#  endif
 #elif !defined(__APPLE__)
 #  include <dlfcn.h>
 #endif
@@ -118,14 +121,23 @@ static inline bool kng_hip_load(kng_hip_fn_t *fn) {
 #else
     void *lib = NULL;
 #  if defined(_WIN32)
-    lib = (void *)LoadLibraryA("amdhip64_6.dll");
-    if (!lib) {
-        lib = (void *)LoadLibraryA("amdhip64.dll");
+    static const char *const HIP_DLLS[] = {
+        "amdhip64_7.dll",
+        "amdhip64_6.dll",
+        "amdhip64.dll",
+        NULL
+    };
+    for (int i = 0; HIP_DLLS[i] && !lib; ++i) {
+        lib = (void *)LoadLibraryExA(HIP_DLLS[i], NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!lib) {
+            lib = (void *)LoadLibraryA(HIP_DLLS[i]);
+        }
     }
 #  else
     static const char *const HIP_LIBS[] = {
-        "libamdhip64.so",
+        "libamdhip64.so.7",
         "libamdhip64.so.6",
+        "libamdhip64.so",
         NULL
     };
     for (int i = 0; HIP_LIBS[i] && !lib; ++i) {

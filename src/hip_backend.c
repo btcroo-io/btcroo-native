@@ -27,8 +27,8 @@
 /* ============================================================================
  * Zero-SDK AMD RDNA 4 (gfx1201) HIP Runtime Backend (`src/hip_backend.c`)
  *
- *   - Dynamic runtime loading via `include/hip_loader.h` (`amdhip64_6.dll` /
- *     `amdhip64.dll` / `libamdhip64.so`), zero ROCm SDK build dependency
+ *   - Dynamic runtime loading via `include/hip_loader.h` (`amdhip64_7.dll` /
+ *     `amdhip64_6.dll` / `amdhip64.dll` / `libamdhip64.so`), zero ROCm SDK build dependency
  *   - Embedded gfx1201 HSACO ELF (`include/hip_hsaco_embedded.h`)
  *   - Wave32 28-cacheline (`3,584 B`) `w_hot` tile layout + canonical 8-plane
  *     `pts` and 22-plane `meta` SoA state transfers
@@ -515,7 +515,7 @@ static void *hip_vt_create(
     if (!ctx) return NULL;
 
     if (!hip_ensure_runtime(&ctx->fn)) {
-        fprintf(stderr, "[hip] Failed to load AMD HIP runtime (amdhip64_6.dll / amdhip64.dll / libamdhip64.so).\n");
+        fprintf(stderr, "[hip] Failed to load AMD HIP runtime (amdhip64_7.dll / amdhip64_6.dll / amdhip64.dll / libamdhip64.so).\n");
         free(ctx);
         return NULL;
     }

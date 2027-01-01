@@ -1925,6 +1925,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    double burst_ms = 2500.0;
+    {
+        const char *burst_env = getenv("KNG_BURST_MS");
+        if (burst_env && burst_env[0]) {
+            double v = strtod(burst_env, NULL);
+            if (v >= 0.0 && v <= 5000.0) burst_ms = v;
+        }
+    }
+
     while (!g_stop_requested) {
         uint64_t now_ms = kng_monotonic_ms();
         if (opts.offline_bench && (now_ms - start_ms) >= (uint64_t)opts.bench_seconds * 1000ULL) {
@@ -2043,11 +2052,19 @@ int main(int argc, char **argv) {
             wd.consecutive_over_cap = 0u;
         }
 
-        /* Duty-cycle rest to enforce profile thermal/power cap (skip NVML sleep on pure CPU backend) */
+        /* Macro-window duty-cycle rest to enforce exact profile thermal/power cap while letting
+         * GPU SMU/DPM reach full P0 boost clocks across back-to-back <=28ms TDR-safe slices. */
         double rest_ms = (strcmp(vt->engine_name, "cpu") == 0)
-            ? 0.0 : kng_watchdog_rest_ms(&wd, st.slice_ms);
+            ? 0.0 : kng_watchdog_burst_rest_ms(&wd, st.slice_ms, burst_ms);
         if (rest_ms >= 1.0) {
             interruptible_sleep((uint32_t)rest_ms);
+            /* On long sleeps (>= 80ms), GPU clocks may relax to idle P-state; trim the first
+             * wake slice gently so it stays strictly <= 28ms WDDM TDR-safe while ramping back up. */
+            if (rest_ms >= 80.0 && steps_per_dispatch > 4u) {
+                steps_per_dispatch = (steps_per_dispatch * 60u) / 100u;
+                if (steps_per_dispatch < 1u) steps_per_dispatch = 1u;
+                wd.ema_slice_ms = 0.0;
+            }
         }
 
         now_ms = kng_monotonic_ms();
